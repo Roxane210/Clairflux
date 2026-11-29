@@ -4,6 +4,25 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.1.0-build.3] - 2026-11-29 — Lot 3 : Onglet Budget Monarch, Rollover multi-mois, Vues Mois & Année et Sous-plafonds
+
+### Moteur pur Rollover, Base de données additive & API (`/api/budgets/*`)
+- **Moteur pur partagé serveur / hors-ligne (`packages/shared`)** : calcul déterministe en centimes entiers (`bigint` / `Cents`, zéro flottant) du report cumulatif multi-mois (avec plafond `rollover_cap_cents` et ajustements manuels), de l'équation `Revenus − Dépenses = Reste à épargner`, et des sous-plafonds optionnels par sous-catégorie sans double-comptage dans l'enveloppe parente.
+- **Migration SQL additive `0003_lot3_budget_monarch_expand.sql` & `ensureLot3BudgetMonarchSchema`** : création idempotente des tables **`budget_configs`** et **`budget_monthly_overrides`** (zéro `DROP`/`TRUNCATE`/`DELETE`), avec backfill automatique sans perte des plafonds v1 existants dans `budget_limits`.
+- **4 routes REST `/api/budgets/*` & Delta Sync** :
+  - `GET /api/budgets/plan` (`?month=YYYY-MM&scope=...`),
+  - `PUT /api/budgets/configs/:categoryId` & `DELETE /api/budgets/configs/:categoryId` (configuration par catégorie ou sous-plafond sur sous-catégorie),
+  - `PUT /api/budgets/overrides/:categoryId/:month` (exception budgétaire et ajustement rollover pour un mois isolé),
+  - Extension rétrocompatible de `GET /api/sync/delta` (`budget_configs`, `budget_monthly_overrides`) pour consultation 100 % hors-ligne.
+
+### Interface Web & Mobile (4e onglet `Budget`)
+- **4e onglet principal `Budget` lazy-loadé** : intégré au rail Desktop (`240 px`), à la barre basse 4 colonnes Pixel 8 Portrait (`<= 15 %`) et au rail compact Pixel 8 Paysage (`76 px`, `0 %` sticky vertical).
+- **Vues Mois & Année (12 mois)** : sélecteur de mois, bandeau `Revenus − Dépenses = Reste à épargner (Prévu vs Réel)`, synthèse des 3 groupes (**Charges fixes / Dépenses variables / Non-mensuelles**), et tableau annuel 12 mois à défilement horizontal local (colonne catégorie figée à gauche, zéro débordement de page, optimisé Pixel 8 Portrait & Paysage).
+- **`[popover]` détail Rollover & Modales `<dialog>`** : explication interactive mois par mois du report de solde, modales `<dialog>` pour configurer une enveloppe, un sous-plafond ou poser un ajustement mensuel ciblé (consultation 100 % active hors-ligne sur Android, éditions verrouillées hors connexion).
+- **Infrastructure & Documentation** : passage de `docker-compose.yml` à `1.1.0-build.3` et mise à jour de [`README.md`](./README.md), [`CHANGELOG.md`](./CHANGELOG.md) et [`docs/USER_GUIDE.md`](./docs/USER_GUIDE.md).
+
+---
+
 ## [1.1.0-build.2] - 2026-11-26 — Lot 2 : Catégorisation hybride IA Gemini, Boîte de révision & Suggestions de règles
 
 ### Base de données additive (Expand) & Contrats partagés

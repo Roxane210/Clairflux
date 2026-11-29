@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.1.0-build.2`)
+# Mode d'emploi ClairFlux (`v1.1.0-build.3`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -8,10 +8,11 @@ Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes 
 
 1. [Se connecter sur ordinateur et smartphone Android (Pixel 8 Portrait & Paysage)](#1-se-connecter-sur-ordinateur-et-smartphone-android)
 2. [Consulter la Synthèse et les 2 graphiques](#2-consulter-la-synthèse-et-les-2-graphiques)
-3. [Gérer vos Catégories et Sous-catégories (`Transactions > Catégories`)](#3-gérer-vos-catégories-et-sous-catégories)
-4. [Règles automatiques, notes rapides hors-ligne (Outbox) et Export CSV](#4-règles-automatiques-notes-rapides-hors-ligne-et-export-csv)
-5. [Catégorisation hybride IA Gemini, Boîte de révision & Suggestions de règles](#5-catégorisation-hybride-ia-gemini-boîte-de-révision--suggestions-de-règles)
-6. [Synchroniser Google Drive manuellement et installer l'APK Android](#6-synchroniser-google-drive-manuellement-et-installer-lapk-android)
+3. [Piloter votre Budget mensuel et annuel (Onglet `Budget`)](#3-piloter-votre-budget-mensuel-et-annuel-onglet-budget)
+4. [Gérer vos Catégories et Sous-catégories (`Transactions > Catégories`)](#4-gérer-vos-catégories-et-sous-catégories-transactions--catégories)
+5. [Règles automatiques, notes rapides hors-ligne (Outbox) et Export CSV](#5-règles-automatiques-notes-rapides-hors-ligne-et-export-csv)
+6. [Catégorisation hybride IA Gemini, Boîte de révision & Suggestions de règles](#6-catégorisation-hybride-ia-gemini-boîte-de-révision--suggestions-de-règles)
+7. [Synchroniser Google Drive manuellement et installer l'APK Android](#7-synchroniser-google-drive-manuellement-et-installer-lapk-android)
 
 ---
 
@@ -70,7 +71,40 @@ En haut de **Synthèse** (et de **Transactions**), le bandeau de filtres vous pe
 
 ---
 
-## 3. Gérer vos Catégories et Sous-catégories
+## 3. Piloter votre Budget mensuel et annuel (Onglet `Budget`)
+
+L'onglet **Budget** vous aide à prévoir vos dépenses par poste, à lisser les gros achats sur plusieurs mois grâce au **report de solde (Rollover)** et à suivre combien il vous reste à épargner.
+
+### Comprendre le bandeau et les 3 groupes de dépenses
+- En haut de l'écran, le bandeau synthétique résume votre mois avec une équation simple :
+  **`Revenus − Dépenses = Reste à épargner (Prévu vs Réel)`**.
+  - Les virements internes entre vos propres comptes ne sont jamais comptés comme des dépenses.
+- Vos postes de dépenses sont regroupés automatiquement en **3 grandes familles** :
+  1. **Charges fixes** : loyer, énergie, abonnements, assurances.
+  2. **Dépenses variables** : courses, restaurants, transports, loisirs.
+  3. **Dépenses non-mensuelles** : vacances, impôts, entretien du véhicule ou imprévus.
+
+### Naviguer entre Vue Mois et Vue Année (12 mois)
+- **Vue Mois** : utilisez les flèches **`< Mois YYYY >`** pour consulter le mois en cours, les mois passés ou préparer le mois suivant. Chaque catégorie affiche une jauge lisible (*Maîtrisé < 80 %*, *Vigilance >= 80 %*, *Dépassement >= 100 %*) ainsi que le montant réellement dépensé et le reste disponible.
+- **Vue Année (12 mois)** : basculez sur la vue annuelle pour voir d'un coup d'œil vos 12 mois dans un tableau annuel à défilement horizontal local (la colonne de vos catégories reste figée à gauche sans jamais faire déborder la page, aussi bien sur ordinateur que sur Pixel 8 Portrait & Paysage), repérer facilement les mois atypiques et comparer le total annuel prévu au réel.
+
+### Configurer une enveloppe ou un sous-plafond (zéro double-comptage)
+1. Cliquez sur le bouton de configuration d'une catégorie pour définir son **plafond mensuel par défaut** (en EUR).
+2. Si besoin, dépliez une catégorie pour poser un **sous-plafond** sur une **sous-catégorie** précise (par exemple, un plafond global de `600 €` pour *Alimentation* et un sous-plafond de `150 €` pour *Restaurants & Cafés*).
+3. **Zéro double-comptage** : ClairFlux ne compte jamais deux fois une dépense dans votre budget total. Le sous-plafond sert de repère détaillé à l'intérieur de l'enveloppe parente (et vous avertit si la somme de vos sous-plafonds dépasse l'enveloppe parente).
+
+### Activer le report de solde (Rollover) et faire un ajustement ponctuel
+- **À quoi sert le Rollover ?** Sur un poste irrégulier (comme *Voyages & Vacances* ou *Entretien & Imprévus*), si vous mettez `150 €` de côté chaque mois et ne dépensez rien en octobre ni en novembre, l'argent non dépensé s'ajoute automatiquement à votre disponible des mois suivants (avec un plafond maximum de cagnotte si vous souhaitez le limiter). À l'inverse, un dépassement se reporte pour rester réaliste.
+- **Voir le détail du calcul** : dès qu'un report est actif, un indicateur dédié s'affiche sur la ligne ; appuyez sur son **bouton d'information** pour ouvrir une bulle explicative (*solde reporté du mois précédent + budget du mois − dépenses*).
+- **Ajuster un seul mois exceptionnel (ex. décembre ou vacances d'août)** : ouvrez le réglage mensuel de la catégorie pour modifier le plafond **uniquement pour ce mois-là** (ou ajuster/remettre à zéro le report) sans modifier votre budget habituel des autres mois.
+
+### Mode Hors-ligne sur Android
+- **Consultation 100 % disponible hors-ligne** : dans l'avion ou sans réseau, vous pouvez consulter vos vues Mois et Année, vos jauges et vos détails de report à partir de la dernière synchronisation.
+- **Modifications en ligne uniquement** : pour garantir la cohérence de vos calculs multi-mois, la création, la modification et la suppression d'enveloppes ou d'ajustements mensuels nécessitent une connexion Internet active.
+
+---
+
+## 4. Gérer vos Catégories et Sous-catégories (`Transactions > Catégories`)
 
 Depuis l'onglet **Transactions**, ouvrez le sous-onglet **Catégories** pour organiser votre classement financier sur mesure.
 
@@ -101,7 +135,7 @@ Depuis l'onglet **Transactions**, ouvrez le sous-onglet **Catégories** pour org
 
 ---
 
-## 4. Règles automatiques, notes rapides hors-ligne et Export CSV
+## 5. Règles automatiques, notes rapides hors-ligne et Export CSV
 
 ### Consulter, annoter et classer une opération (`Transactions > Opérations`)
 1. Utilisez la barre de recherche (par libellé bancaire, catégorie, compte ou texte de note) et le bouton **Avec notes** pour retrouver immédiatement une dépense.
@@ -135,7 +169,7 @@ Sur smartphone Android (ou si votre connexion coupe momentanément) :
 
 ---
 
-## 5. Catégorisation hybride IA Gemini, Boîte de révision & Suggestions de règles
+## 6. Catégorisation hybride IA Gemini, Boîte de révision & Suggestions de règles
 
 ClairFlux combine vos règles gratuites et l'intelligence artificielle **Gemini** pour classer rapidement votre historique sans jamais perdre le contrôle.
 
@@ -174,7 +208,7 @@ Lorsque vous classez ou recevez au moins **3 opérations similaires** d'un même
 
 ---
 
-## 6. Synchroniser Google Drive manuellement et installer l'APK Android
+## 7. Synchroniser Google Drive manuellement et installer l'APK Android
 
 ### Règle d'or Google Drive : 100 % manuel et limité à 2 dossiers
 Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en arrière-plan et n'accède **qu'à vos deux dossiers dédiés** :
@@ -189,7 +223,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.1.0-build.2`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.1.0-build.3`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

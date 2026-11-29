@@ -2,12 +2,28 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.1.0-build.2` (Lot 2 — Catégorisation hybride IA Gemini, Boîte de révision & Suggestions de règles)
+- **Version active** : `v1.1.0-build.3` (Lot 3 — Onglet `Budget` Monarch, Rollover multi-mois, Vues Mois & Année et Sous-plafonds)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés Lot 3 (`v1.1.0-build.3`)
+
+### Onglet `Budget` Monarch, Rollover multi-mois, Vues Mois & Année et Sous-plafonds
+- **4e onglet principal `Budget`** : intégré dans le rail Desktop (`240 px`), la barre basse 4 colonnes Pixel 8 Portrait (`64 px + safe-area-bottom <= 15 %`) et le rail compact Pixel 8 Paysage (`76 px + safe-area-left`).
+- **Plan budgétaire Monarch (`Vue Mois` & `Vue Année 12 mois`)** :
+  - Bandeau synthétique **`Revenus − Dépenses = Reste à épargner` (Prévu vs Réel)** et répartition par piliers (**Charges fixes** / **Dépenses variables** / **Non-mensuelles**).
+  - Jauge WCAG 2.1 AA par catégorie (`Maîtrisé < 80 %`, `Vigilance >= 80 %`, `Dépassement >= 100 %`), consultation 100 % active hors-ligne et édition en ligne via `<dialog>`.
+- **Rollover cumulatif multi-mois & Sous-plafonds sans double-comptage** :
+  - Calcul déterministe en centimes entiers partagé serveur/offline (`rollover_enabled`, `rollover_start_month`, plafond `rollover_cap_cents` et ajustements ponctuels `rollover_adjustment_cents`) avec **`[popover]` explicatif** du calcul mois par mois.
+  - Sous-plafonds optionnels par sous-catégorie sans jamais double-compter les montants dans l'enveloppe parente ni dans le total mensuel.
+- **API `/api/budgets/*` & Migration SQL additive (`0003_lot3_budget_monarch_expand.sql`)** :
+  - `GET /api/budgets/plan` (`?month=YYYY-MM&scope=...`), `PUT /api/budgets/configs/:categoryId`, `DELETE /api/budgets/configs/:categoryId`, `PUT /api/budgets/overrides/:categoryId/:month`.
+  - Tables `budget_configs` et `budget_monthly_overrides` avec backfill idempotent depuis `budget_limits` et extension rétrocompatible de `GET /api/sync/delta`.
 
 ---
 
@@ -86,12 +102,12 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 
 ## Index des packages (EGM Blueprint)
 
-| Workspace / Artefact | Rôle (`v1.1.0-build.2`) | Documentation EGM |
+| Workspace / Artefact | Rôle (`v1.1.0-build.3`) | Documentation EGM |
 | :--- | :--- | :--- |
-| **`@clairflux/shared`** | Contrats Zod partagés, Branded Types, constantes Drive, pack français de catégories à 2 niveaux, primitives IA (`ai.ts` : seuil `8500 bp`, anti-prompt-injection, normalisation commerçant), arithmétique centimes/FX et `CLAIRFLUX_BUILD_VERSION`. | [./packages/shared/README.md](./packages/shared/README.md) |
-| **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/categories`, `/api/ai/*`, `/api/transactions`, `/api/rules`, `/api/budgets`, `/api/aggregates`, `GET/POST /api/sync/delta`, `POST /api/sync/drive`, `GET /api/apk/status`, `GET /api/apk/download`), persistance Drizzle Neon & migrations Expand. | [./apps/api/README.md](./apps/api/README.md) |
+| **`@clairflux/shared`** | Contrats Zod partagés, Branded Types, constantes Drive, pack français de catégories à 2 niveaux, primitives IA (`ai.ts`), moteur pur rollover en centimes (`budgets.ts`), arithmétique centimes/FX et `CLAIRFLUX_BUILD_VERSION`. | [./packages/shared/README.md](./packages/shared/README.md) |
+| **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/categories`, `/api/ai/*`, `/api/budgets/plan`, `/api/budgets/configs/:categoryId`, `/api/budgets/overrides/:categoryId/:month`, `/api/transactions`, `/api/rules`, `/api/aggregates`, `GET/POST /api/sync/delta`, `POST /api/sync/drive`, `GET /api/apk/status`, `GET /api/apk/download`), persistance Drizzle Neon & migrations Expand (`0001..0003`). | [./apps/api/README.md](./apps/api/README.md) |
 | **`@clairflux/sync-worker`** | Worker isolé Drive (2 dossiers exclusifs) + `pdfjs-dist` en sous-processus + fallback OCR Gemini + moteur batch catégorisation IA 50 opérations (chaîne 3 modèles `x-goog-api-key`) + resolver FX BCE + checkpoints SQL Neon (`backend_net`). | [./apps/sync-worker/README.md](./apps/sync-worker/README.md) |
-| **`@clairflux/web`** | Frontend React 19 + Vite + Recharts + Grand Livre (`Opérations`, `À réviser (IA)`, `Règles`, `Catégories` 2 niveaux) + lanceur rattrapage IA dans `Synchro` + Export CSV sécurisé + `<dialog>` adaptatif Pixel 8 Portrait/Paysage + moteur Offline IndexedDB/Outbox + `ApkDownloadCard` + `capacitor.config.ts`. | [./apps/web/README.md](./apps/web/README.md) |
+| **`@clairflux/web`** | Frontend React 19 + Vite + Recharts + 4e onglet `Budget` lazy-loadé (Vues Mois/Année, Rollover `[popover]`, sous-plafonds, modales `<dialog>`) + Grand Livre (`Opérations`, `À réviser (IA)`, `Règles`, `Catégories` 2 niveaux) + lanceur rattrapage IA dans `Synchro` + Export CSV sécurisé + `<dialog>` adaptatif Pixel 8 Portrait/Paysage + moteur Offline IndexedDB/Outbox + `ApkDownloadCard` + `capacitor.config.ts`. | [./apps/web/README.md](./apps/web/README.md) |
 
 ---
 
