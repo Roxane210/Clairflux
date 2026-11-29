@@ -3,6 +3,8 @@ import type { Hono } from 'hono';
 import {
   DEFAULT_FRENCH_CATEGORY_PACK,
   assertNever,
+  computeBudgetPlanForMonth,
+  computeBudgetYearPlan,
   isAllowedDriveFolderId,
   isProtectedSystemCategory,
   parseCategoryId,
@@ -11,6 +13,8 @@ import {
   toCents,
   toSyncRevision,
   validateCategoryParentDepth,
+  type BudgetConfig,
+  type BudgetMonthlyOverride,
   type CategoryId,
   type Currency,
   type DeltaSyncResponse,
@@ -26,6 +30,9 @@ import {
   AiSuggestionIdParamSchema,
   AnalyticsOverviewQuerySchema,
   ApkStatusSchema,
+  BudgetCategoryIdParamSchema,
+  BudgetOverrideParamsSchema,
+  BudgetPlanQuerySchema,
   CategoriesQuerySchema,
   CategoryIdParamSchema,
   CreateCategoryBodySchema,
@@ -47,6 +54,8 @@ import {
   TransactionsQuerySchema,
   UpdateCategoryBodySchema,
   UpdateRuleBodySchema,
+  UpsertBudgetConfigBodySchema,
+  UpsertBudgetOverrideBodySchema,
   computeAnalyticsOverview,
   computeBudgetAlert,
   errorResponse,
@@ -60,6 +69,7 @@ import {
   type AnalyticsRepository,
   type ApkArtifactRepository,
   type AppEnv,
+  type BudgetMonarchRepository,
   type BudgetsRepository,
   type CategoriesRepository,
   type CategoryView,
@@ -83,6 +93,7 @@ export interface RouteDependencies {
   readonly aiCategorizationRepository?: AiCategorizationRepository | undefined;
   readonly aiBackfillDispatcher?: AiBackfillDispatcher | undefined;
   readonly budgetsRepository?: BudgetsRepository | undefined;
+  readonly budgetMonarchRepository?: BudgetMonarchRepository | undefined;
   readonly analyticsRepository?: AnalyticsRepository | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
   readonly apk?: ApkArtifactRepository | undefined;
@@ -583,6 +594,166 @@ function createDefaultAiBackfillDispatcher(getNow: () => Date): AiBackfillDispat
   };
 }
 
+function createDefaultBudgetMonarchRepository(getNow: () => Date): BudgetMonarchRepository {
+  let rev = 10;
+  const nextRev = () => {
+    rev += 1;
+    return toSyncRevision(rev);
+  };
+  const configsByCategoryId = new Map<string, BudgetConfig>();
+  const overridesByKey = new Map<string, BudgetMonthlyOverride>();
+  const categoriesById = new Map(DEFAULT_FRENCH_CATEGORY_PACK.map((cat) => [cat.id, cat]));
+
+  return {
+    async getPlan(query) {
+      const configs = [...configsByCategoryId.values()];
+      const overrides = [...overridesByKey.values()];
+      if (query.view === 'year') {
+        const yearPlan = computeBudgetYearPlan({
+          year: query.year,
+          scope: query.scope,
+          categories: DEFAULT_FRENCH_CATEGORY_PACK,
+          configs,
+          overrides,
+          transactions: [],
+        });
+        return {
+          view: 'year',
+          year_plan: yearPlan,
+          latest_revision: rev,
+        };
+      }
+      return computeBudgetPlanForMonth({
+        month: query.month,
+        scope: query.scope,
+        categories: DEFAULT_FRENCH_CATEGORY_PACK,
+        configs,
+        overrides,
+        transactions: [],
+        latest_revision: rev,
+      });
+    },
+
+    async upsertConfig(categoryId, input) {
+      const cat = categoriesById.get(parseCategoryId(categoryId));
+      if (cat === undefined) {
+        return { ok: false, reason: 'category_not_found', message: 'Catégorie introuvable.' };
+      }
+
+      const nowIso = getNow().toISOString();
+      const existing = configsByCategoryId.get(categoryId);
+      const newRev = nextRev();
+      const saved: BudgetConfig = {
+        id: existing?.id ?? randomUUID(),
+        category_id: categoryId,
+        monthly_limit_cents: input.monthly_limit_cents,
+        currency: input.currency,
+        rollover_enabled: input.rollover_enabled,
+        rollover_start_month: input.rollover_enabled ? (input.rollover_start_month ?? null) : null,
+        rollover_cap_cents: input.rollover_cap_cents ?? null,
+        is_active: input.is_active,
+        revision: newRev,
+        created_at: existing?.created_at ?? nowIso,
+        updated_at: nowIso,
+        deleted_at: null,
+      };
+      configsByCategoryId.set(categoryId, saved);
+
+      let subcapsExceedParentWarning = false;
+      if (cat.parent_id === null && saved.is_active) {
+        let subSum = 0;
+        for (const cfg of configsByCategoryId.values()) {
+          if (!cfg.is_active || cfg.deleted_at !== null) continue;
+          if (cfg.currency !== saved.currency) continue;
+          const cfgCat = categoriesById.get(parseCategoryId(cfg.category_id));
+          if (cfgCat?.parent_id === cat.id) {
+            subSum += cfg.monthly_limit_cents;
+          }
+        }
+        subcapsExceedParentWarning = subSum > saved.monthly_limit_cents;
+      } else if (cat.parent_id !== null) {
+        const parentCfg = configsByCategoryId.get(cat.parent_id);
+        if (parentCfg !== undefined && parentCfg.is_active && parentCfg.deleted_at === null) {
+          let subSum = 0;
+          for (const cfg of configsByCategoryId.values()) {
+            if (!cfg.is_active || cfg.deleted_at !== null) continue;
+            if (cfg.currency !== parentCfg.currency) continue;
+            const cfgCat = categoriesById.get(parseCategoryId(cfg.category_id));
+            if (cfgCat?.parent_id === cat.parent_id) {
+              subSum += cfg.monthly_limit_cents;
+            }
+          }
+          subcapsExceedParentWarning = subSum > parentCfg.monthly_limit_cents;
+        }
+      }
+
+      return {
+        ok: true,
+        data: {
+          config: saved,
+          subcaps_exceed_parent_warning: subcapsExceedParentWarning,
+          latest_revision: newRev,
+        },
+      };
+    },
+
+    async deleteConfig(categoryId) {
+      const existing = configsByCategoryId.get(categoryId);
+      if (existing === undefined || existing.deleted_at !== null) {
+        return { ok: false, reason: 'not_found', message: 'Configuration budgétaire introuvable.' };
+      }
+      const newRev = nextRev();
+      configsByCategoryId.delete(categoryId);
+      for (const [key, ov] of overridesByKey.entries()) {
+        if (ov.category_id === categoryId) {
+          overridesByKey.delete(key);
+        }
+      }
+      return {
+        ok: true,
+        data: {
+          deleted_category_id: categoryId,
+          latest_revision: newRev,
+        },
+      };
+    },
+
+    async upsertOverride(categoryId, month, input) {
+      const cfg = configsByCategoryId.get(categoryId);
+      if (cfg === undefined || cfg.deleted_at !== null) {
+        return {
+          ok: false,
+          reason: 'config_not_found',
+          message: 'Aucune configuration budgétaire active pour cette catégorie.',
+        };
+      }
+      const key = `${categoryId}|${month}`;
+      const existing = overridesByKey.get(key);
+      const newRev = nextRev();
+      const saved: BudgetMonthlyOverride = {
+        id: existing?.id ?? randomUUID(),
+        budget_config_id: cfg.id,
+        category_id: categoryId,
+        budget_month: month,
+        override_limit_cents: input.override_limit_cents ?? null,
+        rollover_adjustment_cents: input.rollover_adjustment_cents,
+        note: input.note ?? null,
+        revision: newRev,
+        updated_at: getNow().toISOString(),
+        deleted_at: null,
+      };
+      overridesByKey.set(key, saved);
+      return {
+        ok: true,
+        data: {
+          override: saved,
+          latest_revision: newRev,
+        },
+      };
+    },
+  };
+}
+
 export function registerDomainRoutes(
   app: Hono<AppEnv>,
   deps: RouteDependencies,
@@ -598,6 +769,8 @@ export function registerDomainRoutes(
   const aiDispatcher =
     deps.aiBackfillDispatcher ?? createDefaultAiBackfillDispatcher(getNow);
   const budgetsRepo = deps.budgetsRepository ?? createDefaultBudgetsRepository(getNow);
+  const budgetMonarchRepo =
+    deps.budgetMonarchRepository ?? createDefaultBudgetMonarchRepository(getNow);
   const analyticsRepo =
     deps.analyticsRepository ?? createDefaultAnalyticsRepository(getNow);
   const deltaMutationRepo =
@@ -1195,6 +1368,148 @@ export function registerDomainRoutes(
     }
 
     return c.json(deleted, 200);
+  });
+
+  // ==========================================================================
+  // 3bis. Monarch Budgets, Rollover & Overrides (/api/budgets/plan|configs|overrides)
+  // ==========================================================================
+  app.get('/api/budgets/plan', async (c) => {
+    const parsedQuery = BudgetPlanQuerySchema.safeParse({
+      month: c.req.query('month'),
+      scope: c.req.query('scope'),
+      view: c.req.query('view'),
+      year: c.req.query('year'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de consultation du plan budgétaire invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const defaultMonth = getNow().toISOString().slice(0, 7);
+    const targetMonth = parsedQuery.data.month ?? defaultMonth;
+    const targetYear = parsedQuery.data.year ?? targetMonth.slice(0, 4);
+
+    const result = await budgetMonarchRepo.getPlan({
+      month: targetMonth,
+      scope: parsedQuery.data.scope,
+      view: parsedQuery.data.view,
+      year: targetYear,
+    });
+    return c.json(result, 200);
+  });
+
+  app.put('/api/budgets/configs/:categoryId', async (c) => {
+    const parsedParam = BudgetCategoryIdParamSchema.safeParse({
+      categoryId: c.req.param('categoryId'),
+    });
+    if (!parsedParam.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Identifiant de catégorie budgétaire invalide.',
+        { details: formatZodIssues(parsedParam.error) },
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UpsertBudgetConfigBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      const isSemanticValidation = parsedBody.error.issues.some(
+        (issue) => issue.code === 'custom' || issue.path.includes('rollover_start_month'),
+      );
+      return errorResponse(
+        c,
+        isSemanticValidation ? 422 : 400,
+        isSemanticValidation ? 'VALIDATION_ERROR' : 'BAD_REQUEST',
+        'Configuration budgétaire invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await budgetMonarchRepo.upsertConfig(
+      parsedParam.data.categoryId,
+      parsedBody.data,
+    );
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  app.delete('/api/budgets/configs/:categoryId', async (c) => {
+    const parsedParam = BudgetCategoryIdParamSchema.safeParse({
+      categoryId: c.req.param('categoryId'),
+    });
+    if (!parsedParam.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Identifiant de catégorie budgétaire invalide.',
+        { details: formatZodIssues(parsedParam.error) },
+      );
+    }
+
+    const outcome = await budgetMonarchRepo.deleteConfig(parsedParam.data.categoryId);
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  app.put('/api/budgets/overrides/:categoryId/:month', async (c) => {
+    const parsedParams = BudgetOverrideParamsSchema.safeParse({
+      categoryId: c.req.param('categoryId'),
+      month: c.req.param('month'),
+    });
+    if (!parsedParams.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de surcharge mensuelle budgétaire invalides.',
+        { details: formatZodIssues(parsedParams.error) },
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UpsertBudgetOverrideBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Corps d’ajustement mensuel budgétaire invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await budgetMonarchRepo.upsertOverride(
+      parsedParams.data.categoryId,
+      parsedParams.data.month,
+      parsedBody.data,
+    );
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
   });
 
   // ==========================================================================

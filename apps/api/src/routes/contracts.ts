@@ -10,6 +10,8 @@ import {
   AiRuleSuggestionStatusSchema,
   BankSchema,
   BudgetGroupSchema,
+  BudgetMonthSchema,
+  BudgetScopeSchema,
   CategoryIdSchema,
   CategorySchema,
   CategorySourceSchema,
@@ -26,6 +28,8 @@ import {
   RuleMatchModeSchema,
   SyncRevisionSchema,
   TransactionIdSchema,
+  UpsertBudgetConfigBodySchema,
+  UpsertBudgetOverrideBodySchema,
   toCents,
   toSyncRevision,
   type Account,
@@ -40,7 +44,12 @@ import {
   type ApiErrorCode,
   type ApiErrorEnvelope,
   type Bank,
+  type BudgetConfig,
   type BudgetGroup,
+  type BudgetMonthlyOverride,
+  type BudgetPlanResponse,
+  type BudgetScope,
+  type BudgetYearPlan,
   type Category,
   type CategoryId,
   type CategorySource,
@@ -57,6 +66,8 @@ import {
   type SyncRunStatus,
   type SyncTrigger,
   type TransactionId,
+  type UpsertBudgetConfigBody,
+  type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
 import { isEligibleForRuleRecalc, normalizeLabel } from '../db/dedup.js';
 
@@ -1832,4 +1843,92 @@ export interface AiCategorizationRepository {
   }): Promise<AiRuleSuggestionsListResult>;
   acceptRuleSuggestion(id: string): Promise<AcceptAiRuleSuggestionOutcome>;
   dismissRuleSuggestion(id: string): Promise<DismissAiRuleSuggestionOutcome>;
+}
+
+// ============================================================================
+// 9. Monarch Budgets, Rollover & Monthly Overrides Contracts (Lot 3)
+// ============================================================================
+
+export const BudgetPlanViewSchema = z.enum(['month', 'year']);
+export type BudgetPlanView = z.infer<typeof BudgetPlanViewSchema>;
+
+function isBudgetScope(value: string): value is BudgetScope {
+  return (
+    value === 'all_eur' ||
+    value === 'usd_only' ||
+    value === 'bank:boursobank' ||
+    value === 'bank:revolut' ||
+    value.startsWith('account:')
+  );
+}
+
+export const BudgetPlanQuerySchema = z.object({
+  month: BudgetMonthSchema.optional(),
+  scope: BudgetScopeSchema.refine(isBudgetScope).default('all_eur'),
+  view: BudgetPlanViewSchema.default('month'),
+  year: z.string().regex(/^\d{4}$/, 'Le paramètre year doit être une année YYYY.').optional(),
+});
+
+export { UpsertBudgetConfigBodySchema, UpsertBudgetOverrideBodySchema };
+
+export const BudgetCategoryIdParamSchema = z.object({
+  categoryId: z.string().uuid(),
+});
+
+export const BudgetOverrideParamsSchema = z.object({
+  categoryId: z.string().uuid(),
+  month: BudgetMonthSchema,
+});
+
+export interface BudgetConfigMutationResult {
+  readonly config: BudgetConfig;
+  readonly subcaps_exceed_parent_warning: boolean;
+  readonly latest_revision: SyncRevision;
+}
+
+export type UpsertBudgetConfigOutcome =
+  | { readonly ok: true; readonly data: BudgetConfigMutationResult }
+  | { readonly ok: false; readonly reason: 'category_not_found'; readonly message: string };
+
+export interface BudgetConfigDeleteResult {
+  readonly deleted_category_id: string;
+  readonly latest_revision: SyncRevision;
+}
+
+export type DeleteBudgetConfigOutcome =
+  | { readonly ok: true; readonly data: BudgetConfigDeleteResult }
+  | { readonly ok: false; readonly reason: 'not_found'; readonly message: string };
+
+export interface BudgetOverrideMutationResult {
+  readonly override: BudgetMonthlyOverride;
+  readonly latest_revision: SyncRevision;
+}
+
+export type UpsertBudgetOverrideOutcome =
+  | { readonly ok: true; readonly data: BudgetOverrideMutationResult }
+  | { readonly ok: false; readonly reason: 'config_not_found'; readonly message: string };
+
+export interface BudgetYearPlanApiResult {
+  readonly view: 'year';
+  readonly year_plan: BudgetYearPlan;
+  readonly latest_revision: number;
+}
+
+export interface BudgetMonarchRepository {
+  getPlan(query: {
+    readonly month: string;
+    readonly scope: BudgetScope;
+    readonly view: BudgetPlanView;
+    readonly year: string;
+  }): Promise<BudgetPlanResponse | BudgetYearPlanApiResult>;
+  upsertConfig(
+    categoryId: string,
+    input: UpsertBudgetConfigBody,
+  ): Promise<UpsertBudgetConfigOutcome>;
+  deleteConfig(categoryId: string): Promise<DeleteBudgetConfigOutcome>;
+  upsertOverride(
+    categoryId: string,
+    month: string,
+    input: UpsertBudgetOverrideBody,
+  ): Promise<UpsertBudgetOverrideOutcome>;
 }

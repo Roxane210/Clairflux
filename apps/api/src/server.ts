@@ -12,6 +12,9 @@ import {
   AiRuleSuggestionSchema,
   CLAIRFLUX_BUILD_VERSION,
   UNCATEGORIZED_CATEGORY_ID,
+  addMonthsToBudgetMonth,
+  computeBudgetPlanForMonth,
+  computeBudgetYearPlan,
   convertToEurCents,
   extractMerchantPatternForRule,
   getBankForDriveFolder,
@@ -32,6 +35,8 @@ import {
   type AiReviewItem,
   type AiRuleSuggestion,
   type Bank,
+  type BudgetConfig,
+  type BudgetMonthlyOverride,
   type Category,
   type CategoryId,
   type Currency,
@@ -62,13 +67,16 @@ import { createNeonClients, type NeonClients } from './db/client.js';
 import {
   ensureLot1CategoriesSchemaAndSeed,
   ensureLot2AiSchema,
+  ensureLot3BudgetMonarchSchema,
 } from './db/ensure-v2-schema.js';
 import {
   accounts,
   aiCategorizationRuns,
   aiRuleSuggestions,
   appliedClientMutations,
+  budgetConfigs,
   budgetLimits,
+  budgetMonthlyOverrides,
   categories,
   categorizationRules,
   driveFiles,
@@ -91,6 +99,7 @@ import {
   type ApkArtifactRepository,
   type ApkStatus,
   type BudgetItem,
+  type BudgetMonarchRepository,
   type CategoriesRepository,
   type CategoryView,
   type DeltaMutationRepository,
@@ -159,6 +168,8 @@ async function fetchLatestSyncRevision(clients: NeonClients): Promise<SyncRevisi
       COALESCE((SELECT MAX(revision) FROM categorization_rules), 0),
       COALESCE((SELECT MAX(revision) FROM ai_rule_suggestions), 0),
       COALESCE((SELECT MAX(revision) FROM budget_limits), 0),
+      COALESCE((SELECT MAX(revision) FROM budget_configs), 0),
+      COALESCE((SELECT MAX(revision) FROM budget_monthly_overrides), 0),
       COALESCE((SELECT MAX(revision) FROM drive_files), 0),
       COALESCE((SELECT MAX(revision) FROM drive_sync_runs), 0)
     )::bigint AS max_rev`,
@@ -3148,6 +3159,458 @@ export function createNeonAppDependencies(
     },
   };
 
+  function mapBudgetConfigRow(row: typeof budgetConfigs.$inferSelect): BudgetConfig {
+    return {
+      id: row.id,
+      category_id: row.categoryId,
+      monthly_limit_cents: row.monthlyLimitCents,
+      currency: row.currency,
+      rollover_enabled: row.rolloverEnabled,
+      rollover_start_month: row.rolloverStartMonth,
+      rollover_cap_cents: row.rolloverCapCents,
+      is_active: row.isActive,
+      revision: toSyncRevision(row.revision),
+      created_at: row.createdAt.toISOString(),
+      updated_at: row.updatedAt.toISOString(),
+      deleted_at: row.deletedAt !== null ? row.deletedAt.toISOString() : null,
+    };
+  }
+
+  function mapBudgetOverrideRow(
+    row: typeof budgetMonthlyOverrides.$inferSelect,
+    categoryId: string,
+  ): BudgetMonthlyOverride {
+    return {
+      id: row.id,
+      budget_config_id: row.budgetConfigId,
+      category_id: categoryId,
+      budget_month: row.budgetMonth,
+      override_limit_cents: row.overrideLimitCents,
+      rollover_adjustment_cents: row.rolloverAdjustmentCents,
+      note: row.note,
+      revision: toSyncRevision(row.revision),
+      updated_at: row.updatedAt.toISOString(),
+      deleted_at: row.deletedAt !== null ? row.deletedAt.toISOString() : null,
+    };
+  }
+
+  const budgetMonarchRepository: BudgetMonarchRepository = {
+    async getPlan(query) {
+      const endMonth = query.view === 'year' ? `${query.year}-12` : query.month;
+      const baseStartMonth = query.view === 'year' ? `${query.year}-01` : query.month;
+      const endDate =
+        query.view === 'year'
+          ? `${query.year}-12-31`
+          : (() => {
+              const [yStr, mStr] = query.month.split('-');
+              const lastDay = new Date(Date.UTC(Number(yStr), Number(mStr), 0)).getUTCDate();
+              return `${query.month}-${String(lastDay).padStart(2, '0')}`;
+            })();
+
+      const [catRows, cfgRows, accRows] = await Promise.all([
+        clients.httpDb
+          .select()
+          .from(categories)
+          .where(isNull(categories.deletedAt))
+          .orderBy(asc(categories.sortOrder), asc(categories.name)),
+        clients.httpDb
+          .select()
+          .from(budgetConfigs)
+          .where(and(isNull(budgetConfigs.deletedAt), eq(budgetConfigs.isActive, true))),
+        clients.httpDb.select().from(accounts).where(isNull(accounts.deletedAt)),
+      ]);
+
+      const earliestAllowedRolloverMonth = addMonthsToBudgetMonth(endMonth, -119);
+      let minMonth = baseStartMonth;
+      for (const cfg of cfgRows) {
+        if (cfg.rolloverEnabled && cfg.rolloverStartMonth !== null) {
+          const clampedStart =
+            cfg.rolloverStartMonth < earliestAllowedRolloverMonth
+              ? earliestAllowedRolloverMonth
+              : cfg.rolloverStartMonth;
+          if (clampedStart < minMonth) {
+            minMonth = clampedStart;
+          }
+        }
+      }
+      const minStartDate = `${minMonth}-01`;
+
+      const txConditions = [
+        isNull(transactions.deletedAt),
+        isNull(accounts.deletedAt),
+        eq(transactions.isInternalTransfer, false),
+        gte(transactions.bookingDate, minStartDate),
+        lte(transactions.bookingDate, endDate),
+      ];
+
+      let skipTxQuery = false;
+      if (query.scope === 'usd_only') {
+        txConditions.push(eq(transactions.currency, 'USD'));
+      } else if (query.scope.startsWith('account:')) {
+        txConditions.push(eq(transactions.accountId, query.scope.slice('account:'.length)));
+      } else if (query.scope === 'bank:boursobank' || query.scope === 'bank:revolut') {
+        const targetBank: Bank = query.scope === 'bank:boursobank' ? 'boursobank' : 'revolut';
+        const matchingAccountIds = accRows
+          .filter((a) => a.bank === targetBank)
+          .map((a) => a.id);
+        if (matchingAccountIds.length === 0) {
+          skipTxQuery = true;
+        } else {
+          txConditions.push(inArray(transactions.accountId, matchingAccountIds));
+        }
+      }
+
+      const [ovRows, txRows, latestRevision] = await Promise.all([
+        clients.httpDb
+          .select({
+            override: budgetMonthlyOverrides,
+            categoryId: budgetConfigs.categoryId,
+          })
+          .from(budgetMonthlyOverrides)
+          .innerJoin(budgetConfigs, eq(budgetMonthlyOverrides.budgetConfigId, budgetConfigs.id))
+          .where(
+            and(
+              isNull(budgetMonthlyOverrides.deletedAt),
+              isNull(budgetConfigs.deletedAt),
+              eq(budgetConfigs.isActive, true),
+              lte(budgetMonthlyOverrides.budgetMonth, endMonth),
+            ),
+          ),
+        skipTxQuery
+          ? Promise.resolve([])
+          : clients.httpDb
+              .select({
+                id: transactions.id,
+                accountId: transactions.accountId,
+                bank: accounts.bank,
+                bookingDate: transactions.bookingDate,
+                amountCents: transactions.amountCents,
+                currency: transactions.currency,
+                amountEurCents: transactions.amountEurCents,
+                categoryId: transactions.categoryId,
+                subcategoryId: transactions.subcategoryId,
+                isInternalTransfer: transactions.isInternalTransfer,
+              })
+              .from(transactions)
+              .innerJoin(accounts, eq(transactions.accountId, accounts.id))
+              .where(and(...txConditions)),
+        fetchLatestSyncRevision(clients),
+      ]);
+
+      const categoryInputs = catRows.map((c) => ({
+        id: c.id,
+        parent_id: c.parentId,
+        name: c.name,
+        budget_group: c.budgetGroup,
+        sort_order: c.sortOrder,
+        deleted_at: c.deletedAt,
+      }));
+
+      const configInputs = cfgRows.map(mapBudgetConfigRow);
+      const overrideInputs = ovRows.map(({ override, categoryId }) =>
+        mapBudgetOverrideRow(override, categoryId),
+      );
+      const accountInputs = accRows.map((a) => ({
+        id: a.id,
+        bank: a.bank,
+        currency: a.currency,
+      }));
+      const txInputs = txRows.map((t) => ({
+        id: t.id,
+        account_id: t.accountId,
+        bank: t.bank,
+        booking_date: t.bookingDate,
+        amount_cents: t.amountCents,
+        currency: t.currency,
+        amount_eur_cents: t.amountEurCents,
+        category_id: t.categoryId,
+        subcategory_id: t.subcategoryId,
+        is_internal_transfer: t.isInternalTransfer,
+      }));
+
+      if (query.view === 'year') {
+        const yearPlan = computeBudgetYearPlan({
+          year: query.year,
+          scope: query.scope,
+          categories: categoryInputs,
+          configs: configInputs,
+          overrides: overrideInputs,
+          transactions: txInputs,
+          accounts: accountInputs,
+        });
+        return {
+          view: 'year',
+          year_plan: yearPlan,
+          latest_revision: latestRevision,
+        };
+      }
+
+      return computeBudgetPlanForMonth({
+        month: query.month,
+        scope: query.scope,
+        categories: categoryInputs,
+        configs: configInputs,
+        overrides: overrideInputs,
+        transactions: txInputs,
+        accounts: accountInputs,
+        latest_revision: latestRevision,
+      });
+    },
+
+    async upsertConfig(categoryId, input) {
+      return clients.poolDb.transaction(async (tx) => {
+        const [cat] = await tx
+          .select()
+          .from(categories)
+          .where(and(eq(categories.id, categoryId), isNull(categories.deletedAt)))
+          .limit(1);
+
+        if (cat === undefined) {
+          return {
+            ok: false,
+            reason: 'category_not_found',
+            message: 'Catégorie introuvable.',
+          } as const;
+        }
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+        const rolloverStartMonth = input.rollover_enabled
+          ? (input.rollover_start_month ?? null)
+          : null;
+        const rolloverCapCents = input.rollover_cap_cents ?? null;
+
+        const [existing] = await tx
+          .select()
+          .from(budgetConfigs)
+          .where(and(eq(budgetConfigs.categoryId, categoryId), isNull(budgetConfigs.deletedAt)))
+          .limit(1);
+
+        let savedRow: typeof budgetConfigs.$inferSelect | undefined;
+        if (existing !== undefined) {
+          const [updated] = await tx
+            .update(budgetConfigs)
+            .set({
+              monthlyLimitCents: input.monthly_limit_cents,
+              currency: input.currency,
+              rolloverEnabled: input.rollover_enabled,
+              rolloverStartMonth,
+              rolloverCapCents,
+              isActive: input.is_active,
+              revision: rev,
+              updatedAt: now,
+            })
+            .where(eq(budgetConfigs.id, existing.id))
+            .returning();
+          savedRow = updated;
+        } else {
+          const [inserted] = await tx
+            .insert(budgetConfigs)
+            .values({
+              categoryId,
+              monthlyLimitCents: input.monthly_limit_cents,
+              currency: input.currency,
+              rolloverEnabled: input.rollover_enabled,
+              rolloverStartMonth,
+              rolloverCapCents,
+              isActive: input.is_active,
+              revision: rev,
+              updatedAt: now,
+            })
+            .returning();
+          savedRow = inserted;
+        }
+
+        if (savedRow === undefined) {
+          throw new Error('Failed to upsert budget config');
+        }
+
+        // Expand mirror into v1 budget_limits for active EUR root categories
+        if (cat.parentId === null) {
+          if (input.is_active && input.currency === 'EUR') {
+            await tx
+              .insert(budgetLimits)
+              .values({
+                category: cat.name,
+                limitCents: input.monthly_limit_cents,
+                currency: 'EUR',
+                revision: rev,
+                updatedAt: now,
+              })
+              .onConflictDoUpdate({
+                target: budgetLimits.category,
+                set: {
+                  limitCents: input.monthly_limit_cents,
+                  currency: 'EUR',
+                  revision: rev,
+                  updatedAt: now,
+                },
+              });
+          } else {
+            await tx.delete(budgetLimits).where(eq(budgetLimits.category, cat.name));
+          }
+        }
+
+        let subcapsExceedParentWarning = false;
+        const parentIdToCheck = cat.parentId === null ? cat.id : cat.parentId;
+        let parentCfg: typeof savedRow | undefined;
+        if (cat.parentId === null) {
+          parentCfg = savedRow.isActive ? savedRow : undefined;
+        } else {
+          const [foundParentCfg] = await tx
+            .select()
+            .from(budgetConfigs)
+            .where(
+              and(
+                eq(budgetConfigs.categoryId, cat.parentId),
+                isNull(budgetConfigs.deletedAt),
+                eq(budgetConfigs.isActive, true),
+              ),
+            )
+            .limit(1);
+          parentCfg = foundParentCfg;
+        }
+
+        if (parentCfg !== undefined) {
+          const subRows = await tx
+            .select({ monthlyLimitCents: budgetConfigs.monthlyLimitCents })
+            .from(budgetConfigs)
+            .innerJoin(categories, eq(budgetConfigs.categoryId, categories.id))
+            .where(
+              and(
+                eq(categories.parentId, parentIdToCheck),
+                isNull(categories.deletedAt),
+                isNull(budgetConfigs.deletedAt),
+                eq(budgetConfigs.isActive, true),
+                eq(budgetConfigs.currency, parentCfg.currency),
+              ),
+            );
+          const subSum = subRows.reduce((sum, r) => sum + r.monthlyLimitCents, 0);
+          subcapsExceedParentWarning = subSum > parentCfg.monthlyLimitCents;
+        }
+
+        return {
+          ok: true,
+          data: {
+            config: mapBudgetConfigRow(savedRow),
+            subcaps_exceed_parent_warning: subcapsExceedParentWarning,
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+
+    async deleteConfig(categoryId) {
+      return clients.poolDb.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(budgetConfigs)
+          .where(and(eq(budgetConfigs.categoryId, categoryId), isNull(budgetConfigs.deletedAt)))
+          .limit(1);
+
+        if (existing === undefined) {
+          return {
+            ok: false,
+            reason: 'not_found',
+            message: 'Configuration budgétaire introuvable.',
+          } as const;
+        }
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+        await tx
+          .update(budgetConfigs)
+          .set({ deletedAt: now, updatedAt: now, revision: rev })
+          .where(eq(budgetConfigs.id, existing.id));
+
+        await tx
+          .update(budgetMonthlyOverrides)
+          .set({ deletedAt: now, updatedAt: now, revision: rev })
+          .where(
+            and(
+              eq(budgetMonthlyOverrides.budgetConfigId, existing.id),
+              isNull(budgetMonthlyOverrides.deletedAt),
+            ),
+          );
+
+        const [cat] = await tx
+          .select({ parentId: categories.parentId, name: categories.name })
+          .from(categories)
+          .where(eq(categories.id, categoryId))
+          .limit(1);
+
+        if (cat !== undefined && cat.parentId === null) {
+          await tx.delete(budgetLimits).where(eq(budgetLimits.category, cat.name));
+        }
+
+        return {
+          ok: true,
+          data: {
+            deleted_category_id: categoryId,
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+
+    async upsertOverride(categoryId, month, input) {
+      return clients.poolDb.transaction(async (tx) => {
+        const [cfg] = await tx
+          .select()
+          .from(budgetConfigs)
+          .where(and(eq(budgetConfigs.categoryId, categoryId), isNull(budgetConfigs.deletedAt)))
+          .limit(1);
+
+        if (cfg === undefined) {
+          return {
+            ok: false,
+            reason: 'config_not_found',
+            message: 'Aucune configuration budgétaire active pour cette catégorie.',
+          } as const;
+        }
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+        const [saved] = await tx
+          .insert(budgetMonthlyOverrides)
+          .values({
+            budgetConfigId: cfg.id,
+            budgetMonth: month,
+            overrideLimitCents: input.override_limit_cents ?? null,
+            rolloverAdjustmentCents: input.rollover_adjustment_cents,
+            note: input.note ?? null,
+            revision: rev,
+            updatedAt: now,
+            deletedAt: null,
+          })
+          .onConflictDoUpdate({
+            target: [budgetMonthlyOverrides.budgetConfigId, budgetMonthlyOverrides.budgetMonth],
+            set: {
+              overrideLimitCents: input.override_limit_cents ?? null,
+              rolloverAdjustmentCents: input.rollover_adjustment_cents,
+              note: input.note ?? null,
+              revision: rev,
+              updatedAt: now,
+              deletedAt: null,
+            },
+          })
+          .returning();
+
+        if (saved === undefined) {
+          throw new Error('Failed to upsert budget monthly override');
+        }
+
+        return {
+          ok: true,
+          data: {
+            override: mapBudgetOverrideRow(saved, categoryId),
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+  };
+
   const analyticsRepository: NonNullable<AppDependencies['analyticsRepository']> = {
     async getOverview(query) {
       const [accountRows, txRows, usdRateMicro, latestRevision] = await Promise.all([
@@ -3246,12 +3709,27 @@ export function createNeonAppDependencies(
             )
           : gt(aiRuleSuggestions.revision, effectiveSince);
 
+      const budgetConfigFilter =
+        sinceDate !== null
+          ? or(gt(budgetConfigs.revision, effectiveSince), gt(budgetConfigs.updatedAt, sinceDate))
+          : gt(budgetConfigs.revision, effectiveSince);
+
+      const budgetOverrideFilter =
+        sinceDate !== null
+          ? or(
+              gt(budgetMonthlyOverrides.revision, effectiveSince),
+              gt(budgetMonthlyOverrides.updatedAt, sinceDate),
+            )
+          : gt(budgetMonthlyOverrides.revision, effectiveSince);
+
       const [
         accRows,
         txRows,
         noteRows,
         ruleRows,
         categoryRows,
+        budgetConfigRows,
+        budgetOverrideRows,
         allActiveCategoryNames,
         aiSuggestionRows,
         pendingReviewRows,
@@ -3273,6 +3751,15 @@ export function createNeonAppDependencies(
           .from(categories)
           .where(categoryFilter)
           .orderBy(asc(categories.sortOrder), asc(categories.name)),
+        clients.httpDb.select().from(budgetConfigs).where(budgetConfigFilter),
+        clients.httpDb
+          .select({
+            override: budgetMonthlyOverrides,
+            categoryId: budgetConfigs.categoryId,
+          })
+          .from(budgetMonthlyOverrides)
+          .innerJoin(budgetConfigs, eq(budgetMonthlyOverrides.budgetConfigId, budgetConfigs.id))
+          .where(budgetOverrideFilter),
         clients.httpDb
           .select({ id: categories.id, name: categories.name })
           .from(categories)
@@ -3428,6 +3915,28 @@ export function createNeonAppDependencies(
         maxPageRev = Math.max(maxPageRev, s.revision);
         upsertedAiSuggestions.push(mapAiRuleSuggestionRow(s, catNamesById));
       }
+      const upsertedBudgetConfigs: BudgetConfig[] = [];
+      const deletedBudgetConfigIds: string[] = [];
+      for (const cfg of budgetConfigRows) {
+        maxPageRev = Math.max(maxPageRev, cfg.revision);
+        if (cfg.deletedAt !== null) {
+          deletedBudgetConfigIds.push(cfg.id);
+        } else {
+          upsertedBudgetConfigs.push(mapBudgetConfigRow(cfg));
+        }
+      }
+
+      const upsertedBudgetOverrides: BudgetMonthlyOverride[] = [];
+      const deletedBudgetOverrideIds: string[] = [];
+      for (const { override, categoryId } of budgetOverrideRows) {
+        maxPageRev = Math.max(maxPageRev, override.revision);
+        if (override.deletedAt !== null) {
+          deletedBudgetOverrideIds.push(override.id);
+        } else {
+          upsertedBudgetOverrides.push(mapBudgetOverrideRow(override, categoryId));
+        }
+      }
+
       const pendingAiReviewCount = pendingReviewRows[0]?.count ?? 0;
 
       const lastRunRow = latestRunRows[0];
@@ -3475,6 +3984,11 @@ export function createNeonAppDependencies(
         },
         categorization_rules: { upserted: upsertedRules, deleted_ids: deletedRuleIds },
         categories: { upserted: upsertedCategories, deleted_ids: deletedCategoryIds },
+        budget_configs: { upserted: upsertedBudgetConfigs, deleted_ids: deletedBudgetConfigIds },
+        budget_monthly_overrides: {
+          upserted: upsertedBudgetOverrides,
+          deleted_ids: deletedBudgetOverrideIds,
+        },
         ai_rule_suggestions: upsertedAiSuggestions,
         pending_ai_review_count: pendingAiReviewCount,
         drive_sync_status: {
@@ -3701,6 +4215,7 @@ export function createNeonAppDependencies(
     aiCategorizationRepository,
     aiBackfillDispatcher,
     budgetsRepository,
+    budgetMonarchRepository,
     analyticsRepository,
     deltaMutationRepository,
     apk: apkRepository,
@@ -3721,9 +4236,10 @@ export function startServer(
   void (async () => {
     await ensureLot1CategoriesSchemaAndSeed(clients);
     await ensureLot2AiSchema(clients);
+    await ensureLot3BudgetMonarchSchema(clients);
   })().catch((err: unknown) => {
     const errName = err instanceof Error ? err.name : 'UnknownError';
-    console.error(`[api] Échec initialisation schéma Lot 1/2 (${errName}).`);
+    console.error(`[api] Échec initialisation schéma Lot 1/2/3 (${errName}).`);
   });
   const deps = createNeonAppDependencies(env, clients, internalWorkerToken);
   const app = createApp(deps);

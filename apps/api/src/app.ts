@@ -35,11 +35,20 @@ import {
   type AnalyticsOverviewResponse,
   type AnalyticsRepository,
   type AppEnv,
+  type BudgetConfigDeleteResult,
+  type BudgetConfigMutationResult,
   type BudgetDeleteResult,
   type BudgetItem,
+  type BudgetMonarchRepository,
+  type BudgetOverrideMutationResult,
+  type BudgetPlanView,
   type BudgetUpsertResult,
+  type BudgetYearPlanApiResult,
   type BudgetsListResult,
   type BudgetsRepository,
+  type DeleteBudgetConfigOutcome,
+  type UpsertBudgetConfigOutcome,
+  type UpsertBudgetOverrideOutcome,
   type CategoriesListResult,
   type CategoriesRepository,
   type CategoryDeleteResult,
@@ -120,11 +129,20 @@ export type {
   AnalyticsOverviewResponse,
   AnalyticsRepository,
   AppEnv,
+  BudgetConfigDeleteResult,
+  BudgetConfigMutationResult,
   BudgetDeleteResult,
   BudgetItem,
+  BudgetMonarchRepository,
+  BudgetOverrideMutationResult,
+  BudgetPlanView,
   BudgetUpsertResult,
+  BudgetYearPlanApiResult,
   BudgetsListResult,
   BudgetsRepository,
+  DeleteBudgetConfigOutcome,
+  UpsertBudgetConfigOutcome,
+  UpsertBudgetOverrideOutcome,
   CategoriesListResult,
   CategoriesRepository,
   CategoryDeleteResult,
@@ -281,6 +299,7 @@ export interface AppDependencies {
   readonly aiCategorizationRepository?: AiCategorizationRepository | undefined;
   readonly aiBackfillDispatcher?: AiBackfillDispatcher | undefined;
   readonly budgetsRepository?: BudgetsRepository | undefined;
+  readonly budgetMonarchRepository?: BudgetMonarchRepository | undefined;
   readonly analyticsRepository?: AnalyticsRepository | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
 }
