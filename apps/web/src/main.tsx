@@ -55,11 +55,13 @@ import {
 import { useOfflineStore } from './offline/useOfflineStore';
 
 const DashboardCharts = lazy(() => import('./features/dashboard/DashboardCharts'));
+const BudgetSection = lazy(() => import('./features/budget/BudgetSection'));
 const TransactionsSection = lazy(() => import('./features/ledger/TransactionsSection'));
 const BottomSheetNoteDialog = lazy(() => import('./features/ledger/BottomSheetNoteDialog'));
 
 const HEADING_BY_TAB: Readonly<Record<AppTab['kind'], string>> = {
   overview: 'overview-heading',
+  budget: 'budget-heading',
   transactions: 'ledger-heading',
   sync: 'sync-heading',
 };
@@ -163,14 +165,16 @@ function ClairFluxApp(): ReactElement {
 
   const kpiMetrics = useMemo(
     () =>
-      computeKpiMetrics(
-        dataset.accounts,
-        dataset.transactions,
-        bankFilter,
-        currencyMode,
-        dateBounds,
-      ),
-    [dataset.accounts, dataset.transactions, bankFilter, currencyMode, dateBounds],
+      activeTab.kind === 'overview'
+        ? computeKpiMetrics(
+            dataset.accounts,
+            dataset.transactions,
+            bankFilter,
+            currencyMode,
+            dateBounds,
+          )
+        : null,
+    [activeTab.kind, dataset.accounts, dataset.transactions, bankFilter, currencyMode, dateBounds],
   );
 
   const { selectedTx, selectedAccount, currentNote } = useMemo(
@@ -292,7 +296,9 @@ function ClairFluxApp(): ReactElement {
   }
 
   const showGlobalFilterBar =
-    activeTab.kind === 'overview' || activeTab.kind === 'transactions';
+    activeTab.kind === 'overview' ||
+    activeTab.kind === 'budget' ||
+    activeTab.kind === 'transactions';
 
   const renderTabContent = (): ReactElement => {
     switch (activeTab.kind) {
@@ -302,7 +308,7 @@ function ClairFluxApp(): ReactElement {
             <h2 id="overview-heading" tabIndex={-1} style={{ fontSize: '1.125rem' }}>
               Synthèse financière
             </h2>
-            <KpiSummaryCard {...kpiMetrics} periodLabel={dateBounds.label} />
+            {kpiMetrics ? <KpiSummaryCard {...kpiMetrics} periodLabel={dateBounds.label} /> : null}
             <Suspense fallback={<ChartsSkeleton />}>
               <DashboardCharts
                 accounts={dataset.accounts}
@@ -317,6 +323,24 @@ function ClairFluxApp(): ReactElement {
             </Suspense>
             <BudgetAlertsPanel budgets={dataset.budgets} />
           </>
+        );
+      case 'budget':
+        return (
+          <Suspense fallback={<ChartsSkeleton />}>
+            <BudgetSection
+              accounts={dataset.accounts}
+              transactions={dataset.transactions}
+              categories={dataset.categories}
+              budgetConfigs={dataset.budgetConfigs}
+              budgetMonthlyOverrides={dataset.budgetMonthlyOverrides}
+              bankFilter={bankFilter}
+              currencyMode={currencyMode}
+              isOnline={isOnline}
+              onUpsertBudgetConfig={store.upsertBudgetConfig}
+              onDeleteBudgetConfig={store.deleteBudgetConfig}
+              onUpsertBudgetOverride={store.upsertBudgetOverride}
+            />
+          </Suspense>
         );
       case 'transactions':
         return (
@@ -429,6 +453,7 @@ function ClairFluxApp(): ReactElement {
             currencyMode={currencyMode}
             timeRange={timeRange}
             dateBounds={dateBounds}
+            showTimeRange={activeTab.kind !== 'budget'}
             isOnline={isOnline}
             isSyncingDrive={isSyncingDrive}
             onChangeBankFilter={setBankFilter}

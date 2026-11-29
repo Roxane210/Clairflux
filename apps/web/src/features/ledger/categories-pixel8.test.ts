@@ -57,7 +57,7 @@ describe('Lot 1 — Pixel 8, Catégories 2 niveaux & Garde Hors-Ligne', () => {
     expect(html).toContain('env(safe-area-inset-left, 0px)');
 
     expect(html).toContain('@media (orientation: landscape) and (max-height: 500px)');
-    expect(html).toContain('calc(76px + env(safe-area-inset-left, 0px))');
+    expect(html).toContain('calc(88px + env(safe-area-inset-left, 0px))');
     expect(html).toContain('padding-inline-start: env(safe-area-inset-left, 0px)');
     expect(html).toContain('.cf-rail-meta');
     expect(html).toContain('inline-size: min(420px, 54dvw)');

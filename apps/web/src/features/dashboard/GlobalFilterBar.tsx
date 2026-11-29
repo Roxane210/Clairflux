@@ -14,6 +14,7 @@ export interface GlobalFilterBarProps {
   readonly currencyMode: CurrencyViewMode;
   readonly timeRange: TimeRangeFilter;
   readonly dateBounds: ResolvedDateBounds;
+  readonly showTimeRange?: boolean | undefined;
   readonly isOnline: boolean;
   readonly isSyncingDrive: boolean;
   readonly onChangeBankFilter: (filter: DashboardBankFilter) => void;
@@ -38,6 +39,7 @@ export const GlobalFilterBar = memo(function GlobalFilterBar({
   currencyMode,
   timeRange,
   dateBounds,
+  showTimeRange = true,
   isOnline,
   isSyncingDrive,
   onChangeBankFilter,
@@ -125,73 +127,77 @@ export const GlobalFilterBar = memo(function GlobalFilterBar({
         </button>
       </div>
 
-      <div className="cf-filter-row cf-filter-row-divided">
-        <div className="cf-scope-bar" role="group" aria-label="Période d’analyse">
-          {TIME_RANGE_OPTIONS.map((opt) => (
-            <button
-              key={opt.preset}
-              type="button"
-              className="cf-pill-btn"
-              aria-pressed={timeRange.preset === opt.preset}
-              onClick={() => handleSelectPreset(opt.preset)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
+      {showTimeRange ? (
+        <>
+          <div className="cf-filter-row cf-filter-row-divided">
+            <div className="cf-scope-bar" role="group" aria-label="Période d’analyse">
+              {TIME_RANGE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.preset}
+                  type="button"
+                  className="cf-pill-btn"
+                  aria-pressed={timeRange.preset === opt.preset}
+                  onClick={() => handleSelectPreset(opt.preset)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-        <span className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-          {formatFrenchShortDate(dateBounds.from)} → {formatFrenchShortDate(dateBounds.to)} ·{' '}
-          {dateBounds.granularity === 'day' ? 'Vue journalière' : 'Vue mensuelle'}
-        </span>
-      </div>
-
-      {timeRange.preset === 'custom' ? (
-        <div className="cf-filter-custom-row">
-          <div className="cf-field-group" style={{ minInlineSize: '160px', flex: '1 1 160px' }}>
-            <label htmlFor={fromInputId} className="cf-field-label" style={{ fontSize: '0.8125rem' }}>
-              Date de début
-            </label>
-            <input
-              id={fromInputId}
-              type="date"
-              className={`cf-field-input tabular-amount ${dateBounds.isCustomRangeInvalid ? 'user-invalid-fallback' : ''}`}
-              value={customFrom}
-              max={customTo || undefined}
-              required
-              aria-invalid={dateBounds.isCustomRangeInvalid}
-              aria-describedby={dateBounds.isCustomRangeInvalid ? rangeErrorId : undefined}
-              onChange={(e) => handleCustomDateChange('from', e.target.value)}
-            />
+            <span className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+              {formatFrenchShortDate(dateBounds.from)} → {formatFrenchShortDate(dateBounds.to)} ·{' '}
+              {dateBounds.granularity === 'day' ? 'Vue journalière' : 'Vue mensuelle'}
+            </span>
           </div>
 
-          <div className="cf-field-group" style={{ minInlineSize: '160px', flex: '1 1 160px' }}>
-            <label htmlFor={toInputId} className="cf-field-label" style={{ fontSize: '0.8125rem' }}>
-              Date de fin
-            </label>
-            <input
-              id={toInputId}
-              type="date"
-              className={`cf-field-input tabular-amount ${dateBounds.isCustomRangeInvalid ? 'user-invalid-fallback' : ''}`}
-              value={customTo}
-              min={customFrom || undefined}
-              required
-              aria-invalid={dateBounds.isCustomRangeInvalid}
-              aria-describedby={dateBounds.isCustomRangeInvalid ? rangeErrorId : undefined}
-              onChange={(e) => handleCustomDateChange('to', e.target.value)}
-            />
-          </div>
+          {timeRange.preset === 'custom' ? (
+            <div className="cf-filter-custom-row">
+              <div className="cf-field-group" style={{ minInlineSize: '160px', flex: '1 1 160px' }}>
+                <label htmlFor={fromInputId} className="cf-field-label" style={{ fontSize: '0.8125rem' }}>
+                  Date de début
+                </label>
+                <input
+                  id={fromInputId}
+                  type="date"
+                  className={`cf-field-input tabular-amount ${dateBounds.isCustomRangeInvalid ? 'user-invalid-fallback' : ''}`}
+                  value={customFrom}
+                  max={customTo || undefined}
+                  required
+                  aria-invalid={dateBounds.isCustomRangeInvalid}
+                  aria-describedby={dateBounds.isCustomRangeInvalid ? rangeErrorId : undefined}
+                  onChange={(e) => handleCustomDateChange('from', e.target.value)}
+                />
+              </div>
 
-          {dateBounds.isCustomRangeInvalid ? (
-            <p
-              id={rangeErrorId}
-              role="alert"
-              style={{ color: 'var(--danger)', fontSize: '0.8125rem', fontWeight: 600 }}
-            >
-              La date de début doit être antérieure ou égale à la date de fin.
-            </p>
+              <div className="cf-field-group" style={{ minInlineSize: '160px', flex: '1 1 160px' }}>
+                <label htmlFor={toInputId} className="cf-field-label" style={{ fontSize: '0.8125rem' }}>
+                  Date de fin
+                </label>
+                <input
+                  id={toInputId}
+                  type="date"
+                  className={`cf-field-input tabular-amount ${dateBounds.isCustomRangeInvalid ? 'user-invalid-fallback' : ''}`}
+                  value={customTo}
+                  min={customFrom || undefined}
+                  required
+                  aria-invalid={dateBounds.isCustomRangeInvalid}
+                  aria-describedby={dateBounds.isCustomRangeInvalid ? rangeErrorId : undefined}
+                  onChange={(e) => handleCustomDateChange('to', e.target.value)}
+                />
+              </div>
+
+              {dateBounds.isCustomRangeInvalid ? (
+                <p
+                  id={rangeErrorId}
+                  role="alert"
+                  style={{ color: 'var(--danger)', fontSize: '0.8125rem', fontWeight: 600 }}
+                >
+                  La date de début doit être antérieure ou égale à la date de fin.
+                </p>
+              ) : null}
+            </div>
           ) : null}
-        </div>
+        </>
       ) : null}
     </section>
   );

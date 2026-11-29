@@ -263,6 +263,36 @@ export function applyDeltaToDataset(
         ? 0
         : current.pending_ai_review_count;
 
+  const budgetConfigMap = new Map(
+    (reset ? [] : (current.budgetConfigs ?? [])).map((cfg) => [cfg.id, cfg] as const),
+  );
+  if (delta.budget_configs !== undefined) {
+    for (const deletedId of delta.budget_configs.deleted_ids) {
+      budgetConfigMap.delete(deletedId);
+    }
+    for (const cfg of delta.budget_configs.upserted) {
+      budgetConfigMap.set(cfg.id, cfg);
+    }
+  }
+  const sortedBudgetConfigs = [...budgetConfigMap.values()].sort((left, right) =>
+    left.category_id.localeCompare(right.category_id),
+  );
+
+  const budgetOverrideMap = new Map(
+    (reset ? [] : (current.budgetMonthlyOverrides ?? [])).map((ov) => [ov.id, ov] as const),
+  );
+  if (delta.budget_monthly_overrides !== undefined) {
+    for (const deletedId of delta.budget_monthly_overrides.deleted_ids) {
+      budgetOverrideMap.delete(deletedId);
+    }
+    for (const ov of delta.budget_monthly_overrides.upserted) {
+      budgetOverrideMap.set(ov.id, ov);
+    }
+  }
+  const sortedBudgetOverrides = [...budgetOverrideMap.values()].sort((left, right) =>
+    left.budget_month.localeCompare(right.budget_month),
+  );
+
   return {
     accounts: [...accountMap.values()],
     transactions: sortedTransactions,
@@ -278,6 +308,14 @@ export function applyDeltaToDataset(
       : {}),
     ...(nextPendingAiReviewCount !== undefined
       ? { pending_ai_review_count: nextPendingAiReviewCount }
+      : {}),
+    ...(current.budgetConfigs !== undefined || delta.budget_configs !== undefined || reset
+      ? { budgetConfigs: sortedBudgetConfigs }
+      : {}),
+    ...(current.budgetMonthlyOverrides !== undefined ||
+    delta.budget_monthly_overrides !== undefined ||
+    reset
+      ? { budgetMonthlyOverrides: sortedBudgetOverrides }
       : {}),
     budgets: current.budgets,
     driveFiles,

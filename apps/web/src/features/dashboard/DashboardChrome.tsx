@@ -12,13 +12,18 @@ import { ApkDownloadCard } from '../apk/ApkDownloadCard';
 import { BANK_LABELS, type AppTab, type BudgetLimit } from './types';
 
 // ============================================================================
-// Navigation Items (3 Primary Tabs — Responsive < 1024px Bottom Bar / >= 1024px Rail)
+// Navigation Items (4 Primary Tabs — Responsive < 1024px Bottom Bar / >= 1024px Rail)
 // ============================================================================
 
-const NAV_ITEMS: readonly { readonly tab: AppTab; readonly label: string }[] = [
-  { tab: { kind: 'overview' }, label: 'Synthèse' },
-  { tab: { kind: 'transactions' }, label: 'Transactions' },
-  { tab: { kind: 'sync' }, label: 'Synchro Drive' },
+const NAV_ITEMS: readonly {
+  readonly tab: AppTab;
+  readonly label: string;
+  readonly ariaLabel: string;
+}[] = [
+  { tab: { kind: 'overview' }, label: 'Synthèse', ariaLabel: 'Synthèse financière' },
+  { tab: { kind: 'budget' }, label: 'Budget', ariaLabel: 'Budget mensuel et annuel' },
+  { tab: { kind: 'transactions' }, label: 'Transactions', ariaLabel: 'Transactions et règles' },
+  { tab: { kind: 'sync' }, label: 'Synchro', ariaLabel: 'Synchronisation Google Drive' },
 ];
 
 export interface BottomTabBarProps {
@@ -38,8 +43,8 @@ export const BottomTabBar = memo(function BottomTabBar({
         const isCurrent = item.tab.kind === activeTab.kind;
         const showOutbox = item.tab.kind === 'sync' && pendingOutboxCount > 0;
         const accessibleLabel = showOutbox
-          ? `${item.label} (${pendingOutboxCount} modification(s) en attente)`
-          : item.label;
+          ? `${item.ariaLabel} (${pendingOutboxCount} modification(s) en attente)`
+          : item.ariaLabel;
 
         return (
           <button
@@ -82,7 +87,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     <aside className="cf-rail" aria-label="Navigation principale">
       <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
         <div>
-          <h2 style={{ fontSize: '1.125rem' }}>ClairFlux</h2>
+          <h2 className="cf-rail-title">ClairFlux</h2>
           <p className="cf-rail-meta">
             BoursoBank · Revolut
           </p>

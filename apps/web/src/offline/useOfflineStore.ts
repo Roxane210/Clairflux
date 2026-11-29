@@ -3,6 +3,8 @@ import {
   AiReviewItemSchema,
   AiRuleSuggestionSchema,
   ApiErrorEnvelopeSchema,
+  BudgetConfigSchema,
+  BudgetMonthlyOverrideSchema,
   CategorySchema,
   parseRuleId,
   toSyncRevision,
@@ -11,7 +13,10 @@ import {
   type AiReviewItem,
   type AiRuleSuggestion,
   type Bank,
+  type BudgetConfig,
   type BudgetGroup,
+  type BudgetMonth,
+  type BudgetMonthlyOverride,
   type CategorizationRule,
   type Category,
   type CategoryId,
@@ -21,6 +26,8 @@ import {
   type Transaction,
   type TransactionId,
   type TransactionNote,
+  type UpsertBudgetConfigBody,
+  type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
@@ -53,6 +60,9 @@ export const CATEGORY_OFFLINE_MESSAGE =
 export const AI_OFFLINE_MESSAGE =
   'Catégorisation IA Gemini indisponible hors-ligne — connexion requise.' as const;
 
+export const BUDGET_OFFLINE_MESSAGE =
+  'Édition des budgets indisponible hors-ligne — connexion requise.' as const;
+
 export interface AiBackfillStatusSummary {
   readonly run: AiCategorizationRun | null;
   readonly pending_review_count: number;
@@ -60,6 +70,10 @@ export interface AiBackfillStatusSummary {
 }
 
 export type AiActionResult =
+  | { readonly ok: true; readonly message: string }
+  | { readonly ok: false; readonly message: string };
+
+export type BudgetActionResult =
   | { readonly ok: true; readonly message: string }
   | { readonly ok: false; readonly message: string };
 
@@ -139,6 +153,16 @@ export interface OfflineStoreApi {
   ) => Promise<AiActionResult>;
   readonly acceptAiRuleSuggestion: (id: string) => Promise<AiActionResult>;
   readonly dismissAiRuleSuggestion: (id: string) => Promise<AiActionResult>;
+  readonly upsertBudgetConfig: (
+    categoryId: string,
+    payload: UpsertBudgetConfigBody,
+  ) => Promise<BudgetActionResult>;
+  readonly deleteBudgetConfig: (categoryId: string) => Promise<BudgetActionResult>;
+  readonly upsertBudgetOverride: (
+    categoryId: string,
+    month: BudgetMonth,
+    payload: UpsertBudgetOverrideBody,
+  ) => Promise<BudgetActionResult>;
   readonly syncFromServer: () => Promise<void>;
   readonly flushNow: () => Promise<void>;
 }
@@ -193,6 +217,16 @@ export interface OfflineController {
   resolveAiReviewDecisions(decisions: readonly ResolveAiReviewDecision[]): Promise<AiActionResult>;
   acceptAiRuleSuggestion(id: string): Promise<AiActionResult>;
   dismissAiRuleSuggestion(id: string): Promise<AiActionResult>;
+  upsertBudgetConfig(
+    categoryId: string,
+    payload: UpsertBudgetConfigBody,
+  ): Promise<BudgetActionResult>;
+  deleteBudgetConfig(categoryId: string): Promise<BudgetActionResult>;
+  upsertBudgetOverride(
+    categoryId: string,
+    month: BudgetMonth,
+    payload: UpsertBudgetOverrideBody,
+  ): Promise<BudgetActionResult>;
   syncFromServer(): Promise<void>;
   flushNow(): Promise<void>;
 }
@@ -478,7 +512,7 @@ export function createOfflineController(
 
     const requestJsonApi = async (
       path: `/api/${string}`,
-      method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+      method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
       bodyPayload: Record<string, unknown> | null,
       fallbackError: string,
       offlineMessage: string,
@@ -957,6 +991,129 @@ export function createOfflineController(
         'Suggestion de règle ignorée.',
       );
 
+    async function upsertBudgetConfig(
+      categoryId: string,
+      payload: UpsertBudgetConfigBody,
+    ): Promise<BudgetActionResult> {
+      const apiOutcome = await requestJsonApi(
+        `/api/budgets/configs/${encodeURIComponent(categoryId)}`,
+        'PUT',
+        { ...payload },
+        'Impossible d’enregistrer le budget',
+        BUDGET_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      let nextConfigs: readonly BudgetConfig[] = state.dataset.budgetConfigs ?? [];
+      let subcapWarning = false;
+      if (typeof apiOutcome.json === 'object' && apiOutcome.json !== null) {
+        if ('config' in apiOutcome.json) {
+          const parsedConfig = BudgetConfigSchema.safeParse(
+            Reflect.get(apiOutcome.json, 'config'),
+          );
+          if (parsedConfig.success) {
+            nextConfigs = [
+              ...nextConfigs.filter(
+                (cfg) =>
+                  cfg.id !== parsedConfig.data.id &&
+                  cfg.category_id !== parsedConfig.data.category_id,
+              ),
+              parsedConfig.data,
+            ];
+          }
+        }
+        if ('subcaps_exceed_parent_warning' in apiOutcome.json) {
+          subcapWarning = Reflect.get(apiOutcome.json, 'subcaps_exceed_parent_warning') === true;
+        }
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        budgetConfigs: nextConfigs,
+        syncedAt: nowProvider(),
+      };
+      const message = subcapWarning
+        ? 'Budget enregistré (attention : la somme des sous-plafonds dépasse le plafond parent).'
+        : 'Budget enregistré.';
+      return finalizeCategoryDataset(nextDataset, message);
+    }
+
+    async function deleteBudgetConfig(categoryId: string): Promise<BudgetActionResult> {
+      const apiOutcome = await requestJsonApi(
+        `/api/budgets/configs/${encodeURIComponent(categoryId)}`,
+        'DELETE',
+        null,
+        'Impossible de supprimer le budget',
+        BUDGET_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        budgetConfigs: (state.dataset.budgetConfigs ?? []).filter(
+          (cfg) => cfg.category_id !== categoryId,
+        ),
+        budgetMonthlyOverrides: (state.dataset.budgetMonthlyOverrides ?? []).filter(
+          (ov) => ov.category_id !== categoryId,
+        ),
+        syncedAt: nowProvider(),
+      };
+      return finalizeCategoryDataset(nextDataset, 'Budget supprimé.');
+    }
+
+    async function upsertBudgetOverride(
+      categoryId: string,
+      month: BudgetMonth,
+      payload: UpsertBudgetOverrideBody,
+    ): Promise<BudgetActionResult> {
+      const apiOutcome = await requestJsonApi(
+        `/api/budgets/overrides/${encodeURIComponent(categoryId)}/${encodeURIComponent(month)}`,
+        'PUT',
+        { ...payload },
+        'Impossible d’enregistrer l’ajustement mensuel',
+        BUDGET_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      let nextOverrides: readonly BudgetMonthlyOverride[] =
+        state.dataset.budgetMonthlyOverrides ?? [];
+      if (
+        typeof apiOutcome.json === 'object' &&
+        apiOutcome.json !== null &&
+        'override' in apiOutcome.json
+      ) {
+        const parsedOv = BudgetMonthlyOverrideSchema.safeParse(
+          Reflect.get(apiOutcome.json, 'override'),
+        );
+        if (parsedOv.success) {
+          nextOverrides = [
+            ...nextOverrides.filter(
+              (ov) =>
+                ov.id !== parsedOv.data.id &&
+                !(
+                  ov.category_id === parsedOv.data.category_id &&
+                  ov.budget_month === parsedOv.data.budget_month
+                ),
+            ),
+            parsedOv.data,
+          ];
+        }
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        budgetMonthlyOverrides: nextOverrides,
+        syncedAt: nowProvider(),
+      };
+      return finalizeCategoryDataset(nextDataset, `Ajustement enregistré pour ${month}.`);
+    }
+
     return {
       getState(): OfflineStoreState {
       return state;
@@ -1382,6 +1539,9 @@ export function createOfflineController(
     resolveAiReviewDecisions,
     acceptAiRuleSuggestion,
     dismissAiRuleSuggestion,
+    upsertBudgetConfig,
+    deleteBudgetConfig,
+    upsertBudgetOverride,
     syncFromServer,
     flushNow,
   };
@@ -1527,6 +1687,20 @@ export function useOfflineStore(
     (id: string) => controller.dismissAiRuleSuggestion(id),
     [controller],
   );
+  const upsertBudgetConfig = useCallback(
+    (categoryId: string, payload: UpsertBudgetConfigBody) =>
+      controller.upsertBudgetConfig(categoryId, payload),
+    [controller],
+  );
+  const deleteBudgetConfig = useCallback(
+    (categoryId: string) => controller.deleteBudgetConfig(categoryId),
+    [controller],
+  );
+  const upsertBudgetOverride = useCallback(
+    (categoryId: string, month: BudgetMonth, payload: UpsertBudgetOverrideBody) =>
+      controller.upsertBudgetOverride(categoryId, month, payload),
+    [controller],
+  );
   const syncFromServer = useCallback(() => controller.syncFromServer(), [controller]);
   const flushNow = useCallback(() => controller.flushNow(), [controller]);
 
@@ -1558,6 +1732,9 @@ export function useOfflineStore(
     resolveAiReviewDecisions,
     acceptAiRuleSuggestion,
     dismissAiRuleSuggestion,
+    upsertBudgetConfig,
+    deleteBudgetConfig,
+    upsertBudgetOverride,
     syncFromServer,
     flushNow,
   };

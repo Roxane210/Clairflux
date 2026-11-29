@@ -14,6 +14,8 @@ import {
   type AccountType,
   type AiRuleSuggestion,
   type Bank,
+  type BudgetConfig,
+  type BudgetMonthlyOverride,
   type CategorizationRule,
   type Category,
   type Cents,
@@ -42,6 +44,7 @@ export * from './periodFilter';
 
 export type AppTab =
   | { readonly kind: 'overview' }
+  | { readonly kind: 'budget' }
   | { readonly kind: 'transactions' }
   | { readonly kind: 'sync' };
 
@@ -75,6 +78,8 @@ export type ClairFluxDataset = {
   readonly notes: readonly TransactionNote[];
   readonly rules: readonly CategorizationRule[];
   readonly categories?: readonly Category[] | undefined;
+  readonly budgetConfigs?: readonly BudgetConfig[] | undefined;
+  readonly budgetMonthlyOverrides?: readonly BudgetMonthlyOverride[] | undefined;
   readonly ai_rule_suggestions?: readonly AiRuleSuggestion[] | undefined;
   readonly pending_ai_review_count?: number | undefined;
   readonly budgets: readonly BudgetLimit[];
@@ -1089,6 +1094,8 @@ export const EMPTY_LIVE_DATASET: ClairFluxDataset = {
   notes: [],
   rules: [],
   categories: [],
+  budgetConfigs: [],
+  budgetMonthlyOverrides: [],
   ai_rule_suggestions: [],
   pending_ai_review_count: 0,
   budgets: [],
@@ -1103,6 +1110,8 @@ export const INITIAL_SEED_DATASET: ClairFluxDataset = {
   notes: INITIAL_NOTES,
   rules: INITIAL_RULES,
   categories: DEFAULT_FRENCH_CATEGORY_PACK,
+  budgetConfigs: [],
+  budgetMonthlyOverrides: [],
   ai_rule_suggestions: [],
   pending_ai_review_count: 0,
   budgets: INITIAL_BUDGETS,

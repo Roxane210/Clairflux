@@ -126,6 +126,10 @@
         gap: 16px;
       }
 
+      .cf-rail-title {
+        font-size: 1.125rem;
+      }
+
       .cf-rail-meta {
         font-size: 0.8125rem;
         color: var(--text-secondary);
@@ -156,7 +160,7 @@
         inset-inline: 0;
         z-index: 20;
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         block-size: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom, 0px));
         padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
         padding-block-end: env(safe-area-inset-bottom, 0px);
@@ -169,15 +173,15 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 8px;
+        gap: 6px;
         min-block-size: 44px;
         min-inline-size: 44px;
-        padding-inline: 8px;
+        padding-inline: 4px;
         border: 0;
         background: transparent;
         color: var(--text-secondary);
         font-family: var(--font-sans);
-        font-size: 0.75rem;
+        font-size: 0.72rem;
         font-weight: 600;
         cursor: pointer;
         text-align: center;
@@ -201,6 +205,26 @@
         color: var(--warning);
         font-size: 0.6875rem;
         font-weight: 700;
+      }
+
+      .cf-bottom-nav .cf-nav-btn {
+        overflow: hidden;
+        max-inline-size: 100%;
+        min-inline-size: 0;
+        font-size: clamp(0.65rem, 2.7vw, 0.72rem);
+      }
+
+      .cf-bottom-nav .cf-nav-btn > span:first-child {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-inline-size: 100%;
+      }
+
+      .cf-bottom-nav .cf-nav-badge {
+        position: absolute;
+        inset-block-start: 4px;
+        inset-inline-end: 4px;
       }
 
       .cf-nav-btn:focus-visible,
@@ -537,7 +561,8 @@
         color: var(--warning);
       }
 
-      .cf-budget-status[data-level='danger'] {
+      .cf-budget-status[data-level='danger'],
+      .cf-budget-status[data-level='exceeded'] {
         color: var(--danger);
       }
 
@@ -563,8 +588,104 @@
         background: var(--warning);
       }
 
-      .cf-budget-fill[data-level='danger'] {
+      .cf-budget-fill[data-level='danger'],
+      .cf-budget-fill[data-level='exceeded'] {
         background: var(--danger);
+      }
+
+      .cf-budget-row-deferred {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 96px;
+      }
+
+      .cf-budget-subcap {
+        padding-inline-start: 28px;
+        border-inline-start: 2px solid var(--border-subtle);
+        background: var(--bg-canvas);
+      }
+
+      .cf-budget-pillars-container {
+        container: budget-pillars / inline-size;
+      }
+
+      .cf-budget-pillars-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .cf-budget-pillars-grid > .cf-kpi-cell {
+        border-block-end: 1px solid var(--border-subtle);
+      }
+
+      .cf-budget-pillars-grid > .cf-kpi-cell:last-child {
+        border-block-end: 0;
+      }
+
+      @container budget-pillars (min-width: 560px) {
+        .cf-budget-pillars-grid {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+
+        .cf-budget-pillars-grid > .cf-kpi-cell {
+          border-block-end: 0;
+          border-inline-end: 1px solid var(--border-subtle);
+        }
+
+        .cf-budget-pillars-grid > .cf-kpi-cell:last-child {
+          border-inline-end: 0;
+        }
+      }
+
+      .cf-budget-year-wrap {
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        scrollbar-gutter: stable;
+      }
+
+      .cf-budget-year-table {
+        inline-size: 100%;
+        min-inline-size: 920px;
+        border-collapse: collapse;
+        text-align: end;
+      }
+
+      .cf-budget-year-table th,
+      .cf-budget-year-table td {
+        padding: 8px 10px;
+      }
+
+      .cf-budget-year-table th:first-child,
+      .cf-budget-year-table td:first-child {
+        position: sticky;
+        inset-inline-start: 0;
+        z-index: 1;
+        background: var(--bg-surface);
+        text-align: start;
+        border-inline-end: 1px solid var(--border-subtle);
+      }
+
+      [popover].cf-popover {
+        margin: auto;
+        max-inline-size: min(460px, calc(100dvw - 32px));
+        max-block-size: 75dvh;
+        overflow-y: auto;
+        padding: 16px;
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-surface);
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        box-shadow: 0 12px 32px rgb(20 23 26 / 0.14);
+      }
+
+      [popover].cf-popover::backdrop {
+        background: rgb(20 23 26 / 0.25);
+      }
+
+      .cf-popover-fallback {
+        padding: 12px;
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-control);
+        background: var(--bg-canvas);
       }
 
       .cf-budget-threshold {
@@ -861,8 +982,9 @@
         .cf-rail {
           position: sticky;
           inset-block-start: 0;
-          flex: 0 0 calc(76px + env(safe-area-inset-left, 0px));
-          inline-size: calc(76px + env(safe-area-inset-left, 0px));
+          flex: 0 0 calc(88px + env(safe-area-inset-left, 0px));
+          inline-size: calc(88px + env(safe-area-inset-left, 0px));
+          overflow-x: hidden;
           padding-block: calc(10px + env(safe-area-inset-top, 0px))
             calc(10px + env(safe-area-inset-bottom, 0px));
           padding-inline-end: 6px;
@@ -873,6 +995,14 @@
           justify-content: space-between;
           background: var(--bg-surface);
           border-inline-end: 1px solid var(--border-subtle);
+        }
+
+        .cf-rail-title {
+          font-size: 0.875rem;
+          text-align: center;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
 
         .cf-rail-meta {
@@ -891,10 +1021,19 @@
           gap: 2px;
           min-block-size: 44px;
           min-inline-size: 44px;
+          max-inline-size: 100%;
+          overflow: hidden;
           padding: 6px 4px;
           border-radius: var(--radius-control);
-          font-size: 0.6875rem;
+          font-size: 0.65rem;
           line-height: 1.15;
+        }
+
+        .cf-rail .cf-nav-btn > span:first-child {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          max-inline-size: 100%;
         }
 
         .cf-rail .cf-nav-btn[aria-current='page'] {
