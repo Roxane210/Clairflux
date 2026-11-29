@@ -4,6 +4,10 @@ import {
   AiRuleSuggestionSchema,
 } from './ai.js';
 import {
+  BudgetConfigSchema,
+  BudgetMonthlyOverrideSchema,
+} from './budgets.js';
+import {
   AiReviewStatusSchema,
   CategoryIdSchema,
   CategorySchema,
@@ -11,6 +15,7 @@ import {
 } from './categories.js';
 
 export * from './ai.js';
+export * from './budgets.js';
 export * from './categories.js';
 
 // ============================================================================
@@ -188,7 +193,7 @@ export const AllowedDriveFolderIdSchema = z.enum([
 
 export const EUR_FX_RATE_MICRO: FxRateMicro = toFxRateMicro(1_000_000);
 export const CLAIRFLUX_DELTA_SCHEMA_VERSION = '1.0.0' as const;
-export const CLAIRFLUX_BUILD_VERSION = '1.1.0-build.2' as const;
+export const CLAIRFLUX_BUILD_VERSION = '1.1.0-build.3' as const;
 
 export function isAllowedDriveFolderId(
   folderId: string,
@@ -404,6 +409,18 @@ export const DeltaSyncResponseSchema = z.object({
     .object({
       upserted: z.array(CategorySchema),
       deleted_ids: z.array(CategoryIdSchema),
+    })
+    .optional(),
+  budget_configs: z
+    .object({
+      upserted: z.array(BudgetConfigSchema),
+      deleted_ids: z.array(z.string().uuid()),
+    })
+    .optional(),
+  budget_monthly_overrides: z
+    .object({
+      upserted: z.array(BudgetMonthlyOverrideSchema),
+      deleted_ids: z.array(z.string().uuid()),
     })
     .optional(),
   ai_rule_suggestions: z.array(AiRuleSuggestionSchema).optional(),

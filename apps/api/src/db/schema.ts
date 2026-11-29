@@ -638,6 +638,76 @@ export const aiRuleSuggestions = pgTable(
   ],
 );
 
+export const budgetConfigs = pgTable(
+  'budget_configs',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    categoryId: uuid('category_id')
+      .notNull()
+      .references(() => categories.id, { onDelete: 'restrict' }),
+    monthlyLimitCents: bigint('monthly_limit_cents', { mode: 'number' }).notNull(),
+    currency: currencyEnum('currency').notNull().default('EUR'),
+    rolloverEnabled: boolean('rollover_enabled').notNull().default(false),
+    rolloverStartMonth: varchar('rollover_start_month', { length: 7 }),
+    rolloverCapCents: bigint('rollover_cap_cents', { mode: 'number' }),
+    isActive: boolean('is_active').notNull().default(true),
+    revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
+  },
+  (t) => [
+    uniqueIndex('uq_budget_configs_active_category')
+      .on(t.categoryId)
+      .where(sql`deleted_at IS NULL`),
+    check('chk_budget_configs_limit_positive', sql`monthly_limit_cents > 0`),
+    check(
+      'chk_budget_configs_rollover_cap_non_negative',
+      sql`rollover_cap_cents IS NULL OR rollover_cap_cents >= 0`,
+    ),
+    check(
+      'chk_budget_configs_rollover_start_format',
+      sql`rollover_start_month IS NULL OR rollover_start_month ~ '^\\d{4}-(0[1-9]|1[0-2])$'`,
+    ),
+    check(
+      'chk_budget_configs_rollover_requires_start',
+      sql`rollover_enabled = false OR rollover_start_month IS NOT NULL`,
+    ),
+    index('idx_budget_configs_revision').on(t.revision),
+  ],
+);
+
+export const budgetMonthlyOverrides = pgTable(
+  'budget_monthly_overrides',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    budgetConfigId: uuid('budget_config_id')
+      .notNull()
+      .references(() => budgetConfigs.id, { onDelete: 'cascade' }),
+    budgetMonth: varchar('budget_month', { length: 7 }).notNull(),
+    overrideLimitCents: bigint('override_limit_cents', { mode: 'number' }),
+    rolloverAdjustmentCents: bigint('rollover_adjustment_cents', { mode: 'number' })
+      .notNull()
+      .default(0),
+    note: varchar('note', { length: 300 }),
+    revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
+  },
+  (t) => [
+    unique('uq_budget_monthly_overrides_config_month').on(t.budgetConfigId, t.budgetMonth),
+    check(
+      'chk_budget_overrides_month_format',
+      sql`budget_month ~ '^\\d{4}-(0[1-9]|1[0-2])$'`,
+    ),
+    check(
+      'chk_budget_overrides_limit_non_negative',
+      sql`override_limit_cents IS NULL OR override_limit_cents >= 0`,
+    ),
+    index('idx_budget_overrides_revision').on(t.revision),
+  ],
+);
+
 // ============================================================================
 // Drizzle Relations
 // ============================================================================
@@ -767,6 +837,21 @@ export const aiRuleSuggestionsRelations = relations(aiRuleSuggestions, ({ one })
   }),
 }));
 
+export const budgetConfigsRelations = relations(budgetConfigs, ({ one, many }) => ({
+  category: one(categories, {
+    fields: [budgetConfigs.categoryId],
+    references: [categories.id],
+  }),
+  overrides: many(budgetMonthlyOverrides),
+}));
+
+export const budgetMonthlyOverridesRelations = relations(budgetMonthlyOverrides, ({ one }) => ({
+  budgetConfig: one(budgetConfigs, {
+    fields: [budgetMonthlyOverrides.budgetConfigId],
+    references: [budgetConfigs.id],
+  }),
+}));
+
 // ============================================================================
 // Single Source of Truth Inferred Row Types
 // ============================================================================
@@ -813,6 +898,12 @@ export type NewAiCategorizationRunRow = typeof aiCategorizationRuns.$inferInsert
 export type AiRuleSuggestionRow = typeof aiRuleSuggestions.$inferSelect;
 export type NewAiRuleSuggestionRow = typeof aiRuleSuggestions.$inferInsert;
 
+export type BudgetConfigRow = typeof budgetConfigs.$inferSelect;
+export type NewBudgetConfigRow = typeof budgetConfigs.$inferInsert;
+
+export type BudgetMonthlyOverrideRow = typeof budgetMonthlyOverrides.$inferSelect;
+export type NewBudgetMonthlyOverrideRow = typeof budgetMonthlyOverrides.$inferInsert;
+
 export const schema = {
   syncRevisionSeq,
   bankEnum,
@@ -842,6 +933,8 @@ export const schema = {
   appliedClientMutations,
   aiCategorizationRuns,
   aiRuleSuggestions,
+  budgetConfigs,
+  budgetMonthlyOverrides,
   accountsRelations,
   driveSyncRunsRelations,
   driveFilesRelations,
@@ -851,4 +944,6 @@ export const schema = {
   transactionsRelations,
   transactionNotesRelations,
   aiRuleSuggestionsRelations,
+  budgetConfigsRelations,
+  budgetMonthlyOverridesRelations,
 } as const;

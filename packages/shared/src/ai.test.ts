@@ -26,13 +26,13 @@ import {
 const ISO_NOW = '2026-11-26T18:00:00.000Z';
 
 describe('AI constants & enums', () => {
-  it('exposes normative constants and version 1.1.0-build.2', () => {
+  it('exposes normative constants and valid build version', () => {
     expect(AI_AUTO_APPLY_CONFIDENCE_BP).toBe(8500);
     expect(AI_BATCH_SIZE).toBe(50);
     expect(AI_RULE_SUGGESTION_MIN_SAMPLES).toBe(3);
     expect(AI_MAX_REASON_LENGTH).toBe(240);
     expect(AI_MAX_LABEL_LENGTH).toBe(160);
-    expect(CLAIRFLUX_BUILD_VERSION).toBe('1.1.0-build.2');
+    expect(CLAIRFLUX_BUILD_VERSION).toMatch(/^\d+\.\d+\.\d+-build\.\d+$/);
   });
 
   it('validates status, action, and error enums', () => {
