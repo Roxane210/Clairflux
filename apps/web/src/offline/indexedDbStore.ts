@@ -1,5 +1,6 @@
 import {
   AccountSchema,
+  AiMonthlyBriefSchema,
   AiRuleSuggestionSchema,
   BudgetConfigSchema,
   BudgetMonthlyOverrideSchema,
@@ -7,6 +8,7 @@ import {
   CategorySchema,
   CentsSchema,
   DriveSyncFileStatusSchema,
+  RecurringSeriesSchema,
   TransactionIdSchema,
   TransactionNoteSchema,
   TransactionSchema,
@@ -34,6 +36,7 @@ export const BudgetLimitSchema = z.object({
 });
 
 export const ClairFluxDatasetSchema = z.object({
+  local_schema_version: z.string().optional(),
   accounts: z.array(AccountSchema),
   transactions: z.array(TransactionSchema),
   notes: z.array(TransactionNoteSchema),
@@ -41,6 +44,8 @@ export const ClairFluxDatasetSchema = z.object({
   categories: z.array(CategorySchema).optional(),
   budgetConfigs: z.array(BudgetConfigSchema).optional(),
   budgetMonthlyOverrides: z.array(BudgetMonthlyOverrideSchema).optional(),
+  recurringSeries: z.array(RecurringSeriesSchema).optional(),
+  latestAiBrief: AiMonthlyBriefSchema.nullable().optional(),
   ai_rule_suggestions: z.array(AiRuleSuggestionSchema).optional(),
   pending_ai_review_count: z.number().int().min(0).optional(),
   budgets: z.array(BudgetLimitSchema),

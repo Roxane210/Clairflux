@@ -1,4 +1,5 @@
 import {
+  CLAIRFLUX_DELTA_SCHEMA_VERSION,
   DeltaSyncResponseSchema,
   SyncRevisionSchema,
   type CategorizationRule,
@@ -293,7 +294,32 @@ export function applyDeltaToDataset(
     left.budget_month.localeCompare(right.budget_month),
   );
 
+  const recurringSeriesMap = new Map(
+    (reset ? [] : (current.recurringSeries ?? [])).map((series) => [series.id, series] as const),
+  );
+  if (delta.recurring_series !== undefined) {
+    for (const deletedId of delta.recurring_series.deleted_ids) {
+      recurringSeriesMap.delete(deletedId);
+    }
+    for (const series of delta.recurring_series.upserted) {
+      recurringSeriesMap.set(series.id, series);
+    }
+  }
+  const sortedRecurringSeries = [...recurringSeriesMap.values()].sort(
+    (left, right) =>
+      left.next_expected_date.localeCompare(right.next_expected_date) ||
+      left.display_name.localeCompare(right.display_name, 'fr'),
+  );
+
+  const nextLatestAiBrief =
+    delta.latest_ai_brief !== undefined
+      ? delta.latest_ai_brief
+      : reset
+        ? null
+        : current.latestAiBrief;
+
   return {
+    local_schema_version: delta.schema_version ?? CLAIRFLUX_DELTA_SCHEMA_VERSION,
     accounts: [...accountMap.values()],
     transactions: sortedTransactions,
     notes: [...noteMap.values()],
@@ -317,6 +343,10 @@ export function applyDeltaToDataset(
     reset
       ? { budgetMonthlyOverrides: sortedBudgetOverrides }
       : {}),
+    ...(current.recurringSeries !== undefined || delta.recurring_series !== undefined || reset
+      ? { recurringSeries: sortedRecurringSeries }
+      : {}),
+    ...(nextLatestAiBrief !== undefined ? { latestAiBrief: nextLatestAiBrief } : {}),
     budgets: current.budgets,
     driveFiles,
     revision: delta.latest_revision,

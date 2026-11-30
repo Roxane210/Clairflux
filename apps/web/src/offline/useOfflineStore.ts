@@ -1,15 +1,19 @@
 import {
   AiCategorizationRunSchema,
+  AiMonthlyBriefResponseSchema,
   AiReviewItemSchema,
   AiRuleSuggestionSchema,
   ApiErrorEnvelopeSchema,
   BudgetConfigSchema,
   BudgetMonthlyOverrideSchema,
+  CLAIRFLUX_DELTA_SCHEMA_VERSION,
   CategorySchema,
+  RecurringSeriesSchema,
   parseRuleId,
   toSyncRevision,
   type AccountId,
   type AiCategorizationRun,
+  type AiMonthlyBrief,
   type AiReviewItem,
   type AiRuleSuggestion,
   type Bank,
@@ -20,12 +24,16 @@ import {
   type CategorizationRule,
   type Category,
   type CategoryId,
+  type CreateRecurringSeriesBody,
   type DriveSyncRunSummary,
+  type GenerateAiMonthlyBriefBody,
+  type RecurringSeries,
   type ResolveAiReviewDecision,
   type RuleId,
   type Transaction,
   type TransactionId,
   type TransactionNote,
+  type UpdateRecurringSeriesBody,
   type UpsertBudgetConfigBody,
   type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
@@ -63,6 +71,12 @@ export const AI_OFFLINE_MESSAGE =
 export const BUDGET_OFFLINE_MESSAGE =
   'Édition des budgets indisponible hors-ligne — connexion requise.' as const;
 
+export const RECURRING_OFFLINE_MESSAGE =
+  'Gestion des échéances récurrentes indisponible hors-ligne — connexion requise.' as const;
+
+export const AI_BRIEF_OFFLINE_MESSAGE =
+  'Génération du bilan IA mensuel indisponible hors-ligne — connexion requise.' as const;
+
 export interface AiBackfillStatusSummary {
   readonly run: AiCategorizationRun | null;
   readonly pending_review_count: number;
@@ -75,6 +89,19 @@ export type AiActionResult =
 
 export type BudgetActionResult =
   | { readonly ok: true; readonly message: string }
+  | { readonly ok: false; readonly message: string };
+
+export type RecurringActionResult =
+  | { readonly ok: true; readonly message: string; readonly series?: RecurringSeries | undefined }
+  | { readonly ok: false; readonly message: string };
+
+export type AiBriefActionResult =
+  | {
+      readonly ok: true;
+      readonly message: string;
+      readonly brief: AiMonthlyBrief;
+      readonly cached: boolean;
+    }
   | { readonly ok: false; readonly message: string };
 
 export interface CreateCategoryInput {
@@ -163,6 +190,17 @@ export interface OfflineStoreApi {
     month: BudgetMonth,
     payload: UpsertBudgetOverrideBody,
   ) => Promise<BudgetActionResult>;
+  readonly createRecurringSeries: (
+    payload: CreateRecurringSeriesBody,
+  ) => Promise<RecurringActionResult>;
+  readonly updateRecurringSeries: (
+    id: string,
+    payload: UpdateRecurringSeriesBody,
+  ) => Promise<RecurringActionResult>;
+  readonly deleteRecurringSeries: (id: string) => Promise<RecurringActionResult>;
+  readonly generateAiMonthlyBrief: (
+    payload: GenerateAiMonthlyBriefBody,
+  ) => Promise<AiBriefActionResult>;
   readonly syncFromServer: () => Promise<void>;
   readonly flushNow: () => Promise<void>;
 }
@@ -227,6 +265,13 @@ export interface OfflineController {
     month: BudgetMonth,
     payload: UpsertBudgetOverrideBody,
   ): Promise<BudgetActionResult>;
+  createRecurringSeries(payload: CreateRecurringSeriesBody): Promise<RecurringActionResult>;
+  updateRecurringSeries(
+    id: string,
+    payload: UpdateRecurringSeriesBody,
+  ): Promise<RecurringActionResult>;
+  deleteRecurringSeries(id: string): Promise<RecurringActionResult>;
+  generateAiMonthlyBrief(payload: GenerateAiMonthlyBriefBody): Promise<AiBriefActionResult>;
   syncFromServer(): Promise<void>;
   flushNow(): Promise<void>;
 }
@@ -365,8 +410,11 @@ export function createOfflineController(
       };
 
   const pullCompleteDelta = async (baseDataset: ClairFluxDataset): Promise<PullCompleteResult> => {
-    let workingDataset = baseDataset;
-    let cursor = baseDataset.revision;
+    const needsSchemaResync = baseDataset.local_schema_version !== CLAIRFLUX_DELTA_SCHEMA_VERSION;
+    let workingDataset: ClairFluxDataset = needsSchemaResync
+      ? { ...baseDataset, revision: 0 }
+      : baseDataset;
+    let cursor = needsSchemaResync ? 0 : baseDataset.revision;
     let lastRun: DriveSyncRunSummary | null = null;
     const maxPages = 20;
 
@@ -403,8 +451,13 @@ export function createOfflineController(
       }
 
       lastRun = delta.drive_sync_status.last_run;
-      workingDataset = applyDeltaToDataset(workingDataset, delta);
-      if (!delta.has_more || (delta.batch_end_revision <= cursor && !delta.full_resync_required)) {
+      const effectiveDelta =
+        page === 0 && needsSchemaResync ? { ...delta, full_resync_required: true } : delta;
+      workingDataset = applyDeltaToDataset(workingDataset, effectiveDelta);
+      if (
+        !delta.has_more ||
+        (delta.batch_end_revision <= cursor && !effectiveDelta.full_resync_required)
+      ) {
         return { ok: true, dataset: workingDataset, lastRun };
       }
       cursor = delta.batch_end_revision;
@@ -1114,6 +1167,190 @@ export function createOfflineController(
       return finalizeCategoryDataset(nextDataset, `Ajustement enregistré pour ${month}.`);
     }
 
+    function upsertRecurringSeriesInList(
+      existing: readonly RecurringSeries[] | undefined,
+      saved: RecurringSeries,
+    ): readonly RecurringSeries[] {
+      const filtered = (existing ?? []).filter((item) => item.id !== saved.id);
+      return [...filtered, saved].sort(
+        (left, right) =>
+          left.next_expected_date.localeCompare(right.next_expected_date) ||
+          left.display_name.localeCompare(right.display_name, 'fr'),
+      );
+    }
+
+    async function createRecurringSeries(
+      payload: CreateRecurringSeriesBody,
+    ): Promise<RecurringActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/analytics/recurring',
+        'POST',
+        { ...payload },
+        'Impossible d’ajouter l’échéance récurrente',
+        RECURRING_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      let created: RecurringSeries | undefined;
+      let nextSeries = state.dataset.recurringSeries ?? [];
+      if (
+        typeof apiOutcome.json === 'object' &&
+        apiOutcome.json !== null &&
+        'series' in apiOutcome.json
+      ) {
+        const parsed = RecurringSeriesSchema.safeParse(Reflect.get(apiOutcome.json, 'series'));
+        if (parsed.success) {
+          created = parsed.data;
+          nextSeries = upsertRecurringSeriesInList(nextSeries, parsed.data);
+        }
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        recurringSeries: nextSeries,
+        syncedAt: nowProvider(),
+      };
+      const outcome = await finalizeCategoryDataset(
+        nextDataset,
+        `Échéance « ${payload.display_name} » ajoutée.`,
+      );
+      if (!outcome.ok) {
+        return outcome;
+      }
+      return created !== undefined
+        ? { ok: true, message: outcome.message, series: created }
+        : { ok: true, message: outcome.message };
+    }
+
+    async function updateRecurringSeries(
+      id: string,
+      payload: UpdateRecurringSeriesBody,
+    ): Promise<RecurringActionResult> {
+      const apiOutcome = await requestJsonApi(
+        `/api/analytics/recurring/${encodeURIComponent(id)}`,
+        'PATCH',
+        { ...payload },
+        'Impossible de mettre à jour l’échéance récurrente',
+        RECURRING_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      let updated: RecurringSeries | undefined;
+      let nextSeries = state.dataset.recurringSeries ?? [];
+      if (
+        typeof apiOutcome.json === 'object' &&
+        apiOutcome.json !== null &&
+        'series' in apiOutcome.json
+      ) {
+        const parsed = RecurringSeriesSchema.safeParse(Reflect.get(apiOutcome.json, 'series'));
+        if (parsed.success) {
+          updated = parsed.data;
+          nextSeries = upsertRecurringSeriesInList(nextSeries, parsed.data);
+        }
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        recurringSeries: nextSeries,
+        syncedAt: nowProvider(),
+      };
+      const outcome = await finalizeCategoryDataset(nextDataset, 'Échéance récurrente mise à jour.');
+      if (!outcome.ok) {
+        return outcome;
+      }
+      return updated !== undefined
+        ? { ok: true, message: outcome.message, series: updated }
+        : { ok: true, message: outcome.message };
+    }
+
+    async function deleteRecurringSeries(id: string): Promise<RecurringActionResult> {
+      const apiOutcome = await requestJsonApi(
+        `/api/analytics/recurring/${encodeURIComponent(id)}`,
+        'DELETE',
+        null,
+        'Impossible de supprimer l’échéance récurrente',
+        RECURRING_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        recurringSeries: (state.dataset.recurringSeries ?? []).filter((item) => item.id !== id),
+        syncedAt: nowProvider(),
+      };
+      return finalizeCategoryDataset(nextDataset, 'Échéance récurrente supprimée.');
+    }
+
+    async function generateAiMonthlyBrief(
+      payload: GenerateAiMonthlyBriefBody,
+    ): Promise<AiBriefActionResult> {
+      if (!state.isOnline) {
+        emit({ syncMessage: AI_BRIEF_OFFLINE_MESSAGE });
+        return { ok: false, message: AI_BRIEF_OFFLINE_MESSAGE };
+      }
+
+      emit({ isAiLoading: true });
+      try {
+        const apiOutcome = await requestJsonApi(
+          '/api/ai/monthly-brief',
+          'POST',
+          { ...payload },
+          'Impossible de générer le bilan IA mensuel',
+          AI_BRIEF_OFFLINE_MESSAGE,
+        );
+        if (!apiOutcome.ok) {
+          return apiOutcome;
+        }
+
+        const parsed = AiMonthlyBriefResponseSchema.safeParse(apiOutcome.json);
+        if (!parsed.success) {
+          const msg = 'Réponse du bilan IA mensuel non conforme au contrat Zod.';
+          emit({ syncMessage: msg });
+          return { ok: false, message: msg };
+        }
+
+        const optimisticDataset: ClairFluxDataset = {
+          ...state.dataset,
+          latestAiBrief: parsed.data.brief,
+          syncedAt: nowProvider(),
+        };
+        await persistSnapshot(optimisticDataset);
+        let finalDataset = optimisticDataset;
+        const pullOutcome = await pullCompleteDelta(optimisticDataset);
+        if (pullOutcome.ok) {
+          const pulledBrief = pullOutcome.dataset.latestAiBrief;
+          finalDataset = {
+            ...pullOutcome.dataset,
+            latestAiBrief:
+              pulledBrief !== null &&
+              pulledBrief !== undefined &&
+              pulledBrief.revision > parsed.data.brief.revision
+                ? pulledBrief
+                : parsed.data.brief,
+          };
+          await persistSnapshot(finalDataset);
+        }
+        const message = parsed.data.cached
+          ? 'Bilan IA mensuel chargé depuis le cache.'
+          : 'Bilan IA mensuel généré par Gemini.';
+        emit({ dataset: finalDataset, syncMessage: message });
+        return {
+          ok: true,
+          message,
+          brief: parsed.data.brief,
+          cached: parsed.data.cached,
+        };
+      } finally {
+        emit({ isAiLoading: false });
+      }
+    }
+
     return {
       getState(): OfflineStoreState {
       return state;
@@ -1542,6 +1779,10 @@ export function createOfflineController(
     upsertBudgetConfig,
     deleteBudgetConfig,
     upsertBudgetOverride,
+    createRecurringSeries,
+    updateRecurringSeries,
+    deleteRecurringSeries,
+    generateAiMonthlyBrief,
     syncFromServer,
     flushNow,
   };
@@ -1701,6 +1942,23 @@ export function useOfflineStore(
       controller.upsertBudgetOverride(categoryId, month, payload),
     [controller],
   );
+  const createRecurringSeries = useCallback(
+    (payload: CreateRecurringSeriesBody) => controller.createRecurringSeries(payload),
+    [controller],
+  );
+  const updateRecurringSeries = useCallback(
+    (id: string, payload: UpdateRecurringSeriesBody) =>
+      controller.updateRecurringSeries(id, payload),
+    [controller],
+  );
+  const deleteRecurringSeries = useCallback(
+    (id: string) => controller.deleteRecurringSeries(id),
+    [controller],
+  );
+  const generateAiMonthlyBrief = useCallback(
+    (payload: GenerateAiMonthlyBriefBody) => controller.generateAiMonthlyBrief(payload),
+    [controller],
+  );
   const syncFromServer = useCallback(() => controller.syncFromServer(), [controller]);
   const flushNow = useCallback(() => controller.flushNow(), [controller]);
 
@@ -1735,6 +1993,10 @@ export function useOfflineStore(
     upsertBudgetConfig,
     deleteBudgetConfig,
     upsertBudgetOverride,
+    createRecurringSeries,
+    updateRecurringSeries,
+    deleteRecurringSeries,
+    generateAiMonthlyBrief,
     syncFromServer,
     flushNow,
   };

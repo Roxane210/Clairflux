@@ -46,6 +46,7 @@ import {
   runWithViewTransition,
   usePrefersReducedMotion,
   type AppTab,
+  type BudgetSubTab,
   type CurrencyViewMode,
   type DashboardBankFilter,
   type ExpenseComparisonMode,
@@ -55,6 +56,9 @@ import {
 import { useOfflineStore } from './offline/useOfflineStore';
 
 const DashboardCharts = lazy(() => import('./features/dashboard/DashboardCharts'));
+const OverviewAnalyticsPanel = lazy(
+  () => import('./features/analytics/OverviewAnalyticsPanel'),
+);
 const BudgetSection = lazy(() => import('./features/budget/BudgetSection'));
 const TransactionsSection = lazy(() => import('./features/ledger/TransactionsSection'));
 const BottomSheetNoteDialog = lazy(() => import('./features/ledger/BottomSheetNoteDialog'));
@@ -150,6 +154,7 @@ function ClairFluxApp(): ReactElement {
 
   const [activeTab, setActiveTab] = useState<AppTab>({ kind: 'overview' });
   const [activeSubTab, setActiveSubTab] = useState<TransactionsSubTab>('operations');
+  const [activeBudgetSubTab, setActiveBudgetSubTab] = useState<BudgetSubTab>('plan');
   const [bankFilter, setBankFilter] = useState<DashboardBankFilter>('all');
   const [currencyMode, setCurrencyMode] = useState<CurrencyViewMode>('eur_consolidated');
   const [comparisonMode, setComparisonMode] = useState<ExpenseComparisonMode>('prev_month');
@@ -254,6 +259,15 @@ function ClairFluxApp(): ReactElement {
     }
   }, [fetchAiReviewQueue, isOnline, prefersReducedMotion]);
 
+  const handleOpenRecurringCalendar = useCallback((): void => {
+    setActiveBudgetSubTab('recurring');
+    runWithViewTransition(
+      () => setActiveTab({ kind: 'budget' }),
+      prefersReducedMotion,
+      HEADING_BY_TAB.budget,
+    );
+  }, [prefersReducedMotion]);
+
   const handleChangeTransactionsSubTab = useCallback(
     (nextSubTab: TransactionsSubTab): void => {
       setActiveSubTab(nextSubTab);
@@ -321,6 +335,24 @@ function ClairFluxApp(): ReactElement {
                 onChangeComparisonMode={setComparisonMode}
               />
             </Suspense>
+            <Suspense fallback={<ChartsSkeleton />}>
+              <OverviewAnalyticsPanel
+                accounts={dataset.accounts}
+                transactions={dataset.transactions}
+                categories={dataset.categories}
+                recurringSeries={dataset.recurringSeries}
+                latestAiBrief={dataset.latestAiBrief}
+                bankFilter={bankFilter}
+                currencyMode={currencyMode}
+                dateBounds={dateBounds}
+                startingBalanceCents={kpiMetrics?.balanceCents ?? 0}
+                isOnline={isOnline}
+                isAiLoading={isAiLoading}
+                prefersReducedMotion={prefersReducedMotion}
+                onOpenRecurringCalendar={handleOpenRecurringCalendar}
+                onGenerateAiMonthlyBrief={store.generateAiMonthlyBrief}
+              />
+            </Suspense>
             <BudgetAlertsPanel budgets={dataset.budgets} />
           </>
         );
@@ -333,12 +365,18 @@ function ClairFluxApp(): ReactElement {
               categories={dataset.categories}
               budgetConfigs={dataset.budgetConfigs}
               budgetMonthlyOverrides={dataset.budgetMonthlyOverrides}
+              recurringSeries={dataset.recurringSeries}
               bankFilter={bankFilter}
               currencyMode={currencyMode}
               isOnline={isOnline}
+              activeSubTab={activeBudgetSubTab}
+              onChangeSubTab={setActiveBudgetSubTab}
               onUpsertBudgetConfig={store.upsertBudgetConfig}
               onDeleteBudgetConfig={store.deleteBudgetConfig}
               onUpsertBudgetOverride={store.upsertBudgetOverride}
+              onCreateRecurringSeries={store.createRecurringSeries}
+              onUpdateRecurringSeries={store.updateRecurringSeries}
+              onDeleteRecurringSeries={store.deleteRecurringSeries}
             />
           </Suspense>
         );

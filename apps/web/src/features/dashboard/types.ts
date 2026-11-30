@@ -12,6 +12,7 @@ import {
   toSyncRevision,
   type Account,
   type AccountType,
+  type AiMonthlyBrief,
   type AiRuleSuggestion,
   type Bank,
   type BudgetConfig,
@@ -22,8 +23,10 @@ import {
   type CumulativeBalancePoint,
   type Currency,
   type DriveSyncFileStatus,
+  type RecurringSeries,
   type Transaction,
   type TransactionNote,
+  CLAIRFLUX_DELTA_SCHEMA_VERSION,
 } from '@clairflux/shared';
 import { useEffect, useState } from 'react';
 import {
@@ -50,6 +53,8 @@ export type AppTab =
 
 export type TransactionsSubTab = 'operations' | 'review' | 'rules' | 'categories';
 
+export type BudgetSubTab = 'plan' | 'recurring';
+
 export type ExpenseComparisonMode = 'none' | 'prev_month' | 'avg_3m';
 
 export type DashboardBankFilter = 'all' | 'boursobank' | 'revolut';
@@ -73,6 +78,7 @@ export type MonthlyExpensePoint = {
 };
 
 export type ClairFluxDataset = {
+  readonly local_schema_version?: string | undefined;
   readonly accounts: readonly Account[];
   readonly transactions: readonly Transaction[];
   readonly notes: readonly TransactionNote[];
@@ -80,6 +86,8 @@ export type ClairFluxDataset = {
   readonly categories?: readonly Category[] | undefined;
   readonly budgetConfigs?: readonly BudgetConfig[] | undefined;
   readonly budgetMonthlyOverrides?: readonly BudgetMonthlyOverride[] | undefined;
+  readonly recurringSeries?: readonly RecurringSeries[] | undefined;
+  readonly latestAiBrief?: AiMonthlyBrief | null | undefined;
   readonly ai_rule_suggestions?: readonly AiRuleSuggestion[] | undefined;
   readonly pending_ai_review_count?: number | undefined;
   readonly budgets: readonly BudgetLimit[];
@@ -1089,6 +1097,7 @@ const INITIAL_DRIVE_FILES: readonly DriveSyncFileStatus[] = [
 ];
 
 export const EMPTY_LIVE_DATASET: ClairFluxDataset = {
+  local_schema_version: CLAIRFLUX_DELTA_SCHEMA_VERSION,
   accounts: [],
   transactions: [],
   notes: [],
@@ -1096,6 +1105,8 @@ export const EMPTY_LIVE_DATASET: ClairFluxDataset = {
   categories: [],
   budgetConfigs: [],
   budgetMonthlyOverrides: [],
+  recurringSeries: [],
+  latestAiBrief: null,
   ai_rule_suggestions: [],
   pending_ai_review_count: 0,
   budgets: [],
@@ -1105,6 +1116,7 @@ export const EMPTY_LIVE_DATASET: ClairFluxDataset = {
 };
 
 export const INITIAL_SEED_DATASET: ClairFluxDataset = {
+  local_schema_version: CLAIRFLUX_DELTA_SCHEMA_VERSION,
   accounts: INITIAL_ACCOUNTS,
   transactions: INITIAL_TRANSACTIONS,
   notes: INITIAL_NOTES,
@@ -1112,6 +1124,8 @@ export const INITIAL_SEED_DATASET: ClairFluxDataset = {
   categories: DEFAULT_FRENCH_CATEGORY_PACK,
   budgetConfigs: [],
   budgetMonthlyOverrides: [],
+  recurringSeries: [],
+  latestAiBrief: null,
   ai_rule_suggestions: [],
   pending_ai_review_count: 0,
   budgets: INITIAL_BUDGETS,

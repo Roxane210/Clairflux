@@ -1,5 +1,6 @@
 import {
   ALLOWED_DRIVE_FOLDERS,
+  CLAIRFLUX_DELTA_SCHEMA_VERSION,
   convertToEurCents,
   parseAccountId,
   parseDriveFileId,
@@ -238,6 +239,7 @@ function buildSeedDataset(): ClairFluxDataset {
       },
     ],
     revision: 103,
+    local_schema_version: CLAIRFLUX_DELTA_SCHEMA_VERSION,
     syncedAt: '2026-11-20T18:00:00.000Z',
   };
 }

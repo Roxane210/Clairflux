@@ -16,12 +16,17 @@ import {
   type BudgetScope,
   type BudgetYearRow,
   type Category,
+  type CreateRecurringSeriesBody,
   type Currency,
+  type RecurringSeries,
   type Transaction,
+  type UpdateRecurringSeriesBody,
   type UpsertBudgetConfigBody,
   type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useDeferredValue,
@@ -32,11 +37,13 @@ import {
   useState,
   type ReactElement,
 } from 'react';
-import type { BudgetActionResult } from '../../offline/useOfflineStore';
-import type { CurrencyViewMode, DashboardBankFilter } from '../dashboard/types';
+import type { BudgetActionResult, RecurringActionResult } from '../../offline/useOfflineStore';
+import type { BudgetSubTab, CurrencyViewMode, DashboardBankFilter } from '../dashboard/types';
 import { BUDGET_GROUP_LABELS } from '../ledger/CategorySelectors';
 import { BudgetConfigDialog, type BudgetConfigDialogRequest } from './BudgetConfigDialog';
 import { BudgetOverrideDialog, type BudgetOverrideDialogRequest } from './BudgetOverrideDialog';
+
+const RecurringCalendarTab = lazy(() => import('./RecurringCalendarTab'));
 
 export interface BudgetSectionProps {
   readonly accounts: readonly Account[];
@@ -44,10 +51,13 @@ export interface BudgetSectionProps {
   readonly categories?: readonly Category[] | undefined;
   readonly budgetConfigs?: readonly BudgetConfig[] | undefined;
   readonly budgetMonthlyOverrides?: readonly BudgetMonthlyOverride[] | undefined;
+  readonly recurringSeries?: readonly RecurringSeries[] | undefined;
   readonly bankFilter: DashboardBankFilter;
   readonly currencyMode: CurrencyViewMode;
   readonly isOnline: boolean;
   readonly initialViewMode?: 'month' | 'year' | undefined;
+  readonly activeSubTab?: BudgetSubTab | undefined;
+  readonly onChangeSubTab?: ((subTab: BudgetSubTab) => void) | undefined;
   readonly onUpsertBudgetConfig: (
     categoryId: string,
     payload: UpsertBudgetConfigBody,
@@ -58,6 +68,13 @@ export interface BudgetSectionProps {
     month: BudgetMonth,
     payload: UpsertBudgetOverrideBody,
   ) => Promise<BudgetActionResult>;
+  readonly onCreateRecurringSeries?:
+    | ((payload: CreateRecurringSeriesBody) => Promise<RecurringActionResult>)
+    | undefined;
+  readonly onUpdateRecurringSeries?:
+    | ((id: string, payload: UpdateRecurringSeriesBody) => Promise<RecurringActionResult>)
+    | undefined;
+  readonly onDeleteRecurringSeries?: ((id: string) => Promise<RecurringActionResult>) | undefined;
 }
 
 const MONTH_SHORT_LABELS = [
@@ -211,14 +228,33 @@ export const BudgetSection = memo(function BudgetSection({
   categories,
   budgetConfigs = [],
   budgetMonthlyOverrides = [],
+  recurringSeries = [],
   bankFilter,
   currencyMode,
   isOnline,
   initialViewMode = 'month',
+  activeSubTab,
+  onChangeSubTab,
   onUpsertBudgetConfig,
   onDeleteBudgetConfig,
   onUpsertBudgetOverride,
+  onCreateRecurringSeries,
+  onUpdateRecurringSeries,
+  onDeleteRecurringSeries,
 }: BudgetSectionProps): ReactElement {
+  const [localSubTab, setLocalSubTab] = useState<BudgetSubTab>('plan');
+  const currentSubTab = activeSubTab ?? localSubTab;
+  const handleSelectSubTab = useCallback(
+    (next: BudgetSubTab): void => {
+      if (onChangeSubTab) {
+        onChangeSubTab(next);
+      } else {
+        setLocalSubTab(next);
+      }
+    },
+    [onChangeSubTab],
+  );
+
   const [selectedMonth, setSelectedMonth] = useState<BudgetMonth>(() =>
     resolveDefaultMonth(transactions),
   );
@@ -462,13 +498,42 @@ export const BudgetSection = memo(function BudgetSection({
     );
   };
 
+  const fallbackRecurringAction = useCallback(
+    async (): Promise<RecurringActionResult> => ({
+      ok: false,
+      message: 'Action récurrente non initialisée.',
+    }),
+    [],
+  );
+
   return (
     <>
       <section className="cf-surface" aria-labelledby="budget-heading">
+        <div className="cf-subtabs" role="tablist" aria-label="Sous-onglets Budget">
+          <button
+            type="button"
+            role="tab"
+            className="cf-subtab-btn"
+            aria-selected={currentSubTab === 'plan'}
+            onClick={() => handleSelectSubTab('plan')}
+          >
+            Plan budgétaire
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="cf-subtab-btn"
+            aria-selected={currentSubTab === 'recurring'}
+            onClick={() => handleSelectSubTab('recurring')}
+          >
+            Récurrents &amp; Calendrier
+          </button>
+        </div>
+
         <div
           style={{
             padding: '16px',
-            borderBlockEnd: '1px solid var(--border-subtle)',
+            borderBlockEnd: currentSubTab === 'plan' ? '1px solid var(--border-subtle)' : 0,
             display: 'flex',
             flexWrap: 'wrap',
             justifyContent: 'space-between',
@@ -478,106 +543,135 @@ export const BudgetSection = memo(function BudgetSection({
         >
           <div>
             <h2 id="budget-heading" tabIndex={-1} style={{ fontSize: '1.125rem' }}>
-              Plan budgétaire
+              {currentSubTab === 'plan' ? 'Plan budgétaire' : 'Récurrents & Calendrier'}
             </h2>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-              Enveloppes par catégorie, report cumulatif (Rollover) &amp; sous-plafonds sans double-comptage
+              {currentSubTab === 'plan'
+                ? 'Enveloppes par catégorie, report cumulatif (Rollover) & sous-plafonds sans double-comptage'
+                : 'Coût mensuel lissé, prélèvements à venir & gestion en un geste'}
             </p>
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-            <button
-              type="button"
-              className="cf-btn"
-              aria-label={viewMode === 'month' ? 'Mois précédent' : 'Année précédente'}
-              onClick={() =>
-                setSelectedMonth((prev) => addMonthsToBudgetMonth(prev, viewMode === 'month' ? -1 : -12))
-              }
-            >
-              ‹
-            </button>
-            <span className="tabular-amount" style={{ fontWeight: 700, minInlineSize: '96px', textAlign: 'center' }}>
-              {viewMode === 'month' ? formatBudgetMonthLabel(deferredMonth) : selectedYear}
-            </span>
-            <button
-              type="button"
-              className="cf-btn"
-              aria-label={viewMode === 'month' ? 'Mois suivant' : 'Année suivante'}
-              onClick={() =>
-                setSelectedMonth((prev) => addMonthsToBudgetMonth(prev, viewMode === 'month' ? 1 : 12))
-              }
-            >
-              ›
-            </button>
-
-            <div className="cf-scope-bar" role="group" aria-label="Mode d'affichage budgétaire">
-              <button type="button" className="cf-pill-btn" aria-pressed={viewMode === 'month'} onClick={() => setViewMode('month')}>
-                Vue Mois
+          {currentSubTab === 'plan' ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+              <button
+                type="button"
+                className="cf-btn"
+                aria-label={viewMode === 'month' ? 'Mois précédent' : 'Année précédente'}
+                onClick={() =>
+                  setSelectedMonth((prev) => addMonthsToBudgetMonth(prev, viewMode === 'month' ? -1 : -12))
+                }
+              >
+                ‹
               </button>
-              <button type="button" className="cf-pill-btn" aria-pressed={viewMode === 'year'} onClick={() => setViewMode('year')}>
-                Vue Année (12 mois)
+              <span className="tabular-amount" style={{ fontWeight: 700, minInlineSize: '96px', textAlign: 'center' }}>
+                {viewMode === 'month' ? formatBudgetMonthLabel(deferredMonth) : selectedYear}
+              </span>
+              <button
+                type="button"
+                className="cf-btn"
+                aria-label={viewMode === 'month' ? 'Mois suivant' : 'Année suivante'}
+                onClick={() =>
+                  setSelectedMonth((prev) => addMonthsToBudgetMonth(prev, viewMode === 'month' ? 1 : 12))
+                }
+              >
+                ›
+              </button>
+
+              <div className="cf-scope-bar" role="group" aria-label="Mode d'affichage budgétaire">
+                <button type="button" className="cf-pill-btn" aria-pressed={viewMode === 'month'} onClick={() => setViewMode('month')}>
+                  Vue Mois
+                </button>
+                <button type="button" className="cf-pill-btn" aria-pressed={viewMode === 'year'} onClick={() => setViewMode('year')}>
+                  Vue Année (12 mois)
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="cf-btn cf-btn-primary"
+                disabled={!isOnline}
+                onClick={() =>
+                  setConfigRequest({ kind: 'create', defaultMonth: deferredMonth, defaultCurrency: currency })
+                }
+              >
+                {isOnline ? '+ Nouvelle enveloppe' : 'Connexion requise'}
               </button>
             </div>
+          ) : null}
+        </div>
 
-            <button
-              type="button"
-              className="cf-btn cf-btn-primary"
-              disabled={!isOnline}
-              onClick={() =>
-                setConfigRequest({ kind: 'create', defaultMonth: deferredMonth, defaultCurrency: currency })
-              }
+        {currentSubTab === 'plan' ? (
+          <>
+            {!isOnline ? (
+              <p role="note" style={{ padding: '12px 16px', borderBlockEnd: '1px solid var(--border-subtle)', color: 'var(--warning)', fontWeight: 600 }}>
+                Mode hors-ligne : consultation complète du budget et du rollover active. Connexion requise pour modifier les enveloppes.
+              </p>
+            ) : null}
+
+            <div
+              style={{
+                padding: '14px 16px',
+                borderBlockEnd: '1px solid var(--border-subtle)',
+                display: 'flex',
+                flexWrap: 'wrap',
+                justifyContent: 'space-between',
+                alignItems: 'baseline',
+                gap: '8px 16px',
+              }}
             >
-              {isOnline ? '+ Nouvelle enveloppe' : 'Connexion requise'}
-            </button>
-          </div>
-        </div>
+              <span style={{ fontWeight: 600 }}>Revenus − Dépenses = Reste à épargner</span>
+              <span className="tabular-amount" style={{ fontSize: '0.875rem' }}>
+                Prévu : {formatMoney(toCents(monthPlan.summary.planned_savings_cents), currency)} · Réel :{' '}
+                <strong>{formatMoney(toCents(monthPlan.summary.actual_savings_cents), currency)}</strong>{' '}
+                ({formatMoney(toCents(monthPlan.summary.month_income_cents), currency)} −{' '}
+                {formatMoney(toCents(totalExpensesCents), currency)})
+              </span>
+            </div>
 
-        {!isOnline ? (
-          <p role="note" style={{ padding: '12px 16px', borderBlockEnd: '1px solid var(--border-subtle)', color: 'var(--warning)', fontWeight: 600 }}>
-            Mode hors-ligne : consultation complète du budget et du rollover active. Connexion requise pour modifier les enveloppes.
-          </p>
-        ) : null}
-
-        <div
-          style={{
-            padding: '14px 16px',
-            borderBlockEnd: '1px solid var(--border-subtle)',
-            display: 'flex',
-            flexWrap: 'wrap',
-            justifyContent: 'space-between',
-            alignItems: 'baseline',
-            gap: '8px 16px',
-          }}
-        >
-          <span style={{ fontWeight: 600 }}>Revenus − Dépenses = Reste à épargner</span>
-          <span className="tabular-amount" style={{ fontSize: '0.875rem' }}>
-            Prévu : {formatMoney(toCents(monthPlan.summary.planned_savings_cents), currency)} · Réel :{' '}
-            <strong>{formatMoney(toCents(monthPlan.summary.actual_savings_cents), currency)}</strong>{' '}
-            ({formatMoney(toCents(monthPlan.summary.month_income_cents), currency)} −{' '}
-            {formatMoney(toCents(totalExpensesCents), currency)})
-          </span>
-        </div>
-
-        <div className="cf-budget-pillars-container">
-          <div className="cf-budget-pillars-grid">
-            {monthPlan.groups.map((grp) => (
-              <div key={grp.budget_group} className="cf-kpi-cell">
-                <span style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-                  {PILLAR_LABELS[grp.budget_group]}
-                </span>
-                <span className="tabular-amount" style={{ fontSize: '1.125rem', fontWeight: 700 }}>
-                  {formatMoney(toCents(grp.spent_cents), currency)} / {formatMoney(toCents(grp.budgeted_cents), currency)}
-                </span>
-                <span className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-                  Reste : {formatMoney(toCents(grp.available_cents), currency)}
-                </span>
+            <div className="cf-budget-pillars-container">
+              <div className="cf-budget-pillars-grid">
+                {monthPlan.groups.map((grp) => (
+                  <div key={grp.budget_group} className="cf-kpi-cell">
+                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+                      {PILLAR_LABELS[grp.budget_group]}
+                    </span>
+                    <span className="tabular-amount" style={{ fontSize: '1.125rem', fontWeight: 700 }}>
+                      {formatMoney(toCents(grp.spent_cents), currency)} / {formatMoney(toCents(grp.budgeted_cents), currency)}
+                    </span>
+                    <span className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+                      Reste : {formatMoney(toCents(grp.available_cents), currency)}
+                    </span>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
+            </div>
+          </>
+        ) : null}
       </section>
 
-      {deferredViewMode === 'month' ? (
+      {currentSubTab === 'recurring' ? (
+        <Suspense
+          fallback={
+            <section className="cf-surface" style={{ padding: '16px' }} aria-busy="true">
+              Chargement du calendrier des récurrents…
+            </section>
+          }
+        >
+          <RecurringCalendarTab
+            accounts={accounts}
+            transactions={transactions}
+            categories={effectiveCategories}
+            recurringSeries={recurringSeries}
+            bankFilter={bankFilter}
+            currencyMode={currencyMode}
+            isOnline={isOnline}
+            onCreateSeries={onCreateRecurringSeries ?? fallbackRecurringAction}
+            onUpdateSeries={onUpdateRecurringSeries ?? fallbackRecurringAction}
+            onDeleteSeries={onDeleteRecurringSeries ?? fallbackRecurringAction}
+          />
+        </Suspense>
+      ) : deferredViewMode === 'month' ? (
         <section className="cf-surface" aria-label="Détail des budgets du mois">
           {groupedItems.length === 0 ? (
             <p style={{ padding: '24px 16px', color: 'var(--text-secondary)' }}>
