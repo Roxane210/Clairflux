@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.1.0-build.3`)
+# Mode d'emploi ClairFlux (`v1.1.0-build.4`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -7,8 +7,8 @@ Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes 
 ## Sommaire
 
 1. [Se connecter sur ordinateur et smartphone Android (Pixel 8 Portrait & Paysage)](#1-se-connecter-sur-ordinateur-et-smartphone-android)
-2. [Consulter la Synthèse et les 2 graphiques](#2-consulter-la-synthèse-et-les-2-graphiques)
-3. [Piloter votre Budget mensuel et annuel (Onglet `Budget`)](#3-piloter-votre-budget-mensuel-et-annuel-onglet-budget)
+2. [Consulter la Synthèse, le Cash Flow, le simulateur « Et si… » et le Bilan IA](#2-consulter-la-synthèse-le-cash-flow-le-simulateur--et-si--et-le-bilan-ia)
+3. [Piloter votre Budget et vos Échéances Récurrentes (Onglet `Budget`)](#3-piloter-votre-budget-et-vos-échéances-récurrentes-onglet-budget)
 4. [Gérer vos Catégories et Sous-catégories (`Transactions > Catégories`)](#4-gérer-vos-catégories-et-sous-catégories-transactions--catégories)
 5. [Règles automatiques, notes rapides hors-ligne (Outbox) et Export CSV](#5-règles-automatiques-notes-rapides-hors-ligne-et-export-csv)
 6. [Catégorisation hybride IA Gemini, Boîte de révision & Suggestions de règles](#6-catégorisation-hybride-ia-gemini-boîte-de-révision--suggestions-de-règles)
@@ -39,9 +39,9 @@ ClairFlux s'adapte automatiquement à la tenue de votre **Google Pixel 8** (Andr
 
 ---
 
-## 2. Consulter la Synthèse et les 2 graphiques
+## 2. Consulter la Synthèse, le Cash Flow, le simulateur « Et si… » et le Bilan IA
 
-L'onglet **Synthèse** regroupe en un coup d'œil la situation de vos comptes.
+L'onglet **Synthèse** regroupe en un coup d'œil la situation de vos comptes, l'analyse détaillée de vos dépenses, vos prévisions et votre bilan mensuel.
 
 ### Choisir votre périmètre avec le bandeau de filtres commun
 En haut de **Synthèse** (et de **Transactions**), le bandeau de filtres vous permet d'ajuster instantanément tous les chiffres :
@@ -58,22 +58,43 @@ En haut de **Synthèse** (et de **Transactions**), le bandeau de filtres vous pe
 - **Dépenses hors transferts** : vos vraies dépenses du quotidien, en excluant automatiquement vos virements entre vos propres comptes.
 - **Transferts internes exclus** : montant des virements internes (par exemple entre BoursoBank et Revolut, ou conversions EUR ↔ USD) mis de côté pour ne jamais fausser vos dépenses.
 
-### Lire les 2 graphiques et les alertes budgets
+### Lire les graphiques d'évolution et les alertes budgets
 1. **Graphique 1 — Solde bancaire cumulé** : montre l'évolution de votre trésorerie sur la période (en courbe continue, jour par jour ou mois par mois). Survolez ou touchez un point pour voir le montant exact.
 2. **Graphique 2 — Dépenses (hors transferts internes)** : affiche vos dépenses et propose **3 modes de comparaison** en un clic :
    - **Sans comparaison** : uniquement vos dépenses de la période.
    - **Période précédente (M-1)** : compare avec le mois précédent.
    - **Moyenne 3 mois** : compare avec votre rythme moyen des 3 derniers mois, avec l'écart en pourcentage affiché en bas de carte.
-3. **Alertes budgets mensuels** : suit vos plafonds mensuels avec le **rythme d'avancement du mois** et trois niveaux visuels + textuels clairs :
-   - **Maîtrisé (`< 80 %`)**,
-   - **Vigilance (`>= 80 %`)**,
-   - **Dépassement (`>= 100 %`)**.
+3. **Alertes budgets mensuels** : suit vos plafonds mensuels avec le **rythme d'avancement du mois** et trois niveaux visuels + textuels clairs : **Maîtrisé (`< 80 %`)**, **Vigilance (`>= 80 %`)**, **Dépassement (`>= 100 %`)**.
+
+### Analyser le Cash Flow et les dépenses par Catégorie / Sous-catégorie
+- **Dépenses par Catégorie (avec détail au clic)** : visualisez la part (en `%` et en montant) de chaque grande catégorie ainsi que sa comparaison avec votre moyenne sur 3 mois. Touchez ou cliquez sur une catégorie pour déplier immédiatement ses **sous-catégories** et voir exactement où part votre argent.
+- **Top Marchands** : repérez d'un coup d'œil vos principaux commerçants sur la période (hors virements internes).
+- **Cash Flow & Taux d'épargne** : affiche vos entrées, vos sorties, votre épargne nette et votre taux d'épargne :
+  - **Sur ordinateur (`>= 1024 px`)** : un schéma de flux (**Sankey**) relie visuellement vos *Revenus* vers vos groupes (*Charges fixes*, *Dépenses variables*, *Non-mensuelles*) puis vers vos catégories et votre *Épargne nette* (avec un tableau détaillé ouvrable juste en dessous).
+  - **Sur Pixel 8 (Portrait & Paysage)** : pour rester parfaitement lisible sans zoom ni défilement horizontal, le schéma se transforme automatiquement en **barres horizontales claires**.
+
+### Utiliser les Prévisions 3 / 6 / 12 mois et le simulateur « Et si… » (même hors-ligne)
+1. Choisissez l'horizon souhaité (**3 mois**, **6 mois** ou **12 mois**) pour voir l'évolution estimée de votre trésorerie (courbe centrale tendancielle encadrée par une fourchette *Prudente* et *Optimiste*).
+2. Jouez librement avec les curseurs du simulateur **« Et si… »** (ou ajustez avec les boutons **`-` / `+`**) :
+   - tester une **variation de revenus mensuels** ou de **dépenses variables**,
+   - simuler un **achat exceptionnel ponctuel** sur un mois précis,
+   - simuler l'**arrêt d'un abonnement récurrent** pour mesurer l'économie sur l'année.
+3. **100 % hors-ligne sur Android** : tous les calculs du simulateur tournent localement sur votre téléphone ou votre ordinateur sans envoyer de données ni demander de connexion Internet — vous pouvez faire vos simulations en mode avion.
+
+### Générer et relire votre Bilan IA mensuel
+1. En bas de **Synthèse**, la carte **Bilan IA mensuel** résume en français clair les faits marquants du mois, vos points de vigilance budgétaires et votre niveau d'épargne.
+2. **Déclenchement manuel uniquement** : aucun appel IA ne part sans votre accord. Cliquez sur **Générer le bilan IA du mois** (ou **Actualiser**, avec une connexion Internet active) pour créer la synthèse.
+   - Seuls des totaux chiffrés anonymisés sont analysés pour rédiger ce résumé (aucun libellé brut ni numéro de compte).
+   - Tant qu'aucune nouvelle opération n'a changé, le bilan mémorisé est réaffiché instantanément sans solliciter l'IA.
+3. **Lisible hors-ligne** : une fois généré, votre dernier bilan reste enregistré et consultable même sans réseau sur votre Pixel 8.
 
 ---
 
-## 3. Piloter votre Budget mensuel et annuel (Onglet `Budget`)
+## 3. Piloter votre Budget et vos Échéances Récurrentes (Onglet `Budget`)
 
-L'onglet **Budget** vous aide à prévoir vos dépenses par poste, à lisser les gros achats sur plusieurs mois grâce au **report de solde (Rollover)** et à suivre combien il vous reste à épargner.
+L'onglet **Budget** est organisé en deux vues complémentaires en haut de l'écran : **Plan budgétaire** et **Récurrents & Calendrier**.
+
+### Sous-onglet 1 — `Plan budgétaire` (Mois, Année & Rollover)
 
 ### Comprendre le bandeau et les 3 groupes de dépenses
 - En haut de l'écran, le bandeau synthétique résume votre mois avec une équation simple :
@@ -98,9 +119,37 @@ L'onglet **Budget** vous aide à prévoir vos dépenses par poste, à lisser les
 - **Voir le détail du calcul** : dès qu'un report est actif, un indicateur dédié s'affiche sur la ligne ; appuyez sur son **bouton d'information** pour ouvrir une bulle explicative (*solde reporté du mois précédent + budget du mois − dépenses*).
 - **Ajuster un seul mois exceptionnel (ex. décembre ou vacances d'août)** : ouvrez le réglage mensuel de la catégorie pour modifier le plafond **uniquement pour ce mois-là** (ou ajuster/remettre à zéro le report) sans modifier votre budget habituel des autres mois.
 
-### Mode Hors-ligne sur Android
+### Mode Hors-ligne sur Android (Plan budgétaire)
 - **Consultation 100 % disponible hors-ligne** : dans l'avion ou sans réseau, vous pouvez consulter vos vues Mois et Année, vos jauges et vos détails de report à partir de la dernière synchronisation.
 - **Modifications en ligne uniquement** : pour garantir la cohérence de vos calculs multi-mois, la création, la modification et la suppression d'enveloppes ou d'ajustements mensuels nécessitent une connexion Internet active.
+
+### Sous-onglet 2 — `Récurrents & Calendrier` (Abonnements, Échéances lissées & Ajout manuel)
+Vous pouvez accéder à cette vue depuis `Budget > Récurrents & Calendrier`, ou directement en cliquant sur **Gérer le calendrier →** depuis le radar des récurrents dans **Synthèse**.
+
+#### 1. Lire les 3 compteurs clés du mois
+En haut de l'écran, trois indicateurs résument votre charge récurrente :
+- **Total mensuel lissé** : additionne vos abonnements mensuels **et** la part ramenée au mois de vos échéances trimestrielles, annuelles ou hebdomadaires (le sous-texte précise exactement la quote-part lissée issue des échéances annuelles/trimestrielles).
+- **Déjà prélevé ce mois** : total des échéances déjà passées ou rapprochées sur vos relevés du mois affiché.
+- **Reste à venir d'ici fin de mois** : montant des échéances attendues d'ici la fin du mois.
+
+#### 2. Naviguer dans le calendrier et filtrer par jour
+- Utilisez les flèches **`< Mois >`** pour passer au mois précédent ou suivant.
+- Par défaut, seules les **dépenses récurrentes** sont comptées. Activez la bascule **Inclure revenus récurrents** si vous souhaitez voir apparaître également vos salaires ou rentrées régulières (repérés par une icône et la mention *Revenu*).
+- **Filtrer par jour** : touchez ou cliquez sur un jour du calendrier (de `Lun` à `Dim`) pour n'afficher dans la liste que les échéances prévues ce jour-là, puis cliquez sur **Tout le mois** pour réafficher l'ensemble du mois.
+  - *Ergonomie Pixel 8* : sur ordinateur et sur Pixel 8 en **Paysage**, le calendrier et la liste s'affichent côte à côte ; en **Portrait**, ils s'empilent proprement tout en gardant chaque case facile à toucher.
+
+#### 3. Confirmer, ajuster, résilier ou ajouter une échéance anticipée
+- Sur chaque ligne, un libellé clair indique l'état (*Prélevé*, *À venir*, *Hausse +X %* si un abonnement a augmenté, *Revenu*, *Ajout manuel*, *Résilié*).
+- **Actions en 1 geste** (disponibles avec une connexion Internet active ; consultation seule hors-ligne) :
+  - **Confirmer** : valide un abonnement détecté automatiquement pour qu'il soit pris en compte dans vos prévisions.
+  - **Ignorer** : écarte définitivement un faux positif (par exemple un commerçant fréquent qui n'est pas un abonnement).
+  - **Ajuster** : corrige le nom, le montant attendu, le jour de prélèvement ou la fréquence (*hebdomadaire*, *mensuelle*, *trimestrielle*, *annuelle*).
+  - **Résilier** : indique que vous avez arrêté cet abonnement afin qu'il ne pèse plus dans les mois futurs tout en conservant son historique passé.
+- **Ajouter une échéance anticipée (`+ Ajouter une échéance`)** :
+  - Idéal pour noter dès aujourd'hui un nouvel abonnement ou une grosse échéance annuelle avant même le premier relevé bancaire.
+  - Remplissez le libellé, le montant, la fréquence, le jour de prélèvement et choisissez *Dépense* ou *Revenu*.
+  - **Rapprochement automatique sans doublon** : dès que votre prochain relevé PDF contiendra ce prélèvement, ClairFlux le rattachera automatiquement à votre échéance manuelle sans jamais créer de doublon.
+  - Les échéances ajoutées manuellement peuvent aussi être **supprimées** à tout moment.
 
 ---
 
@@ -223,7 +272,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.1.0-build.3`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.1.0-build.4`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

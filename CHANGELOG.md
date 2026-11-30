@@ -4,6 +4,27 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.1.0-build.4] - 2026-11-30 — Lot 4 : Analytique Monarch, Projections « Et si… », Récurrents & Calendrier et Bilan IA Mensuel
+
+### Socle partagé & Migration SQL additive (`0004_lot4_analytics_recurring_expand.sql`)
+- **Moteurs purs & contrats (`packages/shared/src/analytics.ts`)** : schémas Zod et calculs déterministes en centimes entiers (zéro flottant) pour l'analytique par catégories (`computeCategoryAnalytics`), le Cash Flow & graphe DAG Sankey (`computeCashflowAndSankey`), le lissage mensuel des récurrents (`computeRecurringSmoothedCents` : `weekly`, `monthly`, `quarterly`, `yearly`), le rapprochement prioritaire `source = 'manual'` sans doublon + détection anti-faux-positifs (`reconcileAndDetectRecurringSeries`), le calendrier mensuel (`computeRecurringCalendarForMonth` avec `include_income` et `cancelled_at`), les prévisions `3 / 6 / 12` mois + scénarios `whatIf` (`computeForecast`) et le classement Top Marchands (`computeTopMerchants`).
+- **Migration SQL additive & schéma Drizzle** : ajout des enums `recurring_cadence`, `recurring_status` (`detected | confirmed | dismissed | cancelled`), `recurring_source`, `recurring_direction`, des tables **`recurring_series`** et **`ai_monthly_briefs`**, et de `transactions.recurring_series_id` + index `idx_tx_recurring_series` via `0004_lot4_analytics_recurring_expand.sql` et `ensureLot4AnalyticsRecurringSchema` (zéro `DROP`/`TRUNCATE`/`DELETE`).
+- **Delta Sync v2** : passage de `CLAIRFLUX_DELTA_SCHEMA_VERSION` à `'2.0.0'` et `CLAIRFLUX_BUILD_VERSION` à `'1.1.0-build.4'`, avec synchronisation incrémentale de `recurring_series`, `latest_ai_brief` et `transactions.recurring_series_id`.
+
+### Worker Gemini Bilan IA & Routes API (`/api/analytics/*`, `/api/ai/monthly-brief`)
+- **Worker Bilan IA (`apps/sync-worker/src/ai-monthly-brief.ts`)** : endpoint interne `POST /internal/ai/monthly-brief` protégé par `X-Internal-Token`, n'acceptant que des agrégats strictement anonymisés en centimes (aucun IBAN ni opération brute), appelant la chaîne de repli 3 modèles (`gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.1-flash-lite`) via `'x-goog-api-key'` avec validation `AiMonthlyBriefSummarySchema` et rejet de tout HTML.
+- **API REST (`/api/analytics/*` & `/api/ai/monthly-brief`)** :
+  - `GET /api/analytics/categories`, `GET /api/analytics/cashflow`, `GET /api/analytics/forecast`, `GET /api/analytics/merchants`,
+  - `GET /api/analytics/recurring`, `POST /api/analytics/recurring` (échéance manuelle anticipée), `PATCH /api/analytics/recurring/:id` (confirmation, ajustement, résiliation avec `cancelled_at` auto), `DELETE /api/analytics/recurring/:id` (soft-delete manuel, `409 RECURRING_AUTO_SERIES_USE_DISMISS` sur série auto-détectée),
+  - `GET /api/ai/monthly-brief` & `POST /api/ai/monthly-brief` (hit cache SQL à révision inchangée = 0 appel Gemini).
+
+### Interface Web, Web Worker offline & Pixel 8 (`Budget > Récurrents & Calendrier`)
+- **Analytique `Synthèse` (`OverviewAnalyticsPanel.tsx`, `CashflowSankeyDesktop.tsx`, `forecast.worker.ts`)** : drill-down Catégories → Sous-catégories, Top Marchands, Cash Flow + Sankey SVG `React.lazy` monté **uniquement sur `>= 1024 px`** (avec `<details>` tabulaire et fallback barres empilées sur mobile `< 1024 px`), projection `3 / 6 / 12` mois + simulateur *« Et si… »* recalculé hors thread principal dans `forecast.worker.ts` (100 % actif hors-ligne), Radar des récurrents avec raccourci *« Gérer le calendrier → »* et Bilan IA Mensuel en texte pur React.
+- **Sous-onglet `Budget > Récurrents & Calendrier` (`RecurringCalendarTab.tsx`, `RecurringSeriesDialog.tsx`)** : 3 compteurs clés `tabular-nums` (*Total mensuel lissé* + quote-part annuelle/trimestrielle, *Déjà prélevé ce mois*, *Reste à venir d'ici fin de mois*), grille 7 jours (`>= 44×44 px`) + liste chronologique (2 colonnes côte à côte en Desktop & Pixel 8 Paysage, empilée en Portrait & `320 px`), bascule *Inclure revenus récurrents*, filtre par jour, statuts WCAG 2.1 AA sans couleur seule, actions 1 tap et `<dialog>` d'ajout/ajustement manuel.
+- **Infrastructure & Documentation** : resynchronisation automatique `local_schema_version !== '2.0.0' -> since=0`, mise à jour de `docker-compose.yml` vers `1.1.0-build.4` (secret `GEMINI_API_KEY` strictement isolé dans `sync-worker`), [`README.md`](./README.md), [`CHANGELOG.md`](./CHANGELOG.md) et [`docs/USER_GUIDE.md`](./docs/USER_GUIDE.md).
+
+---
+
 ## [1.1.0-build.3] - 2026-11-29 — Lot 3 : Onglet Budget Monarch, Rollover multi-mois, Vues Mois & Année et Sous-plafonds
 
 ### Moteur pur Rollover, Base de données additive & API (`/api/budgets/*`)
