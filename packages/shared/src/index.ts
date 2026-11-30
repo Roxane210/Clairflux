@@ -4,6 +4,11 @@ import {
   AiRuleSuggestionSchema,
 } from './ai.js';
 import {
+  AiMonthlyBriefSchema,
+  RecurringSeriesIdSchema,
+  RecurringSeriesSchema,
+} from './analytics.js';
+import {
   BudgetConfigSchema,
   BudgetMonthlyOverrideSchema,
 } from './budgets.js';
@@ -15,6 +20,7 @@ import {
 } from './categories.js';
 
 export * from './ai.js';
+export * from './analytics.js';
 export * from './budgets.js';
 export * from './categories.js';
 
@@ -170,6 +176,7 @@ export const ApiErrorCodeSchema = z.enum([
   'AI_SUGGESTION_NOT_FOUND',
   'AI_WORKER_UNAVAILABLE',
   'AI_INVALID_DECISION',
+  'RECURRING_AUTO_SERIES_USE_DISMISS',
   'RATE_LIMITED',
   'UPSTREAM_DRIVE_ERROR',
   'UPSTREAM_GEMINI_ERROR',
@@ -192,8 +199,8 @@ export const AllowedDriveFolderIdSchema = z.enum([
 ]);
 
 export const EUR_FX_RATE_MICRO: FxRateMicro = toFxRateMicro(1_000_000);
-export const CLAIRFLUX_DELTA_SCHEMA_VERSION = '1.0.0' as const;
-export const CLAIRFLUX_BUILD_VERSION = '1.1.0-build.3' as const;
+export const CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0' as const;
+export const CLAIRFLUX_BUILD_VERSION = '1.1.0-build.4' as const;
 
 export function isAllowedDriveFolderId(
   folderId: string,
@@ -269,6 +276,7 @@ export const TransactionSchema = z.object({
   ai_suggested_subcategory_id: z.string().uuid().nullable().optional(),
   ai_reason: z.string().max(AI_MAX_REASON_LENGTH).nullable().optional(),
   ai_model: z.string().max(80).nullable().optional(),
+  recurring_series_id: z.string().uuid().nullable().optional(),
   is_manual_category: z.boolean(),
   matched_rule_id: RuleIdSchema.nullable(),
   is_internal_transfer: z.boolean(),
@@ -383,6 +391,7 @@ export const AggregatesSnapshotSchema = z.object({
 export type AggregatesSnapshot = z.infer<typeof AggregatesSnapshotSchema>;
 
 export const DeltaSyncResponseSchema = z.object({
+  schema_version: z.string().optional(),
   since_revision: SyncRevisionSchema,
   batch_end_revision: SyncRevisionSchema,
   latest_revision: SyncRevisionSchema,
@@ -425,6 +434,13 @@ export const DeltaSyncResponseSchema = z.object({
     .optional(),
   ai_rule_suggestions: z.array(AiRuleSuggestionSchema).optional(),
   pending_ai_review_count: z.number().int().min(0).optional(),
+  recurring_series: z
+    .object({
+      upserted: z.array(RecurringSeriesSchema),
+      deleted_ids: z.array(RecurringSeriesIdSchema),
+    })
+    .optional(),
+  latest_ai_brief: AiMonthlyBriefSchema.nullable().optional(),
   drive_sync_status: DriveSyncStatusSchema,
   aggregates_snapshot: AggregatesSnapshotSchema.nullable(),
 });

@@ -11,9 +11,14 @@ import {
   CheckpointStatusSchema,
   CurrencySchema,
   FxSourceSchema,
+  RecurringCadenceSchema,
+  RecurringDirectionSchema,
+  RecurringSourceSchema,
+  RecurringStatusSchema,
   RuleMatchModeSchema,
   SyncRunStatusSchema,
   SyncTriggerSchema,
+  type AiMonthlyBriefSummary,
   type CheckpointErrorCode,
 } from '@clairflux/shared';
 import { relations, sql } from 'drizzle-orm';
@@ -50,6 +55,10 @@ export {
   CheckpointStatusSchema,
   CurrencySchema,
   FxSourceSchema,
+  RecurringCadenceSchema,
+  RecurringDirectionSchema,
+  RecurringSourceSchema,
+  RecurringStatusSchema,
   RuleMatchModeSchema,
   SyncRunStatusSchema,
   SyncTriggerSchema,
@@ -149,6 +158,30 @@ export const aiRuleSuggestionStatusEnum = pgEnum('ai_rule_suggestion_status', [
   'pending',
   'accepted',
   'dismissed',
+]);
+
+export const recurringCadenceEnum = pgEnum('recurring_cadence_enum', [
+  'weekly',
+  'monthly',
+  'quarterly',
+  'yearly',
+]);
+
+export const recurringStatusEnum = pgEnum('recurring_status_enum', [
+  'detected',
+  'confirmed',
+  'dismissed',
+  'cancelled',
+]);
+
+export const recurringSourceEnum = pgEnum('recurring_source_enum', [
+  'auto_detected',
+  'manual',
+]);
+
+export const recurringDirectionEnum = pgEnum('recurring_direction_enum', [
+  'expense',
+  'income',
 ]);
 
 const nextRevisionDefault = sql`nextval('sync_revision_seq')`;
@@ -430,6 +463,9 @@ export const transactions = pgTable(
     aiReviewStatus: aiReviewStatusEnum('ai_review_status').notNull().default('none'),
     aiReason: varchar('ai_reason', { length: 240 }),
     aiModel: varchar('ai_model', { length: 64 }),
+    recurringSeriesId: uuid('recurring_series_id').references((): AnyPgColumn => recurringSeries.id, {
+      onDelete: 'set null',
+    }),
     matchedRuleId: uuid('matched_rule_id').references(() => categorizationRules.id, {
       onDelete: 'set null',
     }),
@@ -479,6 +515,9 @@ export const transactions = pgTable(
     index('idx_tx_ai_review_status_pending')
       .on(t.aiReviewStatus)
       .where(sql`ai_review_status = 'pending_review' AND deleted_at IS NULL`),
+    index('idx_tx_recurring_series')
+      .on(t.recurringSeriesId, t.bookingDate.desc())
+      .where(sql`recurring_series_id IS NOT NULL AND deleted_at IS NULL`),
     index('idx_tx_transfer_group')
       .on(t.transferGroupId)
       .where(sql`transfer_group_id IS NOT NULL AND deleted_at IS NULL`),
@@ -708,6 +747,84 @@ export const budgetMonthlyOverrides = pgTable(
   ],
 );
 
+export const recurringSeries = pgTable(
+  'recurring_series',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    merchantKey: varchar('merchant_key', { length: 160 }).notNull(),
+    displayName: varchar('display_name', { length: 160 }).notNull(),
+    accountId: uuid('account_id').references(() => accounts.id, { onDelete: 'set null' }),
+    categoryId: uuid('category_id').references(() => categories.id, { onDelete: 'set null' }),
+    cadence: recurringCadenceEnum('cadence').notNull(),
+    source: recurringSourceEnum('source').notNull().default('auto_detected'),
+    direction: recurringDirectionEnum('direction').notNull().default('expense'),
+    expectedAmountCents: bigint('expected_amount_cents', { mode: 'number' }).notNull(),
+    currency: currencyEnum('currency').notNull(),
+    toleranceBp: integer('tolerance_bp').notNull().default(500),
+    billingDay: integer('billing_day'),
+    lastSeenDate: date('last_seen_date', { mode: 'string' }).notNull(),
+    nextExpectedDate: date('next_expected_date', { mode: 'string' }).notNull(),
+    previousAmountCents: bigint('previous_amount_cents', { mode: 'number' }),
+    priceChangePctBp: integer('price_change_pct_bp'),
+    status: recurringStatusEnum('status').notNull().default('detected'),
+    cancelledAt: date('cancelled_at', { mode: 'string' }),
+    notes: varchar('notes', { length: 240 }),
+    revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
+  },
+  (t) => [
+    uniqueIndex('uq_recurring_series_identity')
+      .on(t.merchantKey, t.currency, t.cadence, t.direction)
+      .where(sql`deleted_at IS NULL`),
+    check(
+      'chk_recurring_merchant_non_empty',
+      sql`char_length(trim(merchant_key)) > 0 AND char_length(trim(display_name)) > 0`,
+    ),
+    check('chk_recurring_amount_nonzero', sql`expected_amount_cents <> 0`),
+    check(
+      'chk_recurring_direction_sign',
+      sql`(direction = 'expense' AND expected_amount_cents < 0) OR (direction = 'income' AND expected_amount_cents > 0)`,
+    ),
+    check('chk_recurring_tolerance_bp', sql`tolerance_bp >= 0 AND tolerance_bp <= 5000`),
+    check(
+      'chk_recurring_billing_day',
+      sql`billing_day IS NULL OR (billing_day >= 1 AND billing_day <= 31)`,
+    ),
+    check('chk_recurring_cancelled_date', sql`status <> 'cancelled' OR cancelled_at IS NOT NULL`),
+    index('idx_recurring_status_next')
+      .on(t.status, t.nextExpectedDate)
+      .where(sql`deleted_at IS NULL`),
+    index('idx_recurring_source_status')
+      .on(t.source, t.status)
+      .where(sql`deleted_at IS NULL`),
+    index('idx_recurring_revision').on(t.revision),
+  ],
+);
+
+export const aiMonthlyBriefs = pgTable(
+  'ai_monthly_briefs',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    month: varchar('month', { length: 7 }).notNull(),
+    scopeKey: varchar('scope_key', { length: 80 }).notNull(),
+    displayCurrency: currencyEnum('display_currency').notNull(),
+    summaryJson: jsonb('summary_json').$type<AiMonthlyBriefSummary>().notNull(),
+    modelUsed: varchar('model_used', { length: 64 }).notNull(),
+    dataRevision: bigint('data_revision', { mode: 'number' }).notNull(),
+    generatedAt: timestamp('generated_at', { withTimezone: true, mode: 'date' })
+      .notNull()
+      .defaultNow(),
+    revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+  },
+  (t) => [
+    unique('uq_ai_monthly_briefs_key').on(t.month, t.scopeKey, t.displayCurrency),
+    check('chk_ai_briefs_month_format', sql`month ~ '^\\d{4}-(0[1-9]|1[0-2])$'`),
+    check('chk_ai_briefs_scope_non_empty', sql`char_length(trim(scope_key)) > 0`),
+    index('idx_ai_monthly_briefs_revision').on(t.revision),
+  ],
+);
+
 // ============================================================================
 // Drizzle Relations
 // ============================================================================
@@ -807,6 +924,10 @@ export const transactionsRelations = relations(transactions, ({ one }) => ({
     references: [categories.id],
     relationName: 'transaction_ai_suggested_subcategory',
   }),
+  recurringSeriesRef: one(recurringSeries, {
+    fields: [transactions.recurringSeriesId],
+    references: [recurringSeries.id],
+  }),
   note: one(transactionNotes, {
     fields: [transactions.id],
     references: [transactionNotes.transactionId],
@@ -850,6 +971,18 @@ export const budgetMonthlyOverridesRelations = relations(budgetMonthlyOverrides,
     fields: [budgetMonthlyOverrides.budgetConfigId],
     references: [budgetConfigs.id],
   }),
+}));
+
+export const recurringSeriesRelations = relations(recurringSeries, ({ one, many }) => ({
+  account: one(accounts, {
+    fields: [recurringSeries.accountId],
+    references: [accounts.id],
+  }),
+  category: one(categories, {
+    fields: [recurringSeries.categoryId],
+    references: [categories.id],
+  }),
+  transactions: many(transactions),
 }));
 
 // ============================================================================
@@ -904,6 +1037,12 @@ export type NewBudgetConfigRow = typeof budgetConfigs.$inferInsert;
 export type BudgetMonthlyOverrideRow = typeof budgetMonthlyOverrides.$inferSelect;
 export type NewBudgetMonthlyOverrideRow = typeof budgetMonthlyOverrides.$inferInsert;
 
+export type RecurringSeriesRow = typeof recurringSeries.$inferSelect;
+export type NewRecurringSeriesRow = typeof recurringSeries.$inferInsert;
+
+export type AiMonthlyBriefRow = typeof aiMonthlyBriefs.$inferSelect;
+export type NewAiMonthlyBriefRow = typeof aiMonthlyBriefs.$inferInsert;
+
 export const schema = {
   syncRevisionSeq,
   bankEnum,
@@ -919,6 +1058,10 @@ export const schema = {
   aiReviewStatusEnum,
   aiBackfillRunStatusEnum,
   aiRuleSuggestionStatusEnum,
+  recurringCadenceEnum,
+  recurringStatusEnum,
+  recurringSourceEnum,
+  recurringDirectionEnum,
   accounts,
   fxRates,
   driveSyncRuns,
@@ -935,6 +1078,8 @@ export const schema = {
   aiRuleSuggestions,
   budgetConfigs,
   budgetMonthlyOverrides,
+  recurringSeries,
+  aiMonthlyBriefs,
   accountsRelations,
   driveSyncRunsRelations,
   driveFilesRelations,
@@ -946,4 +1091,5 @@ export const schema = {
   aiRuleSuggestionsRelations,
   budgetConfigsRelations,
   budgetMonthlyOverridesRelations,
+  recurringSeriesRelations,
 } as const;
