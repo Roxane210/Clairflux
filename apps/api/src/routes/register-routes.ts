@@ -2,33 +2,53 @@ import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import {
   DEFAULT_FRENCH_CATEGORY_PACK,
+  addMonthsToBudgetMonth,
   assertNever,
   computeBudgetPlanForMonth,
   computeBudgetYearPlan,
+  computeCashflowAndSankey,
+  computeCategoryAnalytics,
+  computeForecast,
+  computeRecurringCalendarForMonth,
+  computeTopMerchants,
   isAllowedDriveFolderId,
   isProtectedSystemCategory,
+  normalizeMerchantKey,
+  parseAiMonthlyBriefId,
   parseCategoryId,
+  parseRecurringSeriesId,
   parseRuleId,
+  reconcileAndDetectRecurringSeries,
   slugifyCategoryName,
   toCents,
   toSyncRevision,
   validateCategoryParentDepth,
+  type AiMonthlyBrief,
   type BudgetConfig,
   type BudgetMonthlyOverride,
+  type BudgetScope,
   type CategoryId,
   type Currency,
   type DeltaSyncResponse,
+  type RecurringSeries,
+  type RecurringStatus,
 } from '@clairflux/shared';
 import { z } from 'zod';
 import {
   AccountsQuerySchema,
   AiBackfillBodySchema,
   AiCancelBodySchema,
+  AiMonthlyBriefQuerySchema,
   AiReviewQueueQuerySchema,
   AiRuleSuggestionsQuerySchema,
   AiStatusQuerySchema,
   AiSuggestionIdParamSchema,
+  AnalyticsCashflowQuerySchema,
+  AnalyticsCategoriesQuerySchema,
+  AnalyticsForecastQuerySchema,
+  AnalyticsMerchantsQuerySchema,
   AnalyticsOverviewQuerySchema,
+  AnalyticsRecurringQuerySchema,
   ApkStatusSchema,
   BudgetCategoryIdParamSchema,
   BudgetOverrideParamsSchema,
@@ -36,23 +56,27 @@ import {
   CategoriesQuerySchema,
   CategoryIdParamSchema,
   CreateCategoryBodySchema,
+  CreateRecurringSeriesBodySchema,
   CreateRuleBodySchema,
   DeleteBudgetSchema,
   DeleteCategoryBodySchema,
   DeltaSyncQuerySchema,
   EXCLUSIVE_DRIVE_FOLDERS,
+  GenerateAiMonthlyBriefBodySchema,
   GetBudgetsQuerySchema,
   MergeCategoryBodySchema,
   PatchTransactionBodySchema,
   PostSyncDeltaBodySchema,
   PutBudgetBodySchema,
   ReapplyRulesBodySchema,
+  RecurringSeriesIdParamSchema,
   ReorderRulesBodySchema,
   ResolveAiReviewBatchSchema,
   RuleIdParamSchema,
   TransactionIdParamSchema,
   TransactionsQuerySchema,
   UpdateCategoryBodySchema,
+  UpdateRecurringSeriesBodySchema,
   UpdateRuleBodySchema,
   UpsertBudgetConfigBodySchema,
   UpsertBudgetOverrideBodySchema,
@@ -65,6 +89,8 @@ import {
   type AccountsRepository,
   type AiBackfillDispatcher,
   type AiCategorizationRepository,
+  type AiMonthlyBriefDispatcher,
+  type AnalyticsMonarchRepository,
   type AnalyticsOverviewQuery,
   type AnalyticsRepository,
   type ApkArtifactRepository,
@@ -95,6 +121,8 @@ export interface RouteDependencies {
   readonly budgetsRepository?: BudgetsRepository | undefined;
   readonly budgetMonarchRepository?: BudgetMonarchRepository | undefined;
   readonly analyticsRepository?: AnalyticsRepository | undefined;
+  readonly analyticsMonarchRepository?: AnalyticsMonarchRepository | undefined;
+  readonly aiMonthlyBriefDispatcher?: AiMonthlyBriefDispatcher | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
   readonly apk?: ApkArtifactRepository | undefined;
 }
@@ -754,6 +782,307 @@ function createDefaultBudgetMonarchRepository(getNow: () => Date): BudgetMonarch
   };
 }
 
+function lastDayOfMonthIso(ym: string): string {
+  const year = Number(ym.slice(0, 4));
+  const month = Number(ym.slice(5, 7));
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${ym}-${String(lastDay).padStart(2, '0')}`;
+}
+
+function createDefaultAiMonthlyBriefDispatcher(): AiMonthlyBriefDispatcher {
+  return {
+    async generateBrief(input) {
+      const topCat = input.aggregates.top_categories[0];
+      const highlights: string[] = [
+        `Revenus : ${(input.aggregates.income_cents / 100).toFixed(2)} ${input.display_currency}, dépenses : ${(input.aggregates.expenses_cents / 100).toFixed(2)} ${input.display_currency}.`,
+      ];
+      if (topCat !== undefined) {
+        highlights.push(
+          `Premier poste de dépense : ${topCat.name} (${(topCat.spent_cents / 100).toFixed(2)} ${input.display_currency}).`,
+        );
+      }
+      const budgetWarnings = input.aggregates.budget_warnings.map(
+        (w) =>
+          `${w.category_name} : ${(w.spent_cents / 100).toFixed(2)} / ${(w.limit_cents / 100).toFixed(2)} ${input.display_currency}`,
+      );
+      return {
+        ok: true,
+        summary: {
+          headline: `Bilan synthétique de ${input.month} (${input.scope_key}).`,
+          highlights,
+          budget_warnings: budgetWarnings,
+          savings_note: `Épargne nette : ${(input.aggregates.net_savings_cents / 100).toFixed(2)} ${input.display_currency}.`,
+        },
+        model_used: 'clairflux-local-fallback',
+      };
+    },
+  };
+}
+
+function createDefaultAnalyticsMonarchRepository(getNow: () => Date): AnalyticsMonarchRepository {
+  let rev = 10;
+  let dataRev = 10;
+  const nextDataRev = (): ReturnType<typeof toSyncRevision> => {
+    rev += 1;
+    dataRev = rev;
+    return toSyncRevision(rev);
+  };
+  const nextBriefRev = (): ReturnType<typeof toSyncRevision> => {
+    rev += 1;
+    return toSyncRevision(rev);
+  };
+  const seriesById = new Map<string, RecurringSeries>();
+  const briefsByKey = new Map<string, AiMonthlyBrief>();
+
+  const toMerchantKeySafe = (displayName: string): string => {
+    const normalized = normalizeMerchantKey(displayName);
+    return normalized.length > 0 ? normalized.slice(0, 160) : displayName.trim().toLowerCase().slice(0, 160);
+  };
+
+  return {
+    async getCategoriesAnalytics(query) {
+      return computeCategoryAnalytics({
+        scope: query.scope,
+        from: query.from,
+        to: query.to,
+        parent_category_id: query.parent_category_id,
+        categories: DEFAULT_FRENCH_CATEGORY_PACK,
+        transactions: [],
+        data_revision: rev,
+      });
+    },
+    async getCashflow(query) {
+      return computeCashflowAndSankey({
+        scope: query.scope,
+        from: query.from,
+        to: query.to,
+        months: query.months,
+        categories: DEFAULT_FRENCH_CATEGORY_PACK,
+        transactions: [],
+        data_revision: rev,
+      });
+    },
+    async getForecast(query) {
+      return computeForecast({
+        scope: query.scope,
+        horizon: query.horizon,
+        reference_month: query.reference_month,
+        starting_balance_cents: 0,
+        categories: DEFAULT_FRENCH_CATEGORY_PACK,
+        transactions: [],
+        series: [...seriesById.values()],
+        data_revision: rev,
+      });
+    },
+    async getTopMerchants(query) {
+      return computeTopMerchants({
+        scope: query.scope,
+        from: query.from,
+        to: query.to,
+        limit: query.limit,
+        categories: DEFAULT_FRENCH_CATEGORY_PACK,
+        transactions: [],
+        data_revision: rev,
+      });
+    },
+    async getRecurringCalendar(query) {
+      const reconciled = reconcileAndDetectRecurringSeries({
+        existingSeries: [...seriesById.values()],
+        transactions: [],
+      });
+      for (const updated of reconciled.updated_series) {
+        seriesById.set(updated.id, updated);
+      }
+      for (const created of reconciled.created_series) {
+        seriesById.set(created.id, created);
+      }
+      return computeRecurringCalendarForMonth({
+        month: query.month,
+        include_income: query.include_income,
+        scope: query.scope,
+        status_filter: query.status,
+        series: [...seriesById.values()],
+        transactions: [],
+        data_revision: rev,
+      });
+    },
+    async createRecurringSeries(input) {
+      const merchantKey = toMerchantKeySafe(input.display_name);
+      const signedExpectedCents =
+        input.direction === 'expense'
+          ? -Math.abs(input.expected_amount_cents)
+          : Math.abs(input.expected_amount_cents);
+
+      const duplicate = [...seriesById.values()].find(
+        (s) =>
+          (s.deleted_at === null || s.deleted_at === undefined) &&
+          s.merchant_key === merchantKey &&
+          s.currency === input.currency &&
+          s.cadence === input.cadence &&
+          s.direction === input.direction,
+      );
+      if (duplicate !== undefined && duplicate.source === 'manual' && duplicate.status !== 'cancelled' && duplicate.status !== 'dismissed') {
+        return {
+          ok: false,
+          reason: 'conflict',
+          message: 'Une échéance récurrente identique existe déjà.',
+        };
+      }
+
+      const newRev = nextDataRev();
+      const nowIso = getNow().toISOString();
+      const billingDay = input.billing_day ?? Number(input.next_expected_date.slice(8, 10));
+      const saved: RecurringSeries = {
+        id: duplicate?.id ?? parseRecurringSeriesId(randomUUID()),
+        merchant_key: merchantKey,
+        display_name: input.display_name,
+        account_id: input.account_id ?? null,
+        category_id: input.category_id ?? null,
+        cadence: input.cadence,
+        source: 'manual',
+        direction: input.direction,
+        expected_amount_cents: signedExpectedCents,
+        currency: input.currency,
+        tolerance_bp: input.tolerance_bp,
+        billing_day: billingDay,
+        last_seen_date: duplicate?.last_seen_date ?? input.next_expected_date,
+        next_expected_date: input.next_expected_date,
+        previous_amount_cents: duplicate?.previous_amount_cents ?? null,
+        price_change_pct_bp: duplicate?.price_change_pct_bp ?? null,
+        status: 'confirmed',
+        cancelled_at: null,
+        notes: input.notes ?? null,
+        revision: newRev,
+        updated_at: nowIso,
+        deleted_at: null,
+      };
+      seriesById.set(saved.id, saved);
+      return { ok: true, data: { series: saved, latest_revision: newRev } };
+    },
+    async updateRecurringSeries(id, input) {
+      const existing = seriesById.get(id);
+      if (existing === undefined || (existing.deleted_at !== null && existing.deleted_at !== undefined)) {
+        return { ok: false, reason: 'not_found', message: 'Série récurrente introuvable.' };
+      }
+
+      const nextStatus: RecurringStatus = input.status ?? existing.status;
+      const todayUtc = getNow().toISOString().slice(0, 10);
+      const nextCancelledAt =
+        nextStatus === 'cancelled'
+          ? (input.cancelled_at ?? existing.cancelled_at ?? todayUtc)
+          : input.cancelled_at !== undefined
+            ? input.cancelled_at
+            : existing.status === 'cancelled'
+              ? null
+              : existing.cancelled_at;
+      const nextExpectedCents =
+        input.expected_amount_cents !== undefined
+          ? existing.direction === 'expense'
+            ? -Math.abs(input.expected_amount_cents)
+            : Math.abs(input.expected_amount_cents)
+          : existing.expected_amount_cents;
+
+      const newRev = nextDataRev();
+      const updated: RecurringSeries = {
+        ...existing,
+        status: nextStatus,
+        display_name: input.display_name ?? existing.display_name,
+        billing_day: input.billing_day !== undefined ? input.billing_day : existing.billing_day,
+        cadence: input.cadence ?? existing.cadence,
+        expected_amount_cents: nextExpectedCents,
+        next_expected_date: input.next_expected_date ?? existing.next_expected_date,
+        category_id: input.category_id !== undefined ? input.category_id : existing.category_id,
+        cancelled_at: nextCancelledAt,
+        notes: input.notes !== undefined ? input.notes : existing.notes,
+        revision: newRev,
+        updated_at: getNow().toISOString(),
+      };
+      seriesById.set(id, updated);
+      return { ok: true, data: { series: updated, latest_revision: newRev } };
+    },
+    async deleteRecurringSeries(id) {
+      const existing = seriesById.get(id);
+      if (existing === undefined || (existing.deleted_at !== null && existing.deleted_at !== undefined)) {
+        return { ok: false, reason: 'not_found', message: 'Série récurrente introuvable.' };
+      }
+      if (existing.source === 'auto_detected') {
+        return {
+          ok: false,
+          reason: 'auto_series_use_dismiss',
+          message: 'Une série auto-détectée doit être ignorée (dismiss) plutôt que supprimée.',
+        };
+      }
+      const newRev = nextDataRev();
+      const nowIso = getNow().toISOString();
+      seriesById.set(id, {
+        ...existing,
+        revision: newRev,
+        updated_at: nowIso,
+        deleted_at: nowIso,
+      });
+      return { ok: true, data: { deleted_series_id: id, latest_revision: newRev } };
+    },
+    async getAiMonthlyBrief(query) {
+      const displayCurrency = query.scope === 'usd_only' ? 'USD' : 'EUR';
+      const key = `${query.month}|${query.scope}|${displayCurrency}`;
+      const existing = briefsByKey.get(key) ?? null;
+      return {
+        cached: existing !== null,
+        brief: existing,
+        latest_revision: toSyncRevision(rev),
+      };
+    },
+    async generateOrGetAiMonthlyBrief(input, dispatcher) {
+      const displayCurrency = input.scope === 'usd_only' ? 'USD' : 'EUR';
+      const key = `${input.month}|${input.scope}|${displayCurrency}`;
+      const existing = briefsByKey.get(key);
+      if (existing !== undefined && existing.data_revision === dataRev && !input.force_regenerate) {
+        return {
+          ok: true,
+          data: { cached: true, brief: existing, latest_revision: rev },
+        };
+      }
+
+      const dataRevision = dataRev;
+      const dispatched = await dispatcher.generateBrief({
+        month: input.month,
+        scope_key: input.scope,
+        display_currency: displayCurrency,
+        aggregates: {
+          income_cents: 0,
+          expenses_cents: 0,
+          net_savings_cents: 0,
+          savings_rate_bp: 0,
+          top_categories: [],
+          budget_warnings: [],
+          recurring_alerts: [],
+        },
+      });
+      if (!dispatched.ok) {
+        return dispatched;
+      }
+
+      const newRev = nextBriefRev();
+      const saved: AiMonthlyBrief = {
+        id: existing?.id ?? parseAiMonthlyBriefId(randomUUID()),
+        month: input.month,
+        scope_key: input.scope,
+        display_currency: displayCurrency,
+        summary_json: dispatched.summary,
+        model_used: dispatched.model_used,
+        data_revision: dataRevision,
+        generated_at: getNow().toISOString(),
+        revision: newRev,
+      };
+      briefsByKey.set(key, saved);
+      return {
+        ok: true,
+        data: { cached: false, brief: saved, latest_revision: newRev },
+      };
+    },
+  };
+}
+
 export function registerDomainRoutes(
   app: Hono<AppEnv>,
   deps: RouteDependencies,
@@ -773,6 +1102,10 @@ export function registerDomainRoutes(
     deps.budgetMonarchRepository ?? createDefaultBudgetMonarchRepository(getNow);
   const analyticsRepo =
     deps.analyticsRepository ?? createDefaultAnalyticsRepository(getNow);
+  const analyticsMonarchRepo =
+    deps.analyticsMonarchRepository ?? createDefaultAnalyticsMonarchRepository(getNow);
+  const aiMonthlyBriefDispatcher =
+    deps.aiMonthlyBriefDispatcher ?? createDefaultAiMonthlyBriefDispatcher();
   const deltaMutationRepo =
     deps.deltaMutationRepository ?? createDefaultDeltaMutationRepository();
   const apkRepo = deps.apk ?? createDefaultApkRepository();
@@ -1542,6 +1875,312 @@ export function registerDomainRoutes(
 
     const overview = await analyticsRepo.getOverview(query);
     return c.json(overview, 200);
+  });
+
+  // ==========================================================================
+  // 4b. Monarch Analytics, Forecast, Recurring & AI Monthly Brief (Lot 4)
+  // ==========================================================================
+  app.get('/api/analytics/categories', async (c) => {
+    const parsedQuery = AnalyticsCategoriesQuerySchema.safeParse({
+      scope: c.req.query('scope'),
+      from: c.req.query('from'),
+      to: c.req.query('to'),
+      parent_category_id: c.req.query('parent_category_id'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres analytiques par catégorie invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const currentMonth = getNow().toISOString().slice(0, 7);
+    const from = parsedQuery.data.from ?? `${currentMonth}-01`;
+    const to = parsedQuery.data.to ?? lastDayOfMonthIso(currentMonth);
+
+    const result = await analyticsMonarchRepo.getCategoriesAnalytics({
+      scope: parsedQuery.data.scope,
+      from,
+      to,
+      ...(parsedQuery.data.parent_category_id !== undefined
+        ? { parent_category_id: parsedQuery.data.parent_category_id }
+        : {}),
+    });
+    return c.json(result, 200);
+  });
+
+  app.get('/api/analytics/cashflow', async (c) => {
+    const parsedQuery = AnalyticsCashflowQuerySchema.safeParse({
+      scope: c.req.query('scope'),
+      from: c.req.query('from'),
+      to: c.req.query('to'),
+      months: c.req.query('months'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de flux de trésorerie invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const currentMonth = getNow().toISOString().slice(0, 7);
+    const months = parsedQuery.data.months;
+    const to = parsedQuery.data.to ?? lastDayOfMonthIso(currentMonth);
+    const from =
+      parsedQuery.data.from ?? `${addMonthsToBudgetMonth(to.slice(0, 7), -(months - 1))}-01`;
+
+    const result = await analyticsMonarchRepo.getCashflow({
+      scope: parsedQuery.data.scope,
+      from,
+      to,
+      months,
+    });
+    return c.json(result, 200);
+  });
+
+  app.get('/api/analytics/forecast', async (c) => {
+    const parsedQuery = AnalyticsForecastQuerySchema.safeParse({
+      scope: c.req.query('scope'),
+      horizon: c.req.query('horizon'),
+      reference_month: c.req.query('reference_month'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de projection financière invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const referenceMonth = parsedQuery.data.reference_month ?? getNow().toISOString().slice(0, 7);
+    const result = await analyticsMonarchRepo.getForecast({
+      scope: parsedQuery.data.scope,
+      horizon: parsedQuery.data.horizon,
+      reference_month: referenceMonth,
+    });
+    return c.json(result, 200);
+  });
+
+  app.get('/api/analytics/merchants', async (c) => {
+    const parsedQuery = AnalyticsMerchantsQuerySchema.safeParse({
+      scope: c.req.query('scope'),
+      from: c.req.query('from'),
+      to: c.req.query('to'),
+      limit: c.req.query('limit'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de classement des marchands invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const result = await analyticsMonarchRepo.getTopMerchants({
+      scope: parsedQuery.data.scope,
+      limit: parsedQuery.data.limit,
+      ...(parsedQuery.data.from !== undefined ? { from: parsedQuery.data.from } : {}),
+      ...(parsedQuery.data.to !== undefined ? { to: parsedQuery.data.to } : {}),
+    });
+    return c.json(result, 200);
+  });
+
+  app.get('/api/analytics/recurring', async (c) => {
+    const parsedQuery = AnalyticsRecurringQuerySchema.safeParse({
+      month: c.req.query('month'),
+      include_income: c.req.query('include_income'),
+      scope: c.req.query('scope'),
+      status: c.req.query('status'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres du calendrier récurrent invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const month = parsedQuery.data.month ?? getNow().toISOString().slice(0, 7);
+    const result = await analyticsMonarchRepo.getRecurringCalendar({
+      month,
+      include_income: parsedQuery.data.include_income,
+      scope: parsedQuery.data.scope,
+      ...(parsedQuery.data.status !== undefined ? { status: parsedQuery.data.status } : {}),
+    });
+    return c.json(result, 200);
+  });
+
+  app.post('/api/analytics/recurring', async (c) => {
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = CreateRecurringSeriesBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Corps de création d’échéance récurrente invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await analyticsMonarchRepo.createRecurringSeries(parsedBody.data);
+    if (!outcome.ok) {
+      switch (outcome.reason) {
+        case 'conflict':
+          return errorResponse(c, 409, 'VALIDATION_ERROR', outcome.message);
+        case 'invalid_reference':
+          return errorResponse(c, 422, 'VALIDATION_ERROR', outcome.message);
+      }
+    }
+
+    return c.json(outcome.data, 201);
+  });
+
+  app.patch('/api/analytics/recurring/:id', async (c) => {
+    const parsedParam = RecurringSeriesIdParamSchema.safeParse({ id: c.req.param('id') });
+    if (!parsedParam.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Identifiant de série récurrente invalide.',
+        { details: formatZodIssues(parsedParam.error) },
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UpdateRecurringSeriesBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Corps de mise à jour d’échéance récurrente invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await analyticsMonarchRepo.updateRecurringSeries(
+      parsedParam.data.id,
+      parsedBody.data,
+    );
+    if (!outcome.ok) {
+      switch (outcome.reason) {
+        case 'not_found':
+          return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+        case 'conflict':
+          return errorResponse(c, 409, 'VALIDATION_ERROR', outcome.message);
+        case 'invalid_reference':
+          return errorResponse(c, 422, 'VALIDATION_ERROR', outcome.message);
+      }
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  app.delete('/api/analytics/recurring/:id', async (c) => {
+    const parsedParam = RecurringSeriesIdParamSchema.safeParse({ id: c.req.param('id') });
+    if (!parsedParam.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Identifiant de série récurrente invalide.',
+        { details: formatZodIssues(parsedParam.error) },
+      );
+    }
+
+    const outcome = await analyticsMonarchRepo.deleteRecurringSeries(parsedParam.data.id);
+    if (!outcome.ok) {
+      switch (outcome.reason) {
+        case 'not_found':
+          return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+        case 'auto_series_use_dismiss':
+          return errorResponse(c, 409, 'RECURRING_AUTO_SERIES_USE_DISMISS', outcome.message);
+      }
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  app.get('/api/ai/monthly-brief', async (c) => {
+    const parsedQuery = AiMonthlyBriefQuerySchema.safeParse({
+      month: c.req.query('month'),
+      scope: c.req.query('scope'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de lecture du bilan IA invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const month = parsedQuery.data.month ?? getNow().toISOString().slice(0, 7);
+    const result = await analyticsMonarchRepo.getAiMonthlyBrief({
+      month,
+      scope: parsedQuery.data.scope,
+    });
+    return c.json(result, 200);
+  });
+
+  app.post('/api/ai/monthly-brief', async (c) => {
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = GenerateAiMonthlyBriefBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Corps de génération du bilan IA invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await analyticsMonarchRepo.generateOrGetAiMonthlyBrief(
+      parsedBody.data,
+      aiMonthlyBriefDispatcher,
+    );
+    if (!outcome.ok) {
+      switch (outcome.reason) {
+        case 'worker_unavailable':
+          return errorResponse(c, 502, 'AI_WORKER_UNAVAILABLE', outcome.message, {
+            retryable: true,
+          });
+        case 'upstream_gemini_error':
+          return errorResponse(c, 502, 'UPSTREAM_GEMINI_ERROR', outcome.message, {
+            retryable: true,
+          });
+      }
+    }
+
+    return c.json(outcome.data, 200);
   });
 
   // ==========================================================================

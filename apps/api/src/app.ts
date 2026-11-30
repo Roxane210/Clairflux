@@ -27,10 +27,14 @@ import {
   type AiBackfillDispatchResult,
   type AiBackfillDispatcher,
   type AiCategorizationRepository,
+  type AiMonthlyBriefAggregatesInput,
+  type AiMonthlyBriefDispatchResult,
+  type AiMonthlyBriefDispatcher,
   type AiReviewQueueResult,
   type AiRuleSuggestionsListResult,
   type AiStatusResult,
   type AllowedDriveFolderDescriptor,
+  type AnalyticsMonarchRepository,
   type AnalyticsOverviewQuery,
   type AnalyticsOverviewResponse,
   type AnalyticsRepository,
@@ -47,6 +51,13 @@ import {
   type BudgetsListResult,
   type BudgetsRepository,
   type DeleteBudgetConfigOutcome,
+  type DeleteRecurringSeriesOutcome,
+  type DeleteRecurringSeriesResult,
+  type GenerateAiMonthlyBriefOutcome,
+  type GetAiMonthlyBriefResult,
+  type CreateRecurringSeriesOutcome,
+  type RecurringSeriesMutationResult,
+  type UpdateRecurringSeriesOutcome,
   type UpsertBudgetConfigOutcome,
   type UpsertBudgetOverrideOutcome,
   type CategoriesListResult,
@@ -121,10 +132,14 @@ export type {
   AiBackfillDispatchResult,
   AiBackfillDispatcher,
   AiCategorizationRepository,
+  AiMonthlyBriefAggregatesInput,
+  AiMonthlyBriefDispatchResult,
+  AiMonthlyBriefDispatcher,
   AiReviewQueueResult,
   AiRuleSuggestionsListResult,
   AiStatusResult,
   AllowedDriveFolderDescriptor,
+  AnalyticsMonarchRepository,
   AnalyticsOverviewQuery,
   AnalyticsOverviewResponse,
   AnalyticsRepository,
@@ -140,7 +155,14 @@ export type {
   BudgetYearPlanApiResult,
   BudgetsListResult,
   BudgetsRepository,
+  CreateRecurringSeriesOutcome,
   DeleteBudgetConfigOutcome,
+  DeleteRecurringSeriesOutcome,
+  DeleteRecurringSeriesResult,
+  GenerateAiMonthlyBriefOutcome,
+  GetAiMonthlyBriefResult,
+  RecurringSeriesMutationResult,
+  UpdateRecurringSeriesOutcome,
   UpsertBudgetConfigOutcome,
   UpsertBudgetOverrideOutcome,
   CategoriesListResult,
@@ -301,6 +323,8 @@ export interface AppDependencies {
   readonly budgetsRepository?: BudgetsRepository | undefined;
   readonly budgetMonarchRepository?: BudgetMonarchRepository | undefined;
   readonly analyticsRepository?: AnalyticsRepository | undefined;
+  readonly analyticsMonarchRepository?: AnalyticsMonarchRepository | undefined;
+  readonly aiMonthlyBriefDispatcher?: AiMonthlyBriefDispatcher | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
 }
 

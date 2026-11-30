@@ -8,22 +8,35 @@ import { z } from 'zod';
 import {
   ALLOWED_DRIVE_FOLDERS,
   AiCategorizationRunSchema,
+  AiMonthlyBriefSummarySchema,
   AiReviewItemSchema,
   AiRuleSuggestionSchema,
+  BudgetMonthSchema,
+  BudgetScopeSchema,
   CLAIRFLUX_BUILD_VERSION,
+  CLAIRFLUX_DELTA_SCHEMA_VERSION,
   UNCATEGORIZED_CATEGORY_ID,
   addMonthsToBudgetMonth,
   computeBudgetPlanForMonth,
   computeBudgetYearPlan,
+  computeCashflowAndSankey,
+  computeCategoryAnalytics,
+  computeForecast,
+  computeRecurringCalendarForMonth,
+  computeTopMerchants,
   convertToEurCents,
   extractMerchantPatternForRule,
   getBankForDriveFolder,
   isProtectedSystemCategory,
+  normalizeMerchantKey,
   parseAccountId,
+  parseAiMonthlyBriefId,
   parseCategoryId,
   parseDriveFileId,
+  parseRecurringSeriesId,
   parseRuleId,
   parseTransactionId,
+  reconcileAndDetectRecurringSeries,
   slugifyCategoryName,
   toCents,
   toFxRateMicro,
@@ -32,15 +45,19 @@ import {
   type Account,
   type AccountId,
   type AiCategorizationRun,
+  type AiMonthlyBrief,
   type AiReviewItem,
   type AiRuleSuggestion,
   type Bank,
   type BudgetConfig,
   type BudgetMonthlyOverride,
+  type BudgetScope,
   type Category,
   type CategoryId,
   type Currency,
   type DeltaSyncResponse,
+  type RecurringSeries,
+  type RecurringStatus,
   type RuleId,
   type SyncRevision,
   type TransactionId,
@@ -68,10 +85,12 @@ import {
   ensureLot1CategoriesSchemaAndSeed,
   ensureLot2AiSchema,
   ensureLot3BudgetMonarchSchema,
+  ensureLot4AnalyticsRecurringSchema,
 } from './db/ensure-v2-schema.js';
 import {
   accounts,
   aiCategorizationRuns,
+  aiMonthlyBriefs,
   aiRuleSuggestions,
   appliedClientMutations,
   budgetConfigs,
@@ -83,6 +102,8 @@ import {
   driveSyncRuns,
   fxRates,
   pdfIngestionCheckpoints,
+  recurringSeries,
+  syncMeta,
   transactionNotes,
   transactions,
 } from './db/schema.js';
@@ -94,7 +115,10 @@ import {
   isSafeRegexPattern,
   type AiBackfillDispatcher,
   type AiCategorizationRepository,
+  type AiMonthlyBriefAggregatesInput,
+  type AiMonthlyBriefDispatcher,
   type AnalyticsAccountInput,
+  type AnalyticsMonarchRepository,
   type AnalyticsTransactionInput,
   type ApkArtifactRepository,
   type ApkStatus,
@@ -170,8 +194,30 @@ async function fetchLatestSyncRevision(clients: NeonClients): Promise<SyncRevisi
       COALESCE((SELECT MAX(revision) FROM budget_limits), 0),
       COALESCE((SELECT MAX(revision) FROM budget_configs), 0),
       COALESCE((SELECT MAX(revision) FROM budget_monthly_overrides), 0),
+      COALESCE((SELECT MAX(revision) FROM recurring_series), 0),
+      COALESCE((SELECT MAX(revision) FROM ai_monthly_briefs), 0),
       COALESCE((SELECT MAX(revision) FROM drive_files), 0),
       COALESCE((SELECT MAX(revision) FROM drive_sync_runs), 0)
+    )::bigint AS max_rev`,
+  );
+  const parsed = MaxRevRowSchema.safeParse(rows.rows[0]);
+  const rawRev = parsed.success ? parsed.data.max_rev : 0;
+  return toSyncRevision(Number.isSafeInteger(rawRev) && rawRev >= 0 ? rawRev : 0);
+}
+
+async function fetchLatestAnalyticsDataRevision(clients: NeonClients): Promise<SyncRevision> {
+  const rows = await clients.httpDb.execute(
+    sql`SELECT GREATEST(
+      COALESCE((SELECT MAX(revision) FROM accounts), 0),
+      COALESCE((SELECT MAX(revision) FROM categories), 0),
+      COALESCE((SELECT MAX(revision) FROM transactions), 0),
+      COALESCE((SELECT MAX(revision) FROM transaction_notes), 0),
+      COALESCE((SELECT MAX(revision) FROM categorization_rules), 0),
+      COALESCE((SELECT MAX(revision) FROM ai_rule_suggestions), 0),
+      COALESCE((SELECT MAX(revision) FROM budget_limits), 0),
+      COALESCE((SELECT MAX(revision) FROM budget_configs), 0),
+      COALESCE((SELECT MAX(revision) FROM budget_monthly_overrides), 0),
+      COALESCE((SELECT MAX(revision) FROM recurring_series), 0)
     )::bigint AS max_rev`,
   );
   const parsed = MaxRevRowSchema.safeParse(rows.rows[0]);
@@ -883,6 +929,1258 @@ export function createHttpAiBackfillDispatcher(options: {
         reason: 'worker_unavailable',
         message: 'Le service sync-worker est injoignable pour annuler le traitement IA.',
       };
+    },
+  };
+}
+
+const WorkerAiMonthlyBriefResponseSchema = z.object({
+  summary: AiMonthlyBriefSummarySchema,
+  model_used: z.string().trim().min(1).max(64),
+});
+
+const WorkerAiErrorResponseSchema = z.object({
+  error: z
+    .object({
+      code: z.string().optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
+
+const WORKER_BRIEF_TIMEOUT_MS = 30_000;
+
+export function createHttpAiMonthlyBriefDispatcher(options: {
+  readonly syncWorkerUrl: string;
+  readonly internalWorkerToken: string;
+  readonly fetchFn?: typeof fetch | undefined;
+}): AiMonthlyBriefDispatcher {
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+
+  return {
+    async generateBrief(input: AiMonthlyBriefAggregatesInput) {
+      try {
+        const response = await fetchFn(`${options.syncWorkerUrl}/internal/ai/monthly-brief`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Internal-Token': options.internalWorkerToken,
+            'X-Internal-Worker-Token': options.internalWorkerToken,
+          },
+          body: JSON.stringify(input),
+          signal: AbortSignal.timeout(WORKER_BRIEF_TIMEOUT_MS),
+        });
+
+        if (!response.ok) {
+          let errCode: string | undefined;
+          let errMessage = `Le sync-worker IA a répondu avec le statut HTTP ${response.status}.`;
+          try {
+            const parsedErr = WorkerAiErrorResponseSchema.safeParse(await response.json());
+            if (parsedErr.success) {
+              errCode = parsedErr.data.error?.code;
+              if (parsedErr.data.error?.message) {
+                errMessage = parsedErr.data.error.message;
+              }
+            }
+          } catch {
+            // Keep default HTTP error message
+          }
+          if (errCode === 'UPSTREAM_GEMINI_ERROR' || response.status === 502 || response.status === 429) {
+            return {
+              ok: false,
+              reason: 'upstream_gemini_error',
+              message: errMessage,
+            };
+          }
+          return {
+            ok: false,
+            reason: 'worker_unavailable',
+            message: errMessage,
+          };
+        }
+
+        const parsedBody = WorkerAiMonthlyBriefResponseSchema.safeParse(await response.json());
+        if (!parsedBody.success) {
+          return {
+            ok: false,
+            reason: 'upstream_gemini_error',
+            message: 'Réponse JSON invalide reçue du service de bilan IA.',
+          };
+        }
+
+        return {
+          ok: true,
+          summary: parsedBody.data.summary,
+          model_used: parsedBody.data.model_used,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          reason: 'worker_unavailable',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Impossible de contacter le sync-worker pour générer le bilan IA.',
+        };
+      }
+    },
+  };
+}
+
+function mapRecurringSeriesRow(row: typeof recurringSeries.$inferSelect): RecurringSeries {
+  return {
+    id: parseRecurringSeriesId(row.id),
+    merchant_key: row.merchantKey,
+    display_name: row.displayName,
+    account_id: row.accountId,
+    category_id: row.categoryId,
+    cadence: row.cadence,
+    source: row.source,
+    direction: row.direction,
+    expected_amount_cents: row.expectedAmountCents,
+    currency: row.currency,
+    tolerance_bp: row.toleranceBp,
+    billing_day: row.billingDay,
+    last_seen_date: row.lastSeenDate,
+    next_expected_date: row.nextExpectedDate,
+    previous_amount_cents: row.previousAmountCents,
+    price_change_pct_bp: row.priceChangePctBp,
+    status: row.status,
+    cancelled_at: row.cancelledAt,
+    notes: row.notes,
+    revision: toSyncRevision(row.revision),
+    updated_at: row.updatedAt.toISOString(),
+    deleted_at: row.deletedAt !== null ? row.deletedAt.toISOString() : null,
+  };
+}
+
+function mapAiMonthlyBriefRow(row: typeof aiMonthlyBriefs.$inferSelect): AiMonthlyBrief {
+  return {
+    id: parseAiMonthlyBriefId(row.id),
+    month: BudgetMonthSchema.parse(row.month),
+    scope_key: BudgetScopeSchema.parse(row.scopeKey),
+    display_currency: row.displayCurrency,
+    summary_json: row.summaryJson,
+    model_used: row.modelUsed,
+    data_revision: row.dataRevision,
+    generated_at: row.generatedAt.toISOString(),
+    revision: toSyncRevision(row.revision),
+  };
+}
+
+function lastDayOfMonthIso(ym: string): string {
+  const year = Number(ym.slice(0, 4));
+  const month = Number(ym.slice(5, 7));
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${ym}-${String(lastDay).padStart(2, '0')}`;
+}
+
+export function createNeonAnalyticsRepository(clients: NeonClients): AnalyticsMonarchRepository {
+  async function loadScopedInputs(options: {
+    readonly scope?: string | undefined;
+    readonly minDate?: string | undefined;
+    readonly maxDate?: string | undefined;
+    readonly includeLabels?: boolean | undefined;
+  }) {
+    const [catRows, accRows, usdRateMicro, latestRevision] = await Promise.all([
+      clients.httpDb
+        .select()
+        .from(categories)
+        .where(isNull(categories.deletedAt))
+        .orderBy(asc(categories.sortOrder), asc(categories.name)),
+      clients.httpDb.select().from(accounts).where(isNull(accounts.deletedAt)),
+      fetchLatestUsdToEurMicro(clients),
+      fetchLatestSyncRevision(clients),
+    ]);
+
+    const txConditions = [
+      isNull(transactions.deletedAt),
+      isNull(accounts.deletedAt),
+      eq(transactions.isInternalTransfer, false),
+    ];
+    if (options.minDate !== undefined) {
+      txConditions.push(gte(transactions.bookingDate, options.minDate));
+    }
+    if (options.maxDate !== undefined) {
+      txConditions.push(lte(transactions.bookingDate, options.maxDate));
+    }
+
+    let skipTxQuery = false;
+    const scope = options.scope;
+    if (scope === 'usd_only') {
+      txConditions.push(eq(transactions.currency, 'USD'));
+    } else if (scope !== undefined && scope.startsWith('account:')) {
+      txConditions.push(eq(transactions.accountId, scope.slice('account:'.length)));
+    } else if (scope === 'bank:boursobank' || scope === 'bank:revolut') {
+      const targetBank: Bank = scope === 'bank:boursobank' ? 'boursobank' : 'revolut';
+      const matchingIds = accRows.filter((a) => a.bank === targetBank).map((a) => a.id);
+      if (matchingIds.length === 0) {
+        skipTxQuery = true;
+      } else {
+        txConditions.push(inArray(transactions.accountId, matchingIds));
+      }
+    }
+
+    const baseTxSelect = {
+      id: transactions.id,
+      accountId: transactions.accountId,
+      bank: accounts.bank,
+      bookingDate: transactions.bookingDate,
+      amountCents: transactions.amountCents,
+      currency: transactions.currency,
+      amountEurCents: transactions.amountEurCents,
+      categoryId: transactions.categoryId,
+      subcategoryId: transactions.subcategoryId,
+      isInternalTransfer: transactions.isInternalTransfer,
+      recurringSeriesId: transactions.recurringSeriesId,
+    };
+
+    const txRows = skipTxQuery
+      ? []
+      : options.includeLabels
+        ? await clients.httpDb
+            .select({
+              ...baseTxSelect,
+              rawLabel: transactions.rawLabel,
+              cleanLabel: transactions.cleanLabel,
+            })
+            .from(transactions)
+            .innerJoin(accounts, eq(transactions.accountId, accounts.id))
+            .where(and(...txConditions))
+        : await clients.httpDb
+            .select(baseTxSelect)
+            .from(transactions)
+            .innerJoin(accounts, eq(transactions.accountId, accounts.id))
+            .where(and(...txConditions))
+            .then((rows) =>
+              rows.map((r) => ({
+                ...r,
+                rawLabel: undefined as string | undefined,
+                cleanLabel: undefined as string | undefined,
+              })),
+            );
+
+    const categoryInputs = catRows.map((c) => ({
+      id: c.id,
+      parent_id: c.parentId,
+      name: c.name,
+      budget_group: c.budgetGroup,
+      sort_order: c.sortOrder,
+      color_token: c.colorToken,
+      deleted_at: c.deletedAt,
+    }));
+
+    const accountInputs = accRows.map((a) => ({
+      id: a.id,
+      bank: a.bank,
+      currency: a.currency,
+    }));
+
+    const txInputs = txRows.map((t) => ({
+      id: t.id,
+      account_id: t.accountId,
+      bank: t.bank,
+      booking_date: t.bookingDate,
+      amount_cents: t.amountCents,
+      currency: t.currency,
+      amount_eur_cents: t.amountEurCents,
+      category_id: t.categoryId,
+      subcategory_id: t.subcategoryId,
+      is_internal_transfer: t.isInternalTransfer,
+      recurring_series_id: t.recurringSeriesId,
+      ...(options.includeLabels && t.rawLabel !== undefined ? { raw_label: t.rawLabel } : {}),
+      ...(options.includeLabels && t.cleanLabel !== undefined ? { clean_label: t.cleanLabel } : {}),
+    }));
+
+    return {
+      accRows,
+      usdRateMicro,
+      latestRevision,
+      categoryInputs,
+      accountInputs,
+      txInputs,
+    };
+  }
+
+  function resolveDisplayCurrencyForScope(
+    scope: string,
+    accRows: ReadonlyArray<typeof accounts.$inferSelect>,
+  ): 'EUR' | 'USD' {
+    if (scope === 'usd_only') {
+      return 'USD';
+    }
+    if (scope.startsWith('account:')) {
+      const targetId = scope.slice('account:'.length);
+      const match = accRows.find((a) => a.id === targetId);
+      if (match?.currency === 'USD') {
+        return 'USD';
+      }
+    }
+    return 'EUR';
+  }
+
+  function toMerchantKeySafe(displayName: string): string {
+    const normalized = normalizeMerchantKey(displayName);
+    return normalized.length > 0
+      ? normalized.slice(0, 160)
+      : displayName.trim().toLowerCase().slice(0, 160);
+  }
+
+  return {
+    async getCategoriesAnalytics(query) {
+      const avgWindowStart = `${addMonthsToBudgetMonth(query.to.slice(0, 7), -3)}-01`;
+      const minDate = query.from < avgWindowStart ? query.from : avgWindowStart;
+      const loaded = await loadScopedInputs({
+        scope: query.scope,
+        minDate,
+        maxDate: query.to,
+      });
+      return computeCategoryAnalytics({
+        scope: query.scope,
+        from: query.from,
+        to: query.to,
+        parent_category_id: query.parent_category_id,
+        categories: loaded.categoryInputs,
+        transactions: loaded.txInputs,
+        accounts: loaded.accountInputs,
+        data_revision: loaded.latestRevision,
+      });
+    },
+
+    async getCashflow(query) {
+      const windowStart = `${addMonthsToBudgetMonth(query.to.slice(0, 7), -(query.months - 1))}-01`;
+      const minDate = query.from < windowStart ? query.from : windowStart;
+      const loaded = await loadScopedInputs({
+        scope: query.scope,
+        minDate,
+        maxDate: query.to,
+      });
+      return computeCashflowAndSankey({
+        scope: query.scope,
+        from: query.from,
+        to: query.to,
+        months: query.months,
+        categories: loaded.categoryInputs,
+        transactions: loaded.txInputs,
+        accounts: loaded.accountInputs,
+        data_revision: loaded.latestRevision,
+      });
+    },
+
+    async getForecast(query) {
+      const lookbackStart = `${addMonthsToBudgetMonth(query.reference_month, -2)}-01`;
+      const lookbackEnd = lastDayOfMonthIso(query.reference_month);
+      const [loaded, seriesRows] = await Promise.all([
+        loadScopedInputs({
+          scope: query.scope,
+          minDate: lookbackStart,
+          maxDate: lookbackEnd,
+        }),
+        clients.httpDb.select().from(recurringSeries).where(isNull(recurringSeries.deletedAt)),
+      ]);
+
+      const mappedAccounts = loaded.accRows.map((a) => mapAccountRow(a, loaded.usdRateMicro));
+      let startingBalanceCents = 0;
+      if (query.scope === 'usd_only') {
+        startingBalanceCents = mappedAccounts
+          .filter((a) => a.currency === 'USD')
+          .reduce((sum, a) => sum + a.current_balance_cents, 0);
+      } else if (query.scope.startsWith('account:')) {
+        const targetId = query.scope.slice('account:'.length);
+        const match = mappedAccounts.find((a) => a.id === targetId);
+        if (match !== undefined) {
+          startingBalanceCents =
+            match.currency === 'USD' ? match.current_balance_cents : match.current_balance_eur_cents;
+        }
+      } else if (query.scope === 'bank:boursobank' || query.scope === 'bank:revolut') {
+        const targetBank: Bank = query.scope === 'bank:boursobank' ? 'boursobank' : 'revolut';
+        startingBalanceCents = mappedAccounts
+          .filter((a) => a.bank === targetBank)
+          .reduce((sum, a) => sum + a.current_balance_eur_cents, 0);
+      } else {
+        startingBalanceCents = mappedAccounts.reduce(
+          (sum, a) => sum + a.current_balance_eur_cents,
+          0,
+        );
+      }
+
+      return computeForecast({
+        scope: query.scope,
+        horizon: query.horizon,
+        reference_month: query.reference_month,
+        starting_balance_cents: startingBalanceCents,
+        categories: loaded.categoryInputs,
+        transactions: loaded.txInputs,
+        series: seriesRows.map(mapRecurringSeriesRow),
+        accounts: loaded.accountInputs,
+        usd_to_eur_micro: loaded.usdRateMicro,
+        data_revision: loaded.latestRevision,
+      });
+    },
+
+    async getTopMerchants(query) {
+      const loaded = await loadScopedInputs({
+        scope: query.scope,
+        minDate: query.from,
+        maxDate: query.to,
+        includeLabels: true,
+      });
+      return computeTopMerchants({
+        scope: query.scope,
+        from: query.from,
+        to: query.to,
+        limit: query.limit,
+        categories: loaded.categoryInputs,
+        transactions: loaded.txInputs,
+        accounts: loaded.accountInputs,
+        data_revision: loaded.latestRevision,
+      });
+    },
+
+    async getRecurringCalendar(query) {
+      const monthStart = `${query.month}-01`;
+      const monthEnd = lastDayOfMonthIso(query.month);
+      const todayMonth = new Date().toISOString().slice(0, 7);
+      const maxHorizonMonth = todayMonth > query.month ? todayMonth : query.month;
+      const reconcileMinDate = `${addMonthsToBudgetMonth(query.month, -18)}-01`;
+      const reconcileMaxDate = lastDayOfMonthIso(maxHorizonMonth);
+
+      const [monthLoaded, unlinkedCandidateRows, seriesRows] = await Promise.all([
+        loadScopedInputs({
+          scope: query.scope,
+          minDate: monthStart,
+          maxDate: monthEnd,
+          includeLabels: false,
+        }),
+        clients.httpDb
+          .select({
+            id: transactions.id,
+            accountId: transactions.accountId,
+            bank: accounts.bank,
+            bookingDate: transactions.bookingDate,
+            amountCents: transactions.amountCents,
+            currency: transactions.currency,
+            amountEurCents: transactions.amountEurCents,
+            categoryId: transactions.categoryId,
+            subcategoryId: transactions.subcategoryId,
+            isInternalTransfer: transactions.isInternalTransfer,
+            rawLabel: transactions.rawLabel,
+            cleanLabel: transactions.cleanLabel,
+            recurringSeriesId: transactions.recurringSeriesId,
+          })
+          .from(transactions)
+          .innerJoin(accounts, eq(transactions.accountId, accounts.id))
+          .where(
+            and(
+              isNull(transactions.deletedAt),
+              isNull(accounts.deletedAt),
+              eq(transactions.isInternalTransfer, false),
+              isNull(transactions.recurringSeriesId),
+              gte(transactions.bookingDate, reconcileMinDate),
+              lte(transactions.bookingDate, reconcileMaxDate),
+            ),
+          ),
+        clients.httpDb.select().from(recurringSeries).where(isNull(recurringSeries.deletedAt)),
+      ]);
+
+      const existingSeries = seriesRows.map(mapRecurringSeriesRow);
+      let finalSeries = existingSeries;
+      let finalMonthTxs = monthLoaded.txInputs;
+      let finalRevision: number = monthLoaded.latestRevision;
+
+      // Court-circuit complet si aucune transaction active non liée dans la fenêtre
+      if (unlinkedCandidateRows.length > 0) {
+        const candidateInputs = unlinkedCandidateRows.map((t) => ({
+          id: t.id,
+          account_id: t.accountId,
+          bank: t.bank,
+          booking_date: t.bookingDate,
+          amount_cents: t.amountCents,
+          currency: t.currency,
+          amount_eur_cents: t.amountEurCents,
+          category_id: t.categoryId,
+          subcategory_id: t.subcategoryId,
+          is_internal_transfer: t.isInternalTransfer,
+          recurring_series_id: t.recurringSeriesId,
+          raw_label: t.rawLabel,
+          clean_label: t.cleanLabel,
+        }));
+
+        const reconciled = reconcileAndDetectRecurringSeries({
+          existingSeries,
+          transactions: candidateInputs,
+        });
+
+        if (
+          reconciled.updated_series.length > 0 ||
+          reconciled.created_series.length > 0 ||
+          reconciled.transaction_links.length > 0
+        ) {
+          const now = new Date();
+          const { committedRev, resolvedLinksByTxId } = await clients.poolDb.transaction(
+            async (tx) => {
+              const rev = await allocateNextRevision(tx);
+
+              if (reconciled.updated_series.length > 0) {
+                await Promise.all(
+                  reconciled.updated_series.map((updated) =>
+                    tx
+                      .update(recurringSeries)
+                      .set({
+                        expectedAmountCents: updated.expected_amount_cents,
+                        previousAmountCents: updated.previous_amount_cents,
+                        priceChangePctBp: updated.price_change_pct_bp,
+                        lastSeenDate: updated.last_seen_date,
+                        nextExpectedDate: updated.next_expected_date,
+                        status: updated.status,
+                        revision: rev,
+                        updatedAt: now,
+                      })
+                      .where(eq(recurringSeries.id, updated.id)),
+                  ),
+                );
+              }
+
+              const resolvedCreatedIdByTempId = new Map<string, string>();
+              if (reconciled.created_series.length > 0) {
+                const insertedRows = await tx
+                  .insert(recurringSeries)
+                  .values(
+                    reconciled.created_series.map((created) => ({
+                      id: created.id,
+                      merchantKey: created.merchant_key,
+                      displayName: created.display_name,
+                      accountId: created.account_id,
+                      categoryId: created.category_id,
+                      cadence: created.cadence,
+                      source: created.source,
+                      direction: created.direction,
+                      expectedAmountCents: created.expected_amount_cents,
+                      currency: created.currency,
+                      toleranceBp: created.tolerance_bp,
+                      billingDay: created.billing_day,
+                      lastSeenDate: created.last_seen_date,
+                      nextExpectedDate: created.next_expected_date,
+                      previousAmountCents: created.previous_amount_cents,
+                      priceChangePctBp: created.price_change_pct_bp,
+                      status: created.status,
+                      cancelledAt: created.cancelled_at,
+                      notes: created.notes,
+                      revision: rev,
+                      updatedAt: now,
+                      deletedAt: null,
+                    })),
+                  )
+                  .onConflictDoNothing()
+                  .returning({
+                    id: recurringSeries.id,
+                    merchantKey: recurringSeries.merchantKey,
+                    currency: recurringSeries.currency,
+                    cadence: recurringSeries.cadence,
+                    direction: recurringSeries.direction,
+                  });
+
+                const idByIdentity = new Map<string, string>(
+                  insertedRows.map((row) => [
+                    `${row.merchantKey}|${row.currency}|${row.cadence}|${row.direction}`,
+                    row.id,
+                  ]),
+                );
+
+                // Résolution des conflits concurrents éventuels sur uq_recurring_series_identity (zéro FK 23503)
+                const missingCreated = reconciled.created_series.filter(
+                  (c) =>
+                    !idByIdentity.has(
+                      `${c.merchant_key}|${c.currency}|${c.cadence}|${c.direction}`,
+                    ),
+                );
+                if (missingCreated.length > 0) {
+                  const winningRows = await tx
+                    .select({
+                      id: recurringSeries.id,
+                      merchantKey: recurringSeries.merchantKey,
+                      currency: recurringSeries.currency,
+                      cadence: recurringSeries.cadence,
+                      direction: recurringSeries.direction,
+                    })
+                    .from(recurringSeries)
+                    .where(
+                      and(
+                        inArray(
+                          recurringSeries.merchantKey,
+                          missingCreated.map((c) => c.merchant_key),
+                        ),
+                        isNull(recurringSeries.deletedAt),
+                      ),
+                    );
+                  for (const row of winningRows) {
+                    idByIdentity.set(
+                      `${row.merchantKey}|${row.currency}|${row.cadence}|${row.direction}`,
+                      row.id,
+                    );
+                  }
+                }
+
+                for (const created of reconciled.created_series) {
+                  const winningId = idByIdentity.get(
+                    `${created.merchant_key}|${created.currency}|${created.cadence}|${created.direction}`,
+                  );
+                  if (winningId !== undefined) {
+                    resolvedCreatedIdByTempId.set(created.id, winningId);
+                  }
+                }
+              }
+
+              const txIdsBySeriesId = new Map<string, string[]>();
+              const linksMap = new Map<string, string>();
+              const createdTempIdSet = new Set<string>(
+                reconciled.created_series.map((c) => c.id),
+              );
+
+              for (const link of reconciled.transaction_links) {
+                const resolvedSeriesId = createdTempIdSet.has(link.series_id)
+                  ? resolvedCreatedIdByTempId.get(link.series_id)
+                  : link.series_id;
+                if (resolvedSeriesId === undefined) {
+                  continue;
+                }
+                linksMap.set(link.transaction_id, resolvedSeriesId);
+                const list = txIdsBySeriesId.get(resolvedSeriesId);
+                if (list !== undefined) {
+                  list.push(link.transaction_id);
+                } else {
+                  txIdsBySeriesId.set(resolvedSeriesId, [link.transaction_id]);
+                }
+              }
+
+              if (txIdsBySeriesId.size > 0) {
+                await Promise.all(
+                  [...txIdsBySeriesId.entries()].map(([seriesId, txIds]) =>
+                    tx
+                      .update(transactions)
+                      .set({
+                        recurringSeriesId: seriesId,
+                        revision: rev,
+                        updatedAt: now,
+                      })
+                      .where(
+                        and(
+                          inArray(transactions.id, txIds),
+                          isNull(transactions.recurringSeriesId),
+                        ),
+                      ),
+                  ),
+                );
+              }
+
+              return { committedRev: rev, resolvedLinksByTxId: linksMap };
+            },
+          );
+
+          finalRevision = committedRev;
+          const refreshedSeriesRows = await clients.httpDb
+            .select()
+            .from(recurringSeries)
+            .where(isNull(recurringSeries.deletedAt));
+          finalSeries = refreshedSeriesRows.map(mapRecurringSeriesRow);
+          finalMonthTxs = monthLoaded.txInputs.map((t) => {
+            const linkedId = resolvedLinksByTxId.get(t.id);
+            return linkedId !== undefined ? { ...t, recurring_series_id: linkedId } : t;
+          });
+        }
+      }
+
+      return computeRecurringCalendarForMonth({
+        month: query.month,
+        include_income: query.include_income,
+        scope: query.scope,
+        status_filter: query.status,
+        series: finalSeries,
+        transactions: finalMonthTxs,
+        accounts: monthLoaded.accountInputs,
+        usd_to_eur_micro: monthLoaded.usdRateMicro,
+        data_revision: finalRevision,
+      });
+    },
+
+    async createRecurringSeries(input) {
+      return clients.poolDb.transaction(async (tx) => {
+        if (input.account_id !== undefined && input.account_id !== null) {
+          const [acc] = await tx
+            .select({ id: accounts.id })
+            .from(accounts)
+            .where(and(eq(accounts.id, input.account_id), isNull(accounts.deletedAt)))
+            .limit(1);
+          if (acc === undefined) {
+            return {
+              ok: false,
+              reason: 'invalid_reference',
+              message: 'Compte bancaire référencé introuvable.',
+            } as const;
+          }
+        }
+
+        if (input.category_id !== undefined && input.category_id !== null) {
+          const [cat] = await tx
+            .select({ id: categories.id })
+            .from(categories)
+            .where(and(eq(categories.id, input.category_id), isNull(categories.deletedAt)))
+            .limit(1);
+          if (cat === undefined) {
+            return {
+              ok: false,
+              reason: 'invalid_reference',
+              message: 'Catégorie référencée introuvable.',
+            } as const;
+          }
+        }
+
+        const merchantKey = toMerchantKeySafe(input.display_name);
+        const signedExpectedCents =
+          input.direction === 'expense'
+            ? -Math.abs(input.expected_amount_cents)
+            : Math.abs(input.expected_amount_cents);
+        const billingDay = input.billing_day ?? Number(input.next_expected_date.slice(8, 10));
+
+        const [existing] = await tx
+          .select()
+          .from(recurringSeries)
+          .where(
+            and(
+              eq(recurringSeries.merchantKey, merchantKey),
+              eq(recurringSeries.currency, input.currency),
+              eq(recurringSeries.cadence, input.cadence),
+              eq(recurringSeries.direction, input.direction),
+              isNull(recurringSeries.deletedAt),
+            ),
+          )
+          .limit(1);
+
+        if (
+          existing !== undefined &&
+          existing.source === 'manual' &&
+          existing.status !== 'cancelled' &&
+          existing.status !== 'dismissed'
+        ) {
+          return {
+            ok: false,
+            reason: 'conflict',
+            message: 'Une échéance récurrente identique existe déjà.',
+          } as const;
+        }
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+
+        let savedRow: typeof recurringSeries.$inferSelect | undefined;
+        if (existing !== undefined) {
+          const [updated] = await tx
+            .update(recurringSeries)
+            .set({
+              displayName: input.display_name,
+              accountId: input.account_id ?? null,
+              categoryId: input.category_id ?? null,
+              source: 'manual',
+              expectedAmountCents: signedExpectedCents,
+              toleranceBp: input.tolerance_bp,
+              billingDay,
+              nextExpectedDate: input.next_expected_date,
+              status: 'confirmed',
+              cancelledAt: null,
+              notes: input.notes ?? null,
+              revision: rev,
+              updatedAt: now,
+            })
+            .where(eq(recurringSeries.id, existing.id))
+            .returning();
+          savedRow = updated;
+        } else {
+          const [inserted] = await tx
+            .insert(recurringSeries)
+            .values({
+              merchantKey,
+              displayName: input.display_name,
+              accountId: input.account_id ?? null,
+              categoryId: input.category_id ?? null,
+              cadence: input.cadence,
+              source: 'manual',
+              direction: input.direction,
+              expectedAmountCents: signedExpectedCents,
+              currency: input.currency,
+              toleranceBp: input.tolerance_bp,
+              billingDay,
+              lastSeenDate: input.next_expected_date,
+              nextExpectedDate: input.next_expected_date,
+              previousAmountCents: null,
+              priceChangePctBp: null,
+              status: 'confirmed',
+              cancelledAt: null,
+              notes: input.notes ?? null,
+              revision: rev,
+              updatedAt: now,
+              deletedAt: null,
+            })
+            .returning();
+          savedRow = inserted;
+        }
+
+        if (savedRow === undefined) {
+          throw new Error('Failed to persist recurring_series row');
+        }
+
+        return {
+          ok: true,
+          data: {
+            series: mapRecurringSeriesRow(savedRow),
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+
+    async updateRecurringSeries(id, input) {
+      return clients.poolDb.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(recurringSeries)
+          .where(and(eq(recurringSeries.id, id), isNull(recurringSeries.deletedAt)))
+          .limit(1);
+
+        if (existing === undefined) {
+          return {
+            ok: false,
+            reason: 'not_found',
+            message: 'Série récurrente introuvable.',
+          } as const;
+        }
+
+        if (input.category_id !== undefined && input.category_id !== null) {
+          const [cat] = await tx
+            .select({ id: categories.id })
+            .from(categories)
+            .where(and(eq(categories.id, input.category_id), isNull(categories.deletedAt)))
+            .limit(1);
+          if (cat === undefined) {
+            return {
+              ok: false,
+              reason: 'invalid_reference',
+              message: 'Catégorie référencée introuvable.',
+            } as const;
+          }
+        }
+
+        const nextCadence = input.cadence ?? existing.cadence;
+        if (nextCadence !== existing.cadence) {
+          const [collision] = await tx
+            .select({ id: recurringSeries.id })
+            .from(recurringSeries)
+            .where(
+              and(
+                eq(recurringSeries.merchantKey, existing.merchantKey),
+                eq(recurringSeries.currency, existing.currency),
+                eq(recurringSeries.cadence, nextCadence),
+                eq(recurringSeries.direction, existing.direction),
+                isNull(recurringSeries.deletedAt),
+                ne(recurringSeries.id, id),
+              ),
+            )
+            .limit(1);
+          if (collision !== undefined) {
+            return {
+              ok: false,
+              reason: 'conflict',
+              message: 'Une série récurrente active utilise déjà cette cadence pour ce marchand.',
+            } as const;
+          }
+        }
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+        const nextStatus: RecurringStatus = input.status ?? existing.status;
+        const todayUtc = now.toISOString().slice(0, 10);
+        const nextCancelledAt =
+          nextStatus === 'cancelled'
+            ? (input.cancelled_at ?? existing.cancelledAt ?? todayUtc)
+            : input.cancelled_at !== undefined
+              ? input.cancelled_at
+              : existing.status === 'cancelled'
+                ? null
+                : existing.cancelledAt;
+        const nextExpectedCents =
+          input.expected_amount_cents !== undefined
+            ? existing.direction === 'expense'
+              ? -Math.abs(input.expected_amount_cents)
+              : Math.abs(input.expected_amount_cents)
+            : existing.expectedAmountCents;
+
+        const [updated] = await tx
+          .update(recurringSeries)
+          .set({
+            status: nextStatus,
+            displayName: input.display_name ?? existing.displayName,
+            billingDay: input.billing_day !== undefined ? input.billing_day : existing.billingDay,
+            cadence: nextCadence,
+            expectedAmountCents: nextExpectedCents,
+            nextExpectedDate: input.next_expected_date ?? existing.nextExpectedDate,
+            categoryId: input.category_id !== undefined ? input.category_id : existing.categoryId,
+            cancelledAt: nextCancelledAt,
+            notes: input.notes !== undefined ? input.notes : existing.notes,
+            revision: rev,
+            updatedAt: now,
+          })
+          .where(eq(recurringSeries.id, id))
+          .returning();
+
+        if (updated === undefined) {
+          throw new Error('Failed to update recurring_series row');
+        }
+
+        return {
+          ok: true,
+          data: {
+            series: mapRecurringSeriesRow(updated),
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+
+    async deleteRecurringSeries(id) {
+      return clients.poolDb.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(recurringSeries)
+          .where(and(eq(recurringSeries.id, id), isNull(recurringSeries.deletedAt)))
+          .limit(1);
+
+        if (existing === undefined) {
+          return {
+            ok: false,
+            reason: 'not_found',
+            message: 'Série récurrente introuvable.',
+          } as const;
+        }
+
+        if (existing.source === 'auto_detected') {
+          return {
+            ok: false,
+            reason: 'auto_series_use_dismiss',
+            message: 'Une série auto-détectée doit être ignorée (dismiss) plutôt que supprimée.',
+          } as const;
+        }
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+
+        await tx
+          .update(recurringSeries)
+          .set({
+            deletedAt: now,
+            revision: rev,
+            updatedAt: now,
+          })
+          .where(eq(recurringSeries.id, id));
+
+        await tx
+          .update(transactions)
+          .set({
+            recurringSeriesId: null,
+            revision: rev,
+            updatedAt: now,
+          })
+          .where(and(eq(transactions.recurringSeriesId, id), isNull(transactions.deletedAt)));
+
+        return {
+          ok: true,
+          data: {
+            deleted_series_id: id,
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+
+    async getAiMonthlyBrief(query) {
+      const [accRows, latestRevision] = await Promise.all([
+        clients.httpDb.select().from(accounts).where(isNull(accounts.deletedAt)),
+        fetchLatestSyncRevision(clients),
+      ]);
+      const displayCurrency = resolveDisplayCurrencyForScope(query.scope, accRows);
+
+      const [existing] = await clients.httpDb
+        .select()
+        .from(aiMonthlyBriefs)
+        .where(
+          and(
+            eq(aiMonthlyBriefs.month, query.month),
+            eq(aiMonthlyBriefs.scopeKey, query.scope),
+            eq(aiMonthlyBriefs.displayCurrency, displayCurrency),
+          ),
+        )
+        .limit(1);
+
+      return {
+        cached: existing !== undefined,
+        brief: existing !== undefined ? mapAiMonthlyBriefRow(existing) : null,
+        latest_revision: latestRevision,
+      };
+    },
+
+    async generateOrGetAiMonthlyBrief(input, dispatcher) {
+      const [accRows, latestDataRevision, latestSyncRevision] = await Promise.all([
+        clients.httpDb.select().from(accounts).where(isNull(accounts.deletedAt)),
+        fetchLatestAnalyticsDataRevision(clients),
+        fetchLatestSyncRevision(clients),
+      ]);
+      const displayCurrency = resolveDisplayCurrencyForScope(input.scope, accRows);
+
+      const [existing] = await clients.httpDb
+        .select()
+        .from(aiMonthlyBriefs)
+        .where(
+          and(
+            eq(aiMonthlyBriefs.month, input.month),
+            eq(aiMonthlyBriefs.scopeKey, input.scope),
+            eq(aiMonthlyBriefs.displayCurrency, displayCurrency),
+          ),
+        )
+        .limit(1);
+
+      if (
+        existing !== undefined &&
+        existing.dataRevision === latestDataRevision &&
+        !input.force_regenerate
+      ) {
+        return {
+          ok: true,
+          data: {
+            cached: true,
+            brief: mapAiMonthlyBriefRow(existing),
+            latest_revision: latestSyncRevision,
+          },
+        } as const;
+      }
+
+      const monthStart = `${input.month}-01`;
+      const monthEnd = lastDayOfMonthIso(input.month);
+      const avgWindowStart = `${addMonthsToBudgetMonth(input.month, -3)}-01`;
+
+      const [loaded, cfgRows, ovRows, seriesRows] = await Promise.all([
+        loadScopedInputs({
+          scope: input.scope,
+          minDate: avgWindowStart,
+          maxDate: monthEnd,
+        }),
+        clients.httpDb
+          .select()
+          .from(budgetConfigs)
+          .where(and(isNull(budgetConfigs.deletedAt), eq(budgetConfigs.isActive, true))),
+        clients.httpDb
+          .select({
+            override: budgetMonthlyOverrides,
+            categoryId: budgetConfigs.categoryId,
+          })
+          .from(budgetMonthlyOverrides)
+          .innerJoin(budgetConfigs, eq(budgetMonthlyOverrides.budgetConfigId, budgetConfigs.id))
+          .where(
+            and(
+              isNull(budgetMonthlyOverrides.deletedAt),
+              isNull(budgetConfigs.deletedAt),
+              eq(budgetConfigs.isActive, true),
+              lte(budgetMonthlyOverrides.budgetMonth, input.month),
+            ),
+          ),
+        clients.httpDb
+          .select()
+          .from(recurringSeries)
+          .where(isNull(recurringSeries.deletedAt)),
+      ]);
+
+      const categoryAnalytics = computeCategoryAnalytics({
+        scope: input.scope,
+        from: monthStart,
+        to: monthEnd,
+        categories: loaded.categoryInputs,
+        transactions: loaded.txInputs,
+        accounts: loaded.accountInputs,
+        data_revision: latestDataRevision,
+      });
+
+      const cashflow = computeCashflowAndSankey({
+        scope: input.scope,
+        from: monthStart,
+        to: monthEnd,
+        months: 3,
+        categories: loaded.categoryInputs,
+        transactions: loaded.txInputs,
+        accounts: loaded.accountInputs,
+        data_revision: latestDataRevision,
+      });
+      const currentMonthPoint = cashflow.monthly_cashflow.find((p) => p.month === input.month);
+
+      const budgetPlan = computeBudgetPlanForMonth({
+        month: input.month,
+        scope: input.scope,
+        categories: loaded.categoryInputs,
+        configs: cfgRows.map((row) => ({
+          id: row.id,
+          category_id: row.categoryId,
+          monthly_limit_cents: row.monthlyLimitCents,
+          currency: row.currency,
+          rollover_enabled: row.rolloverEnabled,
+          rollover_start_month: row.rolloverStartMonth,
+          rollover_cap_cents: row.rolloverCapCents,
+          is_active: row.isActive,
+          revision: toSyncRevision(row.revision),
+          created_at: row.createdAt.toISOString(),
+          updated_at: row.updatedAt.toISOString(),
+          deleted_at: row.deletedAt !== null ? row.deletedAt.toISOString() : null,
+        })),
+        overrides: ovRows.map(({ override, categoryId }) => ({
+          id: override.id,
+          budget_config_id: override.budgetConfigId,
+          category_id: categoryId,
+          budget_month: override.budgetMonth,
+          override_limit_cents: override.overrideLimitCents,
+          rollover_adjustment_cents: override.rolloverAdjustmentCents,
+          note: override.note,
+          revision: toSyncRevision(override.revision),
+          updated_at: override.updatedAt.toISOString(),
+          deleted_at: override.deletedAt !== null ? override.deletedAt.toISOString() : null,
+        })),
+        transactions: loaded.txInputs,
+        accounts: loaded.accountInputs,
+        latest_revision: latestDataRevision,
+      });
+
+      const budgetWarnings = budgetPlan.items
+        .filter(
+          (item): item is typeof item & { readonly alert_status: 'warning' | 'exceeded' } =>
+            item.alert_status === 'warning' || item.alert_status === 'exceeded',
+        )
+        .slice(0, 6)
+        .map((item) => ({
+          category_name: item.category_name,
+          limit_cents: item.effective_limit_cents,
+          spent_cents: item.spent_cents,
+          available_cents: item.available_cents,
+          status: item.alert_status,
+        }));
+
+      const accountById = new Map(accRows.map((a) => [a.id, a]));
+      const targetBank: Bank | null =
+        input.scope === 'bank:boursobank'
+          ? 'boursobank'
+          : input.scope === 'bank:revolut'
+            ? 'revolut'
+            : null;
+      const targetAccountId = input.scope.startsWith('account:')
+        ? input.scope.slice('account:'.length)
+        : null;
+
+      const recurringAlerts = seriesRows
+        .filter((s): s is typeof s & { readonly priceChangePctBp: number } => {
+          if (
+            (s.status !== 'detected' && s.status !== 'confirmed') ||
+            s.priceChangePctBp === null ||
+            s.priceChangePctBp <= 0
+          ) {
+            return false;
+          }
+          if (displayCurrency === 'USD' && s.currency !== 'USD') {
+            return false;
+          }
+          if (targetAccountId !== null && s.accountId !== null && s.accountId !== targetAccountId) {
+            return false;
+          }
+          if (targetBank !== null && s.accountId !== null) {
+            const acc = accountById.get(s.accountId);
+            if (acc !== undefined && acc.bank !== targetBank) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => b.priceChangePctBp - a.priceChangePctBp)
+        .slice(0, 6)
+        .map((s) => ({
+          display_name: s.displayName,
+          expected_amount_cents: s.expectedAmountCents,
+          price_change_pct_bp: s.priceChangePctBp,
+        }));
+
+      const dispatched = await dispatcher.generateBrief({
+        month: input.month,
+        scope_key: input.scope,
+        display_currency: displayCurrency,
+        aggregates: {
+          income_cents: currentMonthPoint?.income_cents ?? cashflow.period_summary.income_cents,
+          expenses_cents:
+            currentMonthPoint?.expenses_cents ?? cashflow.period_summary.expenses_cents,
+          net_savings_cents:
+            currentMonthPoint?.net_savings_cents ?? cashflow.period_summary.net_savings_cents,
+          savings_rate_bp:
+            currentMonthPoint?.savings_rate_bp ?? cashflow.period_summary.savings_rate_bp,
+          top_categories: categoryAnalytics.categories.slice(0, 6).map((cat) => ({
+            name: cat.name,
+            spent_cents: cat.spent_cents,
+            share_bp: cat.share_bp,
+            avg_3m_cents: cat.avg_3m_cents,
+          })),
+          budget_warnings: budgetWarnings,
+          recurring_alerts: recurringAlerts,
+        },
+      });
+
+      if (!dispatched.ok) {
+        return dispatched;
+      }
+
+      const now = new Date();
+      const savedRow = await clients.poolDb.transaction(async (tx) => {
+        const rev = await allocateNextRevision(tx);
+        const [upserted] = await tx
+          .insert(aiMonthlyBriefs)
+          .values({
+            month: input.month,
+            scopeKey: input.scope,
+            displayCurrency,
+            summaryJson: dispatched.summary,
+            modelUsed: dispatched.model_used,
+            dataRevision: latestDataRevision,
+            generatedAt: now,
+            revision: rev,
+          })
+          .onConflictDoUpdate({
+            target: [
+              aiMonthlyBriefs.month,
+              aiMonthlyBriefs.scopeKey,
+              aiMonthlyBriefs.displayCurrency,
+            ],
+            set: {
+              summaryJson: dispatched.summary,
+              modelUsed: dispatched.model_used,
+              dataRevision: latestDataRevision,
+              generatedAt: now,
+              revision: rev,
+            },
+          })
+          .returning();
+
+        if (upserted === undefined) {
+          throw new Error('Failed to persist ai_monthly_briefs row');
+        }
+        return upserted;
+      });
+
+      const mapped = mapAiMonthlyBriefRow(savedRow);
+      return {
+        ok: true,
+        data: {
+          cached: false,
+          brief: mapped,
+          latest_revision: mapped.revision,
+        },
+      } as const;
     },
   };
 }
@@ -3722,6 +5020,14 @@ export function createNeonAppDependencies(
             )
           : gt(budgetMonthlyOverrides.revision, effectiveSince);
 
+      const recurringSeriesFilter =
+        sinceDate !== null
+          ? or(
+              gt(recurringSeries.revision, effectiveSince),
+              gt(recurringSeries.updatedAt, sinceDate),
+            )
+          : gt(recurringSeries.revision, effectiveSince);
+
       const [
         accRows,
         txRows,
@@ -3730,6 +5036,8 @@ export function createNeonAppDependencies(
         categoryRows,
         budgetConfigRows,
         budgetOverrideRows,
+        recurringSeriesRows,
+        latestAiBriefRows,
         allActiveCategoryNames,
         aiSuggestionRows,
         pendingReviewRows,
@@ -3760,6 +5068,17 @@ export function createNeonAppDependencies(
           .from(budgetMonthlyOverrides)
           .innerJoin(budgetConfigs, eq(budgetMonthlyOverrides.budgetConfigId, budgetConfigs.id))
           .where(budgetOverrideFilter),
+        clients.httpDb
+          .select()
+          .from(recurringSeries)
+          .where(recurringSeriesFilter)
+          .orderBy(asc(recurringSeries.revision)),
+        clients.httpDb
+          .select()
+          .from(aiMonthlyBriefs)
+          .where(eq(aiMonthlyBriefs.scopeKey, 'all_eur'))
+          .orderBy(desc(aiMonthlyBriefs.month), desc(aiMonthlyBriefs.generatedAt))
+          .limit(1),
         clients.httpDb
           .select({ id: categories.id, name: categories.name })
           .from(categories)
@@ -3839,6 +5158,7 @@ export function createNeonAppDependencies(
             ai_suggested_subcategory_id: tx.aiSuggestedSubcategoryId,
             ai_reason: tx.aiReason,
             ai_model: tx.aiModel,
+            recurring_series_id: tx.recurringSeriesId,
             is_manual_category: tx.isManualCategory,
             matched_rule_id: tx.matchedRuleId !== null ? parseRuleId(tx.matchedRuleId) : null,
             is_internal_transfer: tx.isInternalTransfer,
@@ -3937,6 +5257,21 @@ export function createNeonAppDependencies(
         }
       }
 
+      const upsertedRecurringSeries: RecurringSeries[] = [];
+      const deletedRecurringSeriesIds: ReturnType<typeof parseRecurringSeriesId>[] = [];
+      for (const row of recurringSeriesRows) {
+        maxPageRev = Math.max(maxPageRev, row.revision);
+        if (row.deletedAt !== null) {
+          deletedRecurringSeriesIds.push(parseRecurringSeriesId(row.id));
+        } else {
+          upsertedRecurringSeries.push(mapRecurringSeriesRow(row));
+        }
+      }
+
+      const latestBriefRow = latestAiBriefRows[0];
+      const latestAiBrief: AiMonthlyBrief | null =
+        latestBriefRow !== undefined ? mapAiMonthlyBriefRow(latestBriefRow) : null;
+
       const pendingAiReviewCount = pendingReviewRows[0]?.count ?? 0;
 
       const lastRunRow = latestRunRows[0];
@@ -3970,6 +5305,7 @@ export function createNeonAppDependencies(
         : toSyncRevision(Math.max(latestRevision, maxPageRev));
 
       return {
+        schema_version: CLAIRFLUX_DELTA_SCHEMA_VERSION,
         since_revision: query.since,
         batch_end_revision: batchEndRevision,
         latest_revision: latestRevision,
@@ -3991,6 +5327,11 @@ export function createNeonAppDependencies(
         },
         ai_rule_suggestions: upsertedAiSuggestions,
         pending_ai_review_count: pendingAiReviewCount,
+        recurring_series: {
+          upserted: upsertedRecurringSeries,
+          deleted_ids: deletedRecurringSeriesIds,
+        },
+        latest_ai_brief: latestAiBrief,
         drive_sync_status: {
           last_run:
             lastRunRow !== undefined
@@ -4199,6 +5540,12 @@ export function createNeonAppDependencies(
     },
   });
 
+  const analyticsMonarchRepository = createNeonAnalyticsRepository(clients);
+  const aiMonthlyBriefDispatcher = createHttpAiMonthlyBriefDispatcher({
+    syncWorkerUrl: env.SYNC_WORKER_URL,
+    internalWorkerToken,
+  });
+
   return {
     sessionSecret: env.CLAIRFLUX_SESSION_SECRET,
     allowedWebOrigin: env.CLAIRFLUX_WEB_ORIGIN,
@@ -4217,6 +5564,8 @@ export function createNeonAppDependencies(
     budgetsRepository,
     budgetMonarchRepository,
     analyticsRepository,
+    analyticsMonarchRepository,
+    aiMonthlyBriefDispatcher,
     deltaMutationRepository,
     apk: apkRepository,
   };
@@ -4237,9 +5586,17 @@ export function startServer(
     await ensureLot1CategoriesSchemaAndSeed(clients);
     await ensureLot2AiSchema(clients);
     await ensureLot3BudgetMonarchSchema(clients);
+    await ensureLot4AnalyticsRecurringSchema(clients);
+    try {
+      await clients.poolDb
+        .update(syncMeta)
+        .set({ schemaVersion: CLAIRFLUX_DELTA_SCHEMA_VERSION, updatedAt: new Date() });
+    } catch {
+      // sync_meta table may not be present in minimal test databases
+    }
   })().catch((err: unknown) => {
     const errName = err instanceof Error ? err.name : 'UnknownError';
-    console.error(`[api] Échec initialisation schéma Lot 1/2/3 (${errName}).`);
+    console.error(`[api] Échec initialisation schéma Lot 1/2/3/4 (${errName}).`);
   });
   const deps = createNeonAppDependencies(env, clients, internalWorkerToken);
   const app = createApp(deps);

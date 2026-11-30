@@ -16,18 +16,22 @@ import {
   CategorySchema,
   CategorySourceSchema,
   CentsSchema,
+  CreateRecurringSeriesBodySchema,
   CumulativeBalancePointSchema,
   CurrencySchema,
   ExpenseComparisonItemSchema,
   FxRateMicroSchema,
+  GenerateAiMonthlyBriefBodySchema,
   IsoDateSchema,
   IsoDateTimeSchema,
   IsoMonthSchema,
+  RecurringStatusSchema,
   ResolveAiReviewBatchSchema,
   RuleIdSchema,
   RuleMatchModeSchema,
   SyncRevisionSchema,
   TransactionIdSchema,
+  UpdateRecurringSeriesBodySchema,
   UpsertBudgetConfigBodySchema,
   UpsertBudgetOverrideBodySchema,
   toCents,
@@ -36,6 +40,9 @@ import {
   type AccountId,
   type AccountType,
   type AiCategorizationRun,
+  type AiMonthlyBrief,
+  type AiMonthlyBriefResponse,
+  type AiMonthlyBriefSummary,
   type AiReviewItem,
   type AiReviewStatus,
   type AiRuleSuggestion,
@@ -50,22 +57,33 @@ import {
   type BudgetPlanResponse,
   type BudgetScope,
   type BudgetYearPlan,
+  type CashflowAnalyticsResponse,
   type Category,
+  type CategoryAnalyticsResponse,
   type CategoryId,
   type CategorySource,
   type Cents,
+  type CreateRecurringSeriesBody,
   type CumulativeBalancePoint,
   type Currency,
   type DeltaSyncResponse,
   type ExpenseComparisonItem,
+  type ForecastHorizon,
+  type ForecastResponse,
   type FxRateMicro,
+  type GenerateAiMonthlyBriefBody,
+  type RecurringCalendarResponse,
+  type RecurringSeries,
+  type RecurringStatus,
   type ResolveAiReviewDecision,
   type RuleId,
   type RuleMatchMode,
   type SyncRevision,
   type SyncRunStatus,
   type SyncTrigger,
+  type TopMerchantsResponse,
   type TransactionId,
+  type UpdateRecurringSeriesBody,
   type UpsertBudgetConfigBody,
   type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
@@ -1931,4 +1949,228 @@ export interface BudgetMonarchRepository {
     month: string,
     input: UpsertBudgetOverrideBody,
   ): Promise<UpsertBudgetOverrideOutcome>;
+}
+
+// ============================================================================
+// 10. Monarch Analytics, Forecast, Recurring & AI Monthly Brief Contracts (Lot 4)
+// ============================================================================
+
+export {
+  CreateRecurringSeriesBodySchema,
+  GenerateAiMonthlyBriefBodySchema,
+  UpdateRecurringSeriesBodySchema,
+};
+
+export const AnalyticsCategoriesQuerySchema = z
+  .object({
+    scope: BudgetScopeSchema.refine(isBudgetScope).default('all_eur'),
+    from: IsoDateSchema.optional(),
+    to: IsoDateSchema.optional(),
+    parent_category_id: z.string().uuid().optional(),
+  })
+  .refine((v) => v.from === undefined || v.to === undefined || v.from <= v.to, {
+    message: 'Le paramètre from doit être antérieur ou égal à to.',
+  });
+
+export const AnalyticsCashflowQuerySchema = z
+  .object({
+    scope: BudgetScopeSchema.refine(isBudgetScope).default('all_eur'),
+    from: IsoDateSchema.optional(),
+    to: IsoDateSchema.optional(),
+    months: z.coerce.number().int().min(3).max(12).default(6),
+  })
+  .refine((v) => v.from === undefined || v.to === undefined || v.from <= v.to, {
+    message: 'Le paramètre from doit être antérieur ou égal à to.',
+  });
+
+export const AnalyticsForecastQuerySchema = z.object({
+  scope: BudgetScopeSchema.refine(isBudgetScope).default('all_eur'),
+  horizon: z.coerce
+    .number()
+    .int()
+    .refine((value): value is ForecastHorizon => value === 3 || value === 6 || value === 12, {
+      message: 'Le paramètre horizon doit être 3, 6 ou 12.',
+    })
+    .default(6),
+  reference_month: BudgetMonthSchema.optional(),
+});
+
+export const AnalyticsMerchantsQuerySchema = z
+  .object({
+    scope: BudgetScopeSchema.refine(isBudgetScope).default('all_eur'),
+    from: IsoDateSchema.optional(),
+    to: IsoDateSchema.optional(),
+    limit: z.coerce.number().int().min(1).max(50).default(15),
+  })
+  .refine((v) => v.from === undefined || v.to === undefined || v.from <= v.to, {
+    message: 'Le paramètre from doit être antérieur ou égal à to.',
+  });
+
+const BooleanQueryFlagSchema = z.preprocess((value) => {
+  if (value === undefined || value === '') {
+    return undefined;
+  }
+  if (value === true || value === 'true' || value === '1') {
+    return true;
+  }
+  if (value === false || value === 'false' || value === '0') {
+    return false;
+  }
+  return value;
+}, z.boolean().default(false));
+
+export const AnalyticsRecurringQuerySchema = z.object({
+  month: BudgetMonthSchema.optional(),
+  include_income: BooleanQueryFlagSchema,
+  scope: BudgetScopeSchema.refine(isBudgetScope).default('all_eur'),
+  status: RecurringStatusSchema.optional(),
+});
+
+export const RecurringSeriesIdParamSchema = z.object({
+  id: z.string().uuid(),
+});
+
+export const AiMonthlyBriefQuerySchema = z.object({
+  month: BudgetMonthSchema.optional(),
+  scope: BudgetScopeSchema.refine(isBudgetScope).default('all_eur'),
+});
+
+export interface AiMonthlyBriefAggregatesInput {
+  readonly month: string;
+  readonly scope_key: string;
+  readonly display_currency: 'EUR' | 'USD';
+  readonly aggregates: {
+    readonly income_cents: number;
+    readonly expenses_cents: number;
+    readonly net_savings_cents: number;
+    readonly savings_rate_bp: number;
+    readonly top_categories: ReadonlyArray<{
+      readonly name: string;
+      readonly spent_cents: number;
+      readonly share_bp: number;
+      readonly avg_3m_cents: number;
+    }>;
+    readonly budget_warnings: ReadonlyArray<{
+      readonly category_name: string;
+      readonly limit_cents: number;
+      readonly spent_cents: number;
+      readonly available_cents: number;
+      readonly status: 'warning' | 'exceeded';
+    }>;
+    readonly recurring_alerts: ReadonlyArray<{
+      readonly display_name: string;
+      readonly expected_amount_cents: number;
+      readonly price_change_pct_bp: number;
+    }>;
+  };
+}
+
+export type AiMonthlyBriefDispatchResult =
+  | {
+      readonly ok: true;
+      readonly summary: AiMonthlyBriefSummary;
+      readonly model_used: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'worker_unavailable' | 'upstream_gemini_error';
+      readonly message: string;
+    };
+
+export interface AiMonthlyBriefDispatcher {
+  generateBrief(input: AiMonthlyBriefAggregatesInput): Promise<AiMonthlyBriefDispatchResult>;
+}
+
+export interface RecurringSeriesMutationResult {
+  readonly series: RecurringSeries;
+  readonly latest_revision: SyncRevision;
+}
+
+export type CreateRecurringSeriesOutcome =
+  | { readonly ok: true; readonly data: RecurringSeriesMutationResult }
+  | {
+      readonly ok: false;
+      readonly reason: 'conflict' | 'invalid_reference';
+      readonly message: string;
+    };
+
+export type UpdateRecurringSeriesOutcome =
+  | { readonly ok: true; readonly data: RecurringSeriesMutationResult }
+  | {
+      readonly ok: false;
+      readonly reason: 'not_found' | 'conflict' | 'invalid_reference';
+      readonly message: string;
+    };
+
+export interface DeleteRecurringSeriesResult {
+  readonly deleted_series_id: string;
+  readonly latest_revision: SyncRevision;
+}
+
+export type DeleteRecurringSeriesOutcome =
+  | { readonly ok: true; readonly data: DeleteRecurringSeriesResult }
+  | {
+      readonly ok: false;
+      readonly reason: 'not_found' | 'auto_series_use_dismiss';
+      readonly message: string;
+    };
+
+export interface GetAiMonthlyBriefResult {
+  readonly cached: boolean;
+  readonly brief: AiMonthlyBrief | null;
+  readonly latest_revision: SyncRevision;
+}
+
+export type GenerateAiMonthlyBriefOutcome =
+  | { readonly ok: true; readonly data: AiMonthlyBriefResponse }
+  | {
+      readonly ok: false;
+      readonly reason: 'worker_unavailable' | 'upstream_gemini_error';
+      readonly message: string;
+    };
+
+export interface AnalyticsMonarchRepository {
+  getCategoriesAnalytics(query: {
+    readonly scope: BudgetScope;
+    readonly from: string;
+    readonly to: string;
+    readonly parent_category_id?: string | undefined;
+  }): Promise<CategoryAnalyticsResponse>;
+  getCashflow(query: {
+    readonly scope: BudgetScope;
+    readonly from: string;
+    readonly to: string;
+    readonly months: number;
+  }): Promise<CashflowAnalyticsResponse>;
+  getForecast(query: {
+    readonly scope: BudgetScope;
+    readonly horizon: ForecastHorizon;
+    readonly reference_month: string;
+  }): Promise<ForecastResponse>;
+  getTopMerchants(query: {
+    readonly scope: BudgetScope;
+    readonly from?: string | undefined;
+    readonly to?: string | undefined;
+    readonly limit: number;
+  }): Promise<TopMerchantsResponse>;
+  getRecurringCalendar(query: {
+    readonly month: string;
+    readonly include_income: boolean;
+    readonly scope: BudgetScope;
+    readonly status?: RecurringStatus | undefined;
+  }): Promise<RecurringCalendarResponse>;
+  createRecurringSeries(input: CreateRecurringSeriesBody): Promise<CreateRecurringSeriesOutcome>;
+  updateRecurringSeries(
+    id: string,
+    input: UpdateRecurringSeriesBody,
+  ): Promise<UpdateRecurringSeriesOutcome>;
+  deleteRecurringSeries(id: string): Promise<DeleteRecurringSeriesOutcome>;
+  getAiMonthlyBrief(query: {
+    readonly month: string;
+    readonly scope: BudgetScope;
+  }): Promise<GetAiMonthlyBriefResult>;
+  generateOrGetAiMonthlyBrief(
+    input: GenerateAiMonthlyBriefBody,
+    dispatcher: AiMonthlyBriefDispatcher,
+  ): Promise<GenerateAiMonthlyBriefOutcome>;
 }

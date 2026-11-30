@@ -77,6 +77,13 @@ import {
   type CancelAiBackfillResult,
   type TriggerAiBackfillResult,
 } from './ai-categorizer.js';
+import {
+  AiMonthlyBriefRequestSchema,
+  createHttpGeminiMonthlyBriefClient,
+  generateAiMonthlyBrief,
+  type AiMonthlyBriefRequest,
+  type GenerateWorkerMonthlyBriefResult,
+} from './ai-monthly-brief.js';
 
 // ============================================================================
 // Constants & Canonical Error Types
@@ -3018,6 +3025,10 @@ export type {
   CancelAiBackfillResult,
   TriggerAiBackfillResult,
 } from './ai-categorizer.js';
+export type {
+  AiMonthlyBriefRequest,
+  GenerateWorkerMonthlyBriefResult,
+} from './ai-monthly-brief.js';
 
 const InternalRunRequestSchema = z
   .object({
@@ -3063,6 +3074,9 @@ export interface WorkerAppDependencies {
   readonly cancelAiBackfill?:
     | ((input: { readonly runId?: string | undefined }) => Promise<CancelAiBackfillResult>)
     | undefined;
+  readonly generateMonthlyBrief?:
+    | ((request: AiMonthlyBriefRequest) => Promise<GenerateWorkerMonthlyBriefResult>)
+    | undefined;
 }
 
 function verifyInternalWorkerToken(provided: string, expected: string): boolean {
@@ -3086,8 +3100,14 @@ function extractInternalBearerToken(c: Context): string | null {
     const token = match?.[1]?.trim();
     return token !== undefined && token.length > 0 ? token : null;
   }
-  const customHeader = c.req.header('X-Internal-Worker-Token')?.trim();
-  return customHeader !== undefined && customHeader.length > 0 ? customHeader : null;
+  const workerTokenHeader = c.req.header('X-Internal-Worker-Token')?.trim();
+  if (workerTokenHeader !== undefined && workerTokenHeader.length > 0) {
+    return workerTokenHeader;
+  }
+  const shortInternalHeader = c.req.header('X-Internal-Token')?.trim();
+  return shortInternalHeader !== undefined && shortInternalHeader.length > 0
+    ? shortInternalHeader
+    : null;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -3463,6 +3483,88 @@ export function createWorkerApp(deps: WorkerAppDependencies): Hono {
     );
   });
 
+  app.post('/internal/ai/monthly-brief', async (c) => {
+    if (!isAuthorizedInternalRequest(c, deps.internalWorkerToken)) {
+      return c.json(
+        {
+          error: {
+            code: 'UNAUTHORIZED' as const,
+            message: 'Jeton interne sync-worker absent ou invalide.',
+          },
+        },
+        401,
+      );
+    }
+
+    const rawText = await c.req.text();
+    let parsedJson: unknown;
+    try {
+      parsedJson = rawText.trim().length > 0 ? JSON.parse(rawText) : null;
+    } catch {
+      return c.json(
+        {
+          error: {
+            code: 'BAD_REQUEST' as const,
+            message: 'Corps JSON malformé.',
+          },
+        },
+        400,
+      );
+    }
+
+    const validated = AiMonthlyBriefRequestSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: {
+            code: 'VALIDATION_ERROR' as const,
+            message: 'Agrégats anonymisés du bilan IA mensuel invalides.',
+            details: {
+              issues: validated.error.issues.map((issue) => ({
+                path: issue.path.join('.'),
+                message: issue.message,
+              })),
+            },
+          },
+        },
+        422,
+      );
+    }
+
+    if (deps.generateMonthlyBrief === undefined) {
+      return c.json(
+        {
+          error: {
+            code: 'AI_WORKER_UNAVAILABLE' as const,
+            message: 'Le générateur de bilan IA mensuel n’est pas activé sur ce sync-worker.',
+          },
+        },
+        502,
+      );
+    }
+
+    const result = await deps.generateMonthlyBrief(validated.data);
+    if (result.ok) {
+      return c.json(
+        {
+          summary: result.summary,
+          model_used: result.modelUsed,
+        },
+        200,
+      );
+    }
+
+    return c.json(
+      {
+        error: {
+          code: 'UPSTREAM_GEMINI_ERROR' as const,
+          message: result.message,
+        },
+      },
+      502,
+    );
+  });
+
   app.notFound((c) => {
     return c.json(
       {
@@ -3501,6 +3603,9 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
     apiKey: env.GEMINI_API_KEY,
   });
   const aiGeminiClient = createHttpGeminiCategorizerClient({
+    apiKey: env.GEMINI_API_KEY,
+  });
+  const aiMonthlyBriefClient = createHttpGeminiMonthlyBriefClient({
     apiKey: env.GEMINI_API_KEY,
   });
   const fxRateService = createFxRateService({
@@ -3632,6 +3737,30 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
     getActiveAiRunId: () => activeAiRunId,
     triggerAiBackfill,
     cancelAiBackfill,
+    async generateMonthlyBrief(request): Promise<GenerateWorkerMonthlyBriefResult> {
+      try {
+        const generated = await generateAiMonthlyBrief({
+          request,
+          client: aiMonthlyBriefClient,
+        });
+        return {
+          ok: true,
+          summary: generated.summary,
+          modelUsed: generated.model_used,
+        };
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Erreur interne lors de la génération du bilan IA mensuel.';
+        console.error('[sync-worker] Échec génération bilan IA mensuel:', message);
+        return {
+          ok: false,
+          reason: 'upstream_error',
+          message,
+        };
+      }
+    },
     async triggerSync(input): Promise<TriggerWorkerRunResult> {
       await startupReconcilePromise;
 
