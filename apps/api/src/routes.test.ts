@@ -38,6 +38,8 @@ import {
 import {
   AnalyticsOverviewResponseSchema,
   ApkStatusSchema,
+  ArchiveStatusSchema,
+  DriveSyncFileStatusSchema,
   PostSyncDeltaResponseSchema,
   computeAnalyticsOverview,
   computeBudgetAlert,
@@ -714,7 +716,40 @@ function createStatefulTestHarness(options?: {
                 attempt_count: 1,
                 error_code: null,
                 error_message: null,
+                archive_status: 'archived',
+                archive_error_message: null,
+                archived_at: FIXED_NOW.toISOString(),
                 revision: toSyncRevision(1495),
+                updated_at: FIXED_NOW.toISOString(),
+              },
+              {
+                drive_file_id: parseDriveFileId('1Bourso_2026_10_pending'),
+                drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+                bank: 'boursobank',
+                file_name: 'Bourso_Pending.pdf',
+                status: 'pending',
+                attempt_count: 0,
+                error_code: null,
+                error_message: null,
+                archive_status: 'pending',
+                archive_error_message: null,
+                archived_at: null,
+                revision: toSyncRevision(1496),
+                updated_at: FIXED_NOW.toISOString(),
+              },
+              {
+                drive_file_id: parseDriveFileId('1Bourso_2026_10_failed'),
+                drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+                bank: 'boursobank',
+                file_name: 'Bourso_Archive_Failed.pdf',
+                status: 'committed',
+                attempt_count: 1,
+                error_code: null,
+                error_message: null,
+                archive_status: 'archive_failed',
+                archive_error_message: 'Droit Éditeur requis sur Google Drive.',
+                archived_at: null,
+                revision: toSyncRevision(1497),
                 updated_at: FIXED_NOW.toISOString(),
               },
             ],
@@ -1444,7 +1479,17 @@ describe('ClairFlux API — Jalon 2 Routes Complètes & Sync Delta', () => {
         { headers: { Authorization: `Bearer ${token}` } },
       );
       expect(res.status).toBe(200);
-      DeltaSyncResponseSchema.parse(await res.json());
+      const parsedDelta = DeltaSyncResponseSchema.parse(await res.json());
+      expect(ArchiveStatusSchema.options).toEqual(['pending', 'archived', 'archive_failed']);
+      expect(parsedDelta.drive_sync_status.files).toHaveLength(3);
+      expect(
+        parsedDelta.drive_sync_status.files.every((f) => DriveSyncFileStatusSchema.safeParse(f).success),
+      ).toBe(true);
+      expect(parsedDelta.drive_sync_status.files.map((f) => f.archive_status)).toEqual([
+        'archived',
+        'pending',
+        'archive_failed',
+      ]);
       expect(captured).toEqual({
         since: toSyncRevision(1400),
         limit: 250,

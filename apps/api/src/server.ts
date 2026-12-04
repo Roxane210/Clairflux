@@ -11,6 +11,7 @@ import {
   AiMonthlyBriefSummarySchema,
   AiReviewItemSchema,
   AiRuleSuggestionSchema,
+  ArchiveStatusSchema,
   BudgetMonthSchema,
   BudgetScopeSchema,
   CLAIRFLUX_BUILD_VERSION,
@@ -82,6 +83,7 @@ import { createApp, type AppDependencies } from './app.js';
 import { EnvValidationError, parseApiEnv, type ApiEnv } from './config/env.js';
 import { createNeonClients, type NeonClients } from './db/client.js';
 import {
+  ensureDriveArchivesSchema,
   ensureLot1CategoriesSchemaAndSeed,
   ensureLot2AiSchema,
   ensureLot3BudgetMonarchSchema,
@@ -5285,6 +5287,7 @@ export function createNeonAppDependencies(
           file.driveFolderId === ALLOWED_DRIVE_FOLDERS.boursobank
             ? ALLOWED_DRIVE_FOLDERS.boursobank
             : ALLOWED_DRIVE_FOLDERS.revolut;
+        const parsedArchiveStatus = ArchiveStatusSchema.safeParse(file.archiveStatus);
 
         filesStatus.push({
           drive_file_id: parseDriveFileId(file.driveFileId),
@@ -5295,6 +5298,9 @@ export function createNeonAppDependencies(
           attempt_count: checkpoint?.attemptCount ?? 0,
           error_code: checkpoint?.errorCode ?? null,
           error_message: checkpoint?.errorMessage ?? null,
+          archive_status: parsedArchiveStatus.success ? parsedArchiveStatus.data : 'pending',
+          archive_error_message: file.archiveErrorMessage ?? null,
+          archived_at: file.archivedAt !== null ? file.archivedAt.toISOString() : null,
           revision: toSyncRevision(file.revision),
           updated_at: file.updatedAt.toISOString(),
         });
@@ -5587,6 +5593,7 @@ export function startServer(
     await ensureLot2AiSchema(clients);
     await ensureLot3BudgetMonarchSchema(clients);
     await ensureLot4AnalyticsRecurringSchema(clients);
+    await ensureDriveArchivesSchema(clients);
     try {
       await clients.poolDb
         .update(syncMeta)

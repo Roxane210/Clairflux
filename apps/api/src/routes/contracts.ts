@@ -8,6 +8,7 @@ import {
   AggregateKpisSchema,
   AiReviewStatusSchema,
   AiRuleSuggestionStatusSchema,
+  ArchiveStatusSchema,
   BankSchema,
   BudgetGroupSchema,
   BudgetMonthSchema,
@@ -19,6 +20,7 @@ import {
   CreateRecurringSeriesBodySchema,
   CumulativeBalancePointSchema,
   CurrencySchema,
+  DriveSyncFileStatusSchema,
   ExpenseComparisonItemSchema,
   FxRateMicroSchema,
   GenerateAiMonthlyBriefBodySchema,
@@ -50,6 +52,7 @@ import {
   type AllowedDriveFolderId,
   type ApiErrorCode,
   type ApiErrorEnvelope,
+  type ArchiveStatus,
   type Bank,
   type BudgetConfig,
   type BudgetGroup,
@@ -67,6 +70,7 @@ import {
   type CumulativeBalancePoint,
   type Currency,
   type DeltaSyncResponse,
+  type DriveSyncFileStatus,
   type ExpenseComparisonItem,
   type ForecastHorizon,
   type ForecastResponse,
@@ -92,6 +96,13 @@ import { isEligibleForRuleRecalc, normalizeLabel } from '../db/dedup.js';
 // ============================================================================
 // HTTP Context, Error Envelope & Boundary Helpers
 // ============================================================================
+
+export {
+  ArchiveStatusSchema,
+  DriveSyncFileStatusSchema,
+  type ArchiveStatus,
+  type DriveSyncFileStatus,
+};
 
 export const ClientKindSchema = z.enum(['web', 'android']);
 export type ClientKind = z.infer<typeof ClientKindSchema>;

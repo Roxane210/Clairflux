@@ -4,6 +4,7 @@ import {
   AccountSchema,
   ApiErrorEnvelopeSchema,
   DeltaSyncResponseSchema,
+  DriveSyncFileStatusSchema,
   toCents,
   toFxRateMicro,
   toSyncRevision,
@@ -181,8 +182,41 @@ function buildMockDeltaResponse(since: number): DeltaSyncResponse {
           attempt_count: 1,
           error_code: 'GEMINI_TIMEOUT',
           error_message: 'Délai Gemini dépassé lors de l’extraction.',
+          archive_status: 'pending',
+          archive_error_message: null,
+          archived_at: null,
           revision: toSyncRevision(1495),
           updated_at: '2026-11-21T13:30:42.000Z',
+        },
+        {
+          drive_file_id: parseDriveFileId('1Bourso_2026_11_arch'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+          bank: 'boursobank',
+          file_name: 'BoursoBank_2026_11.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          archive_status: 'archived',
+          archive_error_message: null,
+          archived_at: '2026-11-21T13:35:00.000Z',
+          revision: toSyncRevision(1496),
+          updated_at: '2026-11-21T13:35:00.000Z',
+        },
+        {
+          drive_file_id: parseDriveFileId('1Rev_2026_11_fail'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.revolut,
+          bank: 'revolut',
+          file_name: 'Revolut_2026_11.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          archive_status: 'archive_failed',
+          archive_error_message: 'Archivage refusé (HTTP 403) : vérifiez le droit Éditeur sur Google Drive.',
+          archived_at: null,
+          revision: toSyncRevision(1497),
+          updated_at: '2026-11-21T13:36:00.000Z',
         },
       ],
     },
@@ -432,6 +466,28 @@ describe('ClairFlux API (@clairflux/api)', () => {
       expect(parsed.categorization_rules.upserted[0]?.account_id_filter).toBe(
         '22222222-2222-4222-8222-222222222222',
       );
+      expect(parsed.drive_sync_status.files).toHaveLength(3);
+      expect(parsed.drive_sync_status.files[0]).toMatchObject({
+        archive_status: 'pending',
+        archive_error_message: null,
+        archived_at: null,
+      });
+      expect(parsed.drive_sync_status.files[1]).toMatchObject({
+        archive_status: 'archived',
+        archive_error_message: null,
+        archived_at: '2026-11-21T13:35:00.000Z',
+      });
+      expect(parsed.drive_sync_status.files[2]).toMatchObject({
+        archive_status: 'archive_failed',
+        archived_at: null,
+      });
+      expect(parsed.drive_sync_status.files[2]?.archive_error_message).toContain('Éditeur');
+      expect(
+        DriveSyncFileStatusSchema.safeParse({
+          ...parsed.drive_sync_status.files[0],
+          archive_status: 'unknown_status',
+        }).success,
+      ).toBe(false);
     });
 
     it('déclenche POST /api/sync/drive exclusivement sur les 2 dossiers autorisés et gère 403 / 409', async () => {
