@@ -488,7 +488,7 @@ export const SyncDrivePanel = memo(function SyncDrivePanel({
               Synchronisation Google Drive (manuelle uniquement)
             </h2>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
-              Périmètre exclusif lecture seule : BoursoBank ({ALLOWED_DRIVE_FOLDERS.boursobank}) et Revolut (
+              Périmètre exclusif (archivage vers Archives) : BoursoBank ({ALLOWED_DRIVE_FOLDERS.boursobank}) et Revolut (
               {ALLOWED_DRIVE_FOLDERS.revolut})
             </p>
             {pendingOutboxCount > 0 ? (
@@ -556,39 +556,64 @@ export const SyncDrivePanel = memo(function SyncDrivePanel({
               vos dossiers BoursoBank et Revolut.
             </p>
           ) : null}
-          {driveFiles.map((file, index) => (
-            <div
-              key={file.drive_file_id}
-              className={index >= 8 ? 'cf-tx-row-deferred' : undefined}
-              style={{
-                paddingBlock: '12px',
-                borderBlockEnd: index === driveFiles.length - 1 ? 0 : '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexWrap: 'wrap',
-                justifyContent: 'space-between',
-                gap: '8px',
-              }}
-            >
-              <div style={{ minInlineSize: 0 }}>
-                <p style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{file.file_name}</p>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
-                  {BANK_LABELS[file.bank]} · Dossier {file.drive_folder_id}
-                </p>
-                {file.status === 'failed' && file.error_message ? (
-                  <p style={{ color: 'var(--danger)', fontSize: '0.8125rem' }}>{file.error_message}</p>
-                ) : null}
-              </div>
-              <span
-                className="tabular-amount"
+          {driveFiles.map((file, index) => {
+            const isArchiveFailed = file.archive_status === 'archive_failed';
+            const isArchived = file.status === 'committed' && file.archive_status === 'archived';
+            const statusSummary = isArchived
+              ? 'Importé · Archivé sur Drive'
+              : isArchiveFailed
+                ? `${CHECKPOINT_STATUS_LABELS[file.status]} · Archivage Drive en échec`
+                : CHECKPOINT_STATUS_LABELS[file.status];
+            const statusColor =
+              file.status === 'failed'
+                ? 'var(--danger)'
+                : isArchiveFailed
+                  ? 'var(--warning)'
+                  : 'var(--text-secondary)';
+
+            return (
+              <div
+                key={file.drive_file_id}
+                className={index >= 8 ? 'cf-tx-row-deferred' : undefined}
                 style={{
-                  color: file.status === 'failed' ? 'var(--danger)' : 'var(--text-secondary)',
-                  fontWeight: 600,
+                  paddingBlock: '12px',
+                  borderBlockEnd: index === driveFiles.length - 1 ? 0 : '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  justifyContent: 'space-between',
+                  gap: '8px',
                 }}
               >
-                {CHECKPOINT_STATUS_LABELS[file.status]} · Essai #{file.attempt_count}
-              </span>
-            </div>
-          ))}
+                <div style={{ minInlineSize: 0 }}>
+                  <p style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{file.file_name}</p>
+                  <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
+                    {BANK_LABELS[file.bank]} · Dossier {file.drive_folder_id}
+                  </p>
+                  {file.status === 'failed' && file.error_message ? (
+                    <p style={{ color: 'var(--danger)', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
+                      {file.error_message}
+                    </p>
+                  ) : null}
+                  {isArchiveFailed ? (
+                    <p style={{ color: 'var(--warning)', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
+                      Importé en base, mais archivage Drive impossible : vérifiez le droit Éditeur sur Google Drive
+                      {file.archive_error_message ? ` (${file.archive_error_message})` : ''}
+                    </p>
+                  ) : null}
+                </div>
+                <span
+                  className="tabular-amount"
+                  style={{
+                    color: statusColor,
+                    fontWeight: 600,
+                    overflowWrap: 'anywhere',
+                  }}
+                >
+                  {statusSummary} · Essai #{file.attempt_count}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </section>
 

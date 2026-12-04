@@ -550,6 +550,13 @@ export function createOfflineController(
       pullOutcome.lastRun?.status === 'failed' && pullOutcome.lastRun.error_summary
         ? `Échec synchronisation Drive : ${pullOutcome.lastRun.error_summary}`
         : null;
+    const archiveFailedCount = pullOutcome.dataset.driveFiles.filter(
+      (f) => f.archive_status === 'archive_failed',
+    ).length;
+    const archiveWarningMessage =
+      archiveFailedCount > 0
+        ? `Relevés importés en base, mais archivage Drive impossible pour ${archiveFailedCount} fichier(s) : vérifiez le droit Éditeur sur Google Drive.`
+        : null;
     emit({
       dataset: pullOutcome.dataset,
       ...(pullOutcome.dataset.ai_rule_suggestions !== undefined
@@ -557,6 +564,7 @@ export function createOfflineController(
         : {}),
       syncMessage:
         failedRunMessage ??
+        archiveWarningMessage ??
         (pullOutcome.dataset.revision > 0
           ? `Données synchronisées (révision #${pullOutcome.dataset.revision}).`
           : null),
@@ -1749,10 +1757,18 @@ export function createOfflineController(
             pullOutcome.lastRun?.status === 'failed' && pullOutcome.lastRun.error_summary
               ? `Échec synchronisation Drive : ${pullOutcome.lastRun.error_summary}`
               : null;
+          const archiveFailedCount = pullOutcome.dataset.driveFiles.filter(
+            (f) => f.archive_status === 'archive_failed',
+          ).length;
+          const archiveWarning =
+            archiveFailedCount > 0
+              ? `Relevés importés en base, mais archivage Drive impossible pour ${archiveFailedCount} fichier(s) : vérifiez le droit Éditeur sur Google Drive.`
+              : null;
           emit({
             dataset: pullOutcome.dataset,
             syncMessage:
               failedSummary ??
+              archiveWarning ??
               'Synchronisation Drive/Gemini déclenchée sur les 2 dossiers autorisés.',
           });
         } else {

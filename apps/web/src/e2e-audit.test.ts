@@ -2,18 +2,23 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ALLOWED_DRIVE_FOLDERS,
   convertToEurCents,
+  parseDriveFileId,
   parseTransactionId,
   toCents,
   toFxRateMicro,
   toSyncRevision,
   type CategorizationRule,
   type DeltaSyncResponse,
+  type DriveSyncFileStatus,
   type SyncRevision,
   type Transaction,
   type TransactionId,
   type TransactionNote,
 } from '@clairflux/shared';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   EXCLUSIVE_DRIVE_FOLDERS,
@@ -22,6 +27,7 @@ import {
   type AppDependencies,
   type OutboxMutationOutcome,
 } from '../../api/src/app';
+import { SyncDrivePanel } from './features/dashboard/DashboardChrome';
 import {
   INITIAL_SEED_DATASET,
   buildCumulativeBalanceSeries,
@@ -676,6 +682,94 @@ describe('ClairFlux E2E Audit — Jalon 3', () => {
       });
       expect(api.getServerApplyExecutions()).toBe(1);
       expect(convertToEurCents(toCents(-2000), toFxRateMicro(924500))).toBe(-1849);
+    });
+  });
+
+  describe('4. SyncDrivePanel (Archivage Archives, archive_failed & Pixel 8 Portrait/Paysage/320px)', () => {
+    it('affiche Importé · Archivé sur Drive, le message actionnable archive_failed et respecte zéro carte imbriquée / Pixel 8', () => {
+      const files: readonly DriveSyncFileStatus[] = [
+        {
+          drive_file_id: parseDriveFileId('1ArchivedOk'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+          bank: 'boursobank',
+          file_name: 'BoursoBank_2026_11_tres_long_nom_de_releve_pour_test_overflow_mobile.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          archive_status: 'archived',
+          archive_error_message: null,
+          archived_at: '2026-11-24T12:00:00.000Z',
+          revision: toSyncRevision(1500),
+          updated_at: '2026-11-24T12:00:00.000Z',
+        },
+        {
+          drive_file_id: parseDriveFileId('1ArchiveFailed'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.revolut,
+          bank: 'revolut',
+          file_name: 'Revolut_2026_11.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          archive_status: 'archive_failed',
+          archive_error_message: 'HTTP 403 Forbidden',
+          archived_at: null,
+          revision: toSyncRevision(1501),
+          updated_at: '2026-11-24T12:01:00.000Z',
+        },
+        {
+          drive_file_id: parseDriveFileId('1PendingCatchup'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+          bank: 'boursobank',
+          file_name: 'BoursoBank_Pending.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          archive_status: 'pending',
+          archive_error_message: null,
+          archived_at: null,
+          revision: toSyncRevision(1502),
+          updated_at: '2026-11-24T12:02:00.000Z',
+        },
+      ];
+
+      const markup = renderToStaticMarkup(
+        createElement(SyncDrivePanel, {
+          driveFiles: files,
+          isOnline: true,
+          pendingOutboxCount: 0,
+          syncMessage: null,
+          onTriggerDriveSync: () => undefined,
+          onFlushOutbox: () => undefined,
+        }),
+      );
+
+      expect(markup).toContain('Importé · Archivé sur Drive · Essai #1');
+      expect(markup).toContain('Importé · Archivage Drive en échec · Essai #1');
+      expect(markup).toContain(
+        'Importé en base, mais archivage Drive impossible : vérifiez le droit Éditeur sur Google Drive',
+      );
+      expect(markup).toContain('HTTP 403 Forbidden');
+      expect(markup).toContain('overflow-wrap:anywhere');
+
+      // Ensure pending file does not claim "Archivé sur Drive"
+      const pendingBlockStart = markup.indexOf('BoursoBank_Pending.pdf');
+      expect(pendingBlockStart).toBeGreaterThan(-1);
+      expect(markup.slice(pendingBlockStart)).not.toContain('Archivé sur Drive');
+
+      // Single-elevation invariant: no nested .cf-surface inside the drive files list
+      const firstSectionEnd = markup.indexOf('</section>');
+      const listSection = markup.slice(markup.indexOf('BoursoBank_2026_11'), firstSectionEnd);
+      expect(listSection).not.toContain('cf-surface');
+
+      // Verify Pixel 8 Portrait (412x915), Landscape (915x412) and 320px responsive CSS contracts
+      const indexHtml = readFileSync(INDEX_HTML_PATH, 'utf8');
+      expect(indexHtml).toContain('@media (orientation: landscape) and (max-height: 500px)');
+      expect(indexHtml).toContain('env(safe-area-inset-left, 0px)');
+      expect(indexHtml).toContain('env(safe-area-inset-right, 0px)');
+      expect(indexHtml).toContain('interactive-widget=resizes-content');
     });
   });
 });

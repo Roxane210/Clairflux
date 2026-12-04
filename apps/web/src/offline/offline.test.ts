@@ -27,6 +27,7 @@ import {
 } from './deltaSyncEngine';
 import {
   CLAIRFLUX_OFFLINE_DB_NAME,
+  ClairFluxDatasetSchema,
   OUTBOX_STORE_NAME,
   SNAPSHOT_STORE_NAME,
   createIndexedDbOfflineStore,
@@ -234,6 +235,9 @@ function buildSeedDataset(): ClairFluxDataset {
         attempt_count: 1,
         error_code: null,
         error_message: null,
+        archive_status: 'archived',
+        archive_error_message: null,
+        archived_at: '2026-11-20T18:02:00.000Z',
         revision: toSyncRevision(100),
         updated_at: '2026-11-20T18:00:00.000Z',
       },
@@ -1008,5 +1012,136 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
     expect(failedDeltaController.getState().syncMessage).toContain(
       'Google Drive API a répondu HTTP 401.',
     );
+  });
+
+  it('persiste les 3 statuts archive_status en cache offline, tolère les anciens snapshots et alerte sur archive_failed', async () => {
+    const seed = buildSeedDataset();
+    const memoryStore = createMemoryOfflineStore();
+    const datasetWithAllArchiveStates: ClairFluxDataset = {
+      ...seed,
+      driveFiles: [
+        {
+          drive_file_id: parseDriveFileId('1ArchivedFile'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+          bank: 'boursobank',
+          file_name: 'Bourso_Archived.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          archive_status: 'archived',
+          archive_error_message: null,
+          archived_at: '2026-11-24T10:01:00.000Z',
+          revision: toSyncRevision(201),
+          updated_at: '2026-11-24T10:01:00.000Z',
+        },
+        {
+          drive_file_id: parseDriveFileId('1PendingFile'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.revolut,
+          bank: 'revolut',
+          file_name: 'Revolut_Pending.pdf',
+          status: 'pending',
+          attempt_count: 0,
+          error_code: null,
+          error_message: null,
+          archive_status: 'pending',
+          archive_error_message: null,
+          archived_at: null,
+          revision: toSyncRevision(202),
+          updated_at: '2026-11-24T10:02:00.000Z',
+        },
+        {
+          drive_file_id: parseDriveFileId('1ArchiveFailedFile'),
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.revolut,
+          bank: 'revolut',
+          file_name: 'Revolut_Archive_Failed.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          archive_status: 'archive_failed',
+          archive_error_message: 'Archivage refusé (HTTP 403) : droit Éditeur requis.',
+          archived_at: null,
+          revision: toSyncRevision(203),
+          updated_at: '2026-11-24T10:03:00.000Z',
+        },
+      ],
+    };
+
+    await memoryStore.saveSnapshot(datasetWithAllArchiveStates);
+    const loadedMemory = await memoryStore.loadSnapshot();
+    expect(loadedMemory?.driveFiles.map((f) => f.archive_status)).toEqual([
+      'archived',
+      'pending',
+      'archive_failed',
+    ]);
+    expect(loadedMemory?.driveFiles[2]?.archive_error_message).toContain('Éditeur');
+
+    const fakeIdb = createFakeIndexedDbFactory();
+    const idbStore = createIndexedDbOfflineStore(fakeIdb.factory, 'clairflux_archive_test');
+    await idbStore.saveSnapshot(datasetWithAllArchiveStates);
+    const loadedIdb = await idbStore.loadSnapshot();
+    expect(loadedIdb?.driveFiles).toEqual(datasetWithAllArchiveStates.driveFiles);
+
+    // Tolère un ancien snapshot IndexedDB sans les 3 champs d'archivage (rétrocompatibilité)
+    const legacySnapshotRaw: Record<string, unknown> = {
+      ...seed,
+      driveFiles: [
+        {
+          drive_file_id: '1LegacyPreBuild5File',
+          drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+          bank: 'boursobank',
+          file_name: 'Legacy.pdf',
+          status: 'committed',
+          attempt_count: 1,
+          error_code: null,
+          error_message: null,
+          revision: 99,
+          updated_at: '2026-11-20T10:00:00.000Z',
+        },
+      ],
+    };
+    const parsedLegacy = ClairFluxDatasetSchema.parse(legacySnapshotRaw);
+    expect(parsedLegacy.driveFiles[0]).toMatchObject({
+      archive_status: 'pending',
+      archive_error_message: null,
+      archived_at: null,
+    });
+
+    // Propagation d'un avertissement actionnable lorsque /api/sync/delta contient archive_failed
+    const archiveWarningController = createOfflineController(seed, {
+      store: createMemoryOfflineStore(),
+      apiBaseUrl: '/api',
+      fetcher: async (input) => {
+        if (input.startsWith('/api/sync/delta')) {
+          const delta: DeltaSyncResponse = {
+            since_revision: toSyncRevision(seed.revision),
+            batch_end_revision: toSyncRevision(203),
+            latest_revision: toSyncRevision(203),
+            has_more: false,
+            full_resync_required: false,
+            server_time: '2026-11-24T10:05:00.000Z',
+            accounts: { upserted: [], deleted_ids: [] },
+            transactions: { upserted: [], deleted_ids: [] },
+            transaction_notes: { upserted: [], deleted_transaction_ids: [] },
+            categorization_rules: { upserted: [], deleted_ids: [] },
+            drive_sync_status: {
+              last_run: null,
+              files: [...datasetWithAllArchiveStates.driveFiles],
+            },
+            aggregates_snapshot: null,
+          };
+          return new Response(JSON.stringify(delta), { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      },
+      initialOnline: true,
+    });
+
+    await archiveWarningController.syncFromServer();
+    expect(archiveWarningController.getState().syncMessage).toContain('droit Éditeur');
+    expect(
+      archiveWarningController.getState().dataset.driveFiles.map((f) => f.archive_status),
+    ).toEqual(['archived', 'pending', 'archive_failed']);
   });
 });
