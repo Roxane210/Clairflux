@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.1.0-build.4`)
+# Mode d'emploi ClairFlux (`v1.1.0-build.5`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -264,15 +264,17 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 - **BoursoBank** (`1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h`)
 - **Revolut** (`1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus`)
 
-### Importer vos nouveaux relevés PDF
+### Importer vos nouveaux relevés PDF et archivage automatique dans `Archives`
 1. Déposez vos relevés bancaires PDF dans le dossier **BoursoBank** ou **Revolut** sur votre Google Drive.
-2. Dans ClairFlux (avec une connexion Internet active — la synchro Drive est verrouillée hors-ligne), cliquez sur **Synchroniser** dans le bandeau du haut ou depuis l'onglet **Synchro Drive**.
-3. ClairFlux détecte uniquement les nouveaux fichiers (ou ceux qui avaient échoué), extrait les opérations (EUR et USD avec taux historique), ignore les doublons déjà importés et range les PDF réussis dans le sous-dossier **`Archives`** de chaque banque sur Drive.
-4. Dans l'onglet **Synchro Drive**, vous voyez l'état exact de chaque fichier (*Importé · Archivé sur Drive*, inchangé ou erreur détaillée à corriger).
+2. Dans ClairFlux (avec une connexion Internet active — la synchro Drive est verrouillée hors-ligne), cliquez sur **Synchroniser Drive / Gemini** dans l'onglet **Synchro** (ou **Synchroniser** depuis le bandeau).
+3. ClairFlux détecte uniquement les nouveaux fichiers (ou ceux qui avaient échoué), extrait les opérations (EUR et USD avec taux historique), puis **déplace automatiquement chaque PDF importé dans le sous-dossier `Archives`** de sa banque (créé automatiquement s'il n'existe pas).
+   - **Protection anti-doublon MD5** : si vous re-déposez par erreur une copie d'un PDF déjà importé (même banque + même empreinte MD5, quel que soit le nom ou l'identifiant du fichier), ClairFlux bloque toute ré-extraction Gemini, le comptabilise en fichier inchangé et le range dans `Archives` (avec suffixe discret `_copie_<empreinte>.pdf` si un fichier de même nom s'y trouve déjà). **Aucun fichier n'est jamais supprimé ni mis à la corbeille.**
+   - **Rattrapage automatique & rôle Éditeur** : si le compte de service Google Drive n'a pas encore le rôle **Éditeur** sur les 2 dossiers, vos opérations restent bien enregistrées en base et l'onglet **Synchro** affiche un avertissement clair (*Importé en base, mais archivage Drive impossible : vérifiez le droit Éditeur sur Google Drive*). Dès le passage au rôle **Éditeur**, la synchronisation suivante rattrape automatiquement le rangement dans `Archives` sans rappeler Gemini.
+4. Dans l'onglet **Synchro**, vous voyez l'état exact de chaque fichier (*Importé · Archivé sur Drive*, *Importé · Archivage Drive en échec*, inchangé ou erreur détaillée à corriger).
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.1.0-build.4`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.1.0-build.5`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

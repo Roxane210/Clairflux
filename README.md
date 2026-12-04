@@ -2,12 +2,21 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.1.0-build.4` (Lot 4 — Analytique Monarch, Projections « Et si… », Récurrents & Calendrier et Bilan IA Mensuel)
+- **Version active** : `v1.1.0-build.5` (Archivage Google Drive `Archives`, rattrapage automatique & blocage anti-copie MD5)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.1.0-build.5`
+
+### Archivage automatique `Archives`, rattrapage & blocage anti-copie MD5
+- **Archivage dans `Archives` par banque (`apps/sync-worker/src/drive-pdf.ts`)** : tout relevé PDF `committed` est automatiquement déplacé de la racine vers le sous-dossier `Archives` propre à sa banque (`BoursoBank` ou `Revolut`), avec création idempotente de `Archives` (cache mémoire), échappement des apostrophes, renommage anti-homonyme `<basename>_copie_<md5>.pdf` et zéro suppression/corbeille Drive.
+- **Blocage anti-copie `(bank, md5Checksum)` avant Gemini (`gemini-pipeline.ts`)** : tout fichier déjà `committed` à la racine ou re-déposé en copie (même banque + même MD5, même sous un nouvel `driveFileId`) déclenche **0 appel `pdfjs`/Gemini**, est comptabilisé en `filesSkippedUnchanged`, ne crée aucun enregistrement orphelin et est déplacé vers `Archives`.
+- **Découplage SQL vs Drive & visibilité UI (`0005_drive_archives_md5_expand.sql`, `SyncDrivePanel`)** : en cas d'erreur Drive (ex. HTTP `401`/`403` si le compte de service n'a pas encore le rôle **Éditeur**), les transactions restent `committed`, `archive_status` passe à `archive_failed` avec message actionnable dans `Synchro`, et la synchro suivante rattrape le déplacement automatiquement (zéro modification du `.env` Portainer).
 
 ---
 
@@ -78,8 +87,8 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 
 ## Vue d'ensemble fonctionnelle & invariants du socle
 
-### 1. Périmètre Google Drive exclusif, extraction PDF & reprise Gemini
-- **Lecture seule applicative / archivage encadré** limitée à **deux dossiers Google Drive codés en dur** (validés dans `@clairflux/shared`, `@clairflux/api`, `@clairflux/sync-worker` et par contrainte SQL `CHECK` dans PostgreSQL Neon) :
+### 1. Périmètre Google Drive exclusif, extraction PDF, archivage `Archives` & reprise Gemini
+- **Archivage encadré (zéro suppression/corbeille)** limité à **deux dossiers Google Drive codés en dur** (validés dans `@clairflux/shared`, `@clairflux/api`, `@clairflux/sync-worker` et par contrainte SQL `CHECK` dans PostgreSQL Neon, avec rôle **Éditeur** pour déplacer les PDF validés vers le sous-dossier `Archives` de chaque banque) :
   - **BoursoBank** : `1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h`
   - **Revolut** : `1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus`
 - **Déclenchement 100 % manuel** (`POST /api/sync/drive` → `POST /internal/runs` authentifié par `INTERNAL_WORKER_TOKEN` avec `timingSafeEqual`) : aucun cron, aucun webhook, aucun polling automatique en arrière-plan.
@@ -118,11 +127,11 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 
 ## Index des packages (EGM Blueprint)
 
-| Workspace / Artefact | Rôle (`v1.1.0-build.4`) | Documentation EGM |
+| Workspace / Artefact | Rôle (`v1.1.0-build.5`) | Documentation EGM |
 | :--- | :--- | :--- |
-| **`@clairflux/shared`** | Contrats Zod partagés, Branded Types, constantes Drive, pack français de catégories à 2 niveaux, primitives IA (`ai.ts`), moteur pur rollover en centimes (`budgets.ts`), moteurs analytiques/prévisions/récurrents (`analytics.ts`), arithmétique centimes/FX, `CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0'` et `CLAIRFLUX_BUILD_VERSION`. | [./packages/shared/README.md](./packages/shared/README.md) |
-| **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/categories`, `/api/ai/*`, `/api/budgets/*`, `/api/analytics/*`, `/api/transactions`, `/api/rules`, `/api/aggregates`, `GET/POST /api/sync/delta` v2, `POST /api/sync/drive`, `GET /api/apk/status`, `GET /api/apk/download`), persistance Drizzle Neon & migrations Expand (`0001..0004`). | [./apps/api/README.md](./apps/api/README.md) |
-| **`@clairflux/sync-worker`** | Worker isolé Drive (2 dossiers exclusifs) + `pdfjs-dist` en sous-processus + fallback OCR Gemini + moteur batch catégorisation IA 50 opérations + génération Bilan IA Mensuel sur agrégats anonymisés (`/internal/ai/monthly-brief`, chaîne 3 modèles `x-goog-api-key`) + resolver FX BCE + checkpoints SQL Neon (`backend_net`). | [./apps/sync-worker/README.md](./apps/sync-worker/README.md) |
+| **`@clairflux/shared`** | Contrats Zod partagés (`ArchiveStatusSchema`, `DriveSyncFileStatusSchema`), Branded Types, constantes Drive, pack français de catégories à 2 niveaux, primitives IA (`ai.ts`), moteur pur rollover en centimes (`budgets.ts`), moteurs analytiques/prévisions/récurrents (`analytics.ts`), arithmétique centimes/FX, `CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0'` et `CLAIRFLUX_BUILD_VERSION`. | [./packages/shared/README.md](./packages/shared/README.md) |
+| **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/categories`, `/api/ai/*`, `/api/budgets/*`, `/api/analytics/*`, `/api/transactions`, `/api/rules`, `/api/aggregates`, `GET/POST /api/sync/delta` v2 avec `archive_status`, `POST /api/sync/drive`, `GET /api/apk/status`, `GET /api/apk/download`), persistance Drizzle Neon & migrations Expand (`0001..0005`). | [./apps/api/README.md](./apps/api/README.md) |
+| **`@clairflux/sync-worker`** | Worker isolé Drive (2 dossiers exclusifs, archivage `Archives`, anti-homonyme & blocage anti-copie MD5 dans `drive-pdf.ts`) + `pdfjs-dist` en sous-processus + fallback OCR Gemini + moteur batch catégorisation IA 50 opérations + génération Bilan IA Mensuel sur agrégats anonymisés (`/internal/ai/monthly-brief`, chaîne 3 modèles `x-goog-api-key`) + resolver FX BCE + checkpoints SQL Neon (`backend_net`). | [./apps/sync-worker/README.md](./apps/sync-worker/README.md) |
 | **`@clairflux/web`** | Frontend React 19 + Vite + Recharts + Analytique Monarch (`OverviewAnalyticsPanel`, `CashflowSankeyDesktop` `>= 1024 px`, Web Worker `forecast.worker.ts` « Et si… » offline, Bilan IA) + 4e onglet `Budget` (`Plan budgétaire` Mois/Année + `Récurrents & Calendrier`) + Grand Livre (`Opérations`, `À réviser (IA)`, `Règles`, `Catégories` 2 niveaux) + `Synchro` + Export CSV sécurisé + `<dialog>` adaptatif Pixel 8 Portrait/Paysage + moteur Offline IndexedDB/Outbox + `ApkDownloadCard` + `capacitor.config.ts`. | [./apps/web/README.md](./apps/web/README.md) |
 
 ---
@@ -132,6 +141,7 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 - [Mode d'emploi ClairFlux (`docs/USER_GUIDE.md`)](./docs/USER_GUIDE.md)
 - [Journal des versions (`CHANGELOG.md`)](./CHANGELOG.md)
 - [Guide de Mise en Production (`PRODUCTION_DEPLOY.md`)](./PRODUCTION_DEPLOY.md)
+- [Design Draft EGM — Archivage Drive (`Archives`) & Déduplication MD5](./docs/architecture/design_draft_drive_archives_and_md5_dedup.md)
 - [Design Draft EGM v2 — Catégories IA, Budget Monarch & Pack Analytique](./docs/architecture/design_draft_ai_budget_analytics.md)
 - [Audit de compatibilité Baseline & WebView Android v2](./docs/architecture/audit_baseline_modern_web_v2.md)
 - [Spécification Prototype Mock-First v2](./docs/prototypes/PROTOTYPE_SPEC_V2.md)

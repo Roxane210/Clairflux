@@ -1,12 +1,13 @@
 # ADR 0001 — Exclusivité Google Drive, Conservation Historique & Déduplication Multi-Comptes / Devises
 
-- **Statut** : Accepté
-- **Date** : 2026-11-21
+- **Statut** : Accepté (mis à jour `v1.1.0-build.5` — Archivage `Archives` & Déduplication MD5)
+- **Date** : 2026-12-04
 - **Décideurs** : Product Owner & Équipe Architecture ClairFlux
 - **Documents liés** :
-  - [clairflux-mvp.md](file:///d:/Applications/Clairflux/docs/intent/clairflux-mvp.md)
-  - [critical-flows.md](file:///d:/Applications/Clairflux/docs/ideas/critical-flows.md)
-  - [DATA_MODEL_DRIZZLE_SPEC.md](file:///d:/Applications/Clairflux/docs/DATA_MODEL_DRIZZLE_SPEC.md)
+  - [clairflux-mvp.md](../intent/clairflux-mvp.md)
+  - [critical-flows.md](../ideas/critical-flows.md)
+  - [DATA_MODEL_DRIZZLE_SPEC.md](../DATA_MODEL_DRIZZLE_SPEC.md)
+  - [design_draft_drive_archives_and_md5_dedup.md](../architecture/design_draft_drive_archives_and_md5_dedup.md)
 
 ---
 
@@ -66,13 +67,15 @@ Deux risques majeurs doivent être neutralisés par conception :
 
 ## 4. Décision Retenue
 
-1. **Verrouillage Drive & Déclenchement Manuel** :
+1. **Verrouillage Drive, Scope OAuth, Archivage `Archives` & Déclenchement Manuel** :
    - Le service `sync-worker` n'interroge Drive que sur appel explicite déclenché par `POST /api/sync/drive` (`trigger_mode = 'manual'`). Aucun scheduler ni cron n'est déployé.
-   - Les requêtes Drive ciblent exclusivement les deux IDs `1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h` (`boursobank`) et `1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus` (`revolut`), doublés d'une contrainte `CHECK` PostgreSQL sur `drive_files` vérifiant à la fois l'ID du dossier et la cohérence `drive_folder_id ↔ bank`.
-   - Lorsqu'un PDF déjà commité n'est plus présent dans le dossier Drive, `drive_files.is_missing_on_drive` passe à `true` ; aucune transaction ni note n'est supprimée.
+   - Les requêtes Drive ciblent exclusivement les deux IDs `1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h` (`boursobank`) et `1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus` (`revolut`), doublés d'une contrainte `CHECK` PostgreSQL sur `drive_files` vérifiant à la fois l'ID du dossier et la cohérence `drive_folder_id ↔ bank`, ainsi que `assertAllowedDriveFolderId` (`InvalidDriveFolderScopeError`) avant toute opération de lecture ou d'archivage.
+   - Le JWT Service Account utilise le scope `https://www.googleapis.com/auth/drive` (nécessaire pour déplacer des fichiers déposés par l'utilisateur) avec le rôle **Éditeur** limité uniquement à ces 2 dossiers. Tout PDF `committed` est déplacé atomiquement vers le sous-dossier unique **`Archives`** propre à sa banque (créé à la demande et mis en cache), sans jamais supprimer ni mettre à la corbeille un fichier Drive. En cas d'homonyme tiers dans `Archives`, le fichier entrant est renommé `<basename>_copie_<md5.slice(0,8)>.pdf`.
+   - **Découplage Import SQL vs Archivage Drive** : l'import comptable dans Neon précède toujours le déplacement Drive. Un échec Drive (ex. HTTP `401`/`403`) passe `drive_files.archive_status` à `'archive_failed'` avec un message actionnable dans `archive_error_message` sans jamais invalider les transactions ni incrémenter `files_failed`, et la synchro suivante rattrape automatiquement le déplacement.
+   - Lorsqu'un PDF déjà commité n'est plus présent à la racine du dossier Drive, aucune transaction ni note n'est supprimée.
 
-2. **Déduplication à 2 Niveaux** :
-   - **Niveau Fichier** : `UNIQUE(drive_file_id, md5_checksum)` dans `drive_files`. Tout fichier déjà commité avec le même `md5_checksum` est ignoré sans appel Gemini.
+2. **Déduplication à 2 Niveaux (incluant Empreinte MD5 anti-copie)** :
+   - **Niveau Fichier (`(bank, md5_checksum)`)** : en complément de `UNIQUE(drive_file_id, md5_checksum)` dans `drive_files`, `findCommittedDuplicateByMd5` détecte avant toute extraction `pdfjs`/Gemini tout fichier déjà `committed` pour la même banque avec le même `md5_checksum` (même s'il a été re-déposé sous un nouvel `drive_file_id`). Le fichier est compté en `files_skipped_unchanged`, déplacé vers `Archives` sans créer de ligne orpheline dans `drive_files` ni `pdf_ingestion_checkpoints`.
    - **Niveau Opération** : `dedup_hash = SHA256(account_id | currency | booking_date | amount_cents | normalized_label | statement_occurrence_index)` avec contrainte `UNIQUE(dedup_hash)` sur `transactions` et insertion idempotente `ON CONFLICT (dedup_hash) DO NOTHING`.
    - Chaque compte détecté par Gemini est identifié par `UNIQUE(bank, external_ref_masked, currency)` dans `accounts`, isolant proprement les poches `EUR`/`USD` et les différents comptes d'une même banque.
 
