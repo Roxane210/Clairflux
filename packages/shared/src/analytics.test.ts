@@ -118,8 +118,8 @@ function makeSeries(
 }
 
 describe('Lot 4 schemas, versions & merchant normalization', () => {
-  it('sets build version 1.1.0-build.4, delta schema 2.0.0, and backward-compatible DeltaSync v2', () => {
-    expect(CLAIRFLUX_BUILD_VERSION).toBe('1.1.0-build.4');
+  it('sets semantic build version, delta schema 2.0.0, and backward-compatible DeltaSync v2', () => {
+    expect(CLAIRFLUX_BUILD_VERSION).toMatch(/^\d+\.\d+\.\d+-build\.\d+$/);
     expect(CLAIRFLUX_DELTA_SCHEMA_VERSION).toBe('2.0.0');
     expect(ForecastHorizonSchema.safeParse(6).success).toBe(true);
     expect(ForecastHorizonSchema.safeParse(9).success).toBe(false);

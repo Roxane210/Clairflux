@@ -4,6 +4,22 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.1.0-build.5] - 2026-12-04 — Archivage Google Drive (`Archives`) & Déduplication anti-copie par empreinte MD5
+
+### Contrats partagés & Migration SQL additive (`0005_drive_archives_md5_expand.sql`)
+- **Statuts d'archivage (`packages/shared`)** : ajout de `ArchiveStatusSchema` (`pending | archived | archive_failed`) et extension rétrocompatible de `DriveSyncFileStatusSchema` (`archive_status`, `archive_error_message`, `archived_at` avec valeurs par défaut pour préserver les snapshots IndexedDB existants).
+- **Migration SQL 100 % additive (`0005_drive_archives_md5_expand.sql` + `ensureDriveArchivesSchema`)** : ajout idempotent sur `drive_files` des colonnes `archive_status` (contrainte `CHECK`, défaut `'pending'`), `archive_error_message`, `archived_at` et des index `idx_drive_files_bank_md5` et `idx_drive_files_archive_status` (zéro `DROP`/`TRUNCATE`/`DELETE`).
+
+### Worker Drive & Déduplication MD5 (`apps/sync-worker`)
+- **Archivage automatique vers `Archives` (`drive-pdf.ts`)** : passage du JWT Service Account au scope `https://www.googleapis.com/auth/drive` strictement verrouillé sur les 2 dossiers autorisés (`InvalidDriveFolderScopeError`), création/réutilisation en cache du sous-dossier `Archives` par banque, échappement sécurisé des apostrophes, renommage anti-homonyme `<basename>_copie_<md5.slice(0,8)>.pdf` et zéro suppression/corbeille Drive.
+- **Blocage anti-copie `(bank, md5Checksum)` & découplage SQL (`gemini-pipeline.ts`)** : toute copie re-déposée (même banque + même MD5, quel que soit son `driveFileId`) ou fichier déjà `committed` encore à la racine est détecté avant `pdfjs`/Gemini, compté en `filesSkippedUnchanged`, déplacé vers `Archives` sans créer d'enregistrement orphelin. En cas d'échec Drive (ex. HTTP `401`/`403`), les transactions restent `committed`, `archive_status` passe à `archive_failed` et la synchro suivante rattrape le déplacement.
+
+### API Delta Sync, UI `Synchro` & Exploitation (`apps/api`, `apps/web`, `PRODUCTION_DEPLOY.md`)
+- **`GET /api/sync/delta` & `SyncDrivePanel`** : exposition des 3 champs d'archivage dans `drive_sync_status.files`, affichage sobre (`Importé · Archivé sur Drive` ou alerte actionnable sur `archive_failed` demandant le rôle **Éditeur**), compatibilité Pixel 8 Portrait/Paysage et `320×568`.
+- **Déploiement (`docker-compose.yml`, `PRODUCTION_DEPLOY.md`)** : incrément coordonné vers `1.1.0-build.5` sans aucune modification du `.env` Portainer (seul le rôle **Éditeur** sur les 2 dossiers Drive est requis côté Google Drive).
+
+---
+
 ## [1.1.0-build.4] - 2026-11-30 — Lot 4 : Analytique Monarch, Projections « Et si… », Récurrents & Calendrier et Bilan IA Mensuel
 
 ### Socle partagé & Migration SQL additive (`0004_lot4_analytics_recurring_expand.sql`)

@@ -1,4 +1,4 @@
-# Guide de Mise en Production — ClairFlux (`v1.0.0-rc1`)
+# Guide de Mise en Production — ClairFlux (`v1.1.0-build.5`)
 
 Ce guide explique pas à pas comment mettre en service **ClairFlux** en production, compiler l'application mobile Android (`clairflux-release.apk`) et l'utiliser au quotidien en mode **Offline-First**.
 
@@ -13,7 +13,7 @@ Il s'adresse au Product Owner / exploitant de l'instance personnelle, avec des c
 
 - Un compte **Neon** (<https://neon.tech>) pour la base PostgreSQL Serverless.
 - Une clé API **Google Gemini** (`GEMINI_API_KEY`).
-- Un accès **Google Drive** en lecture seule (`drive.readonly`) limité aux **deux seuls dossiers autorisés** :
+- Un accès **Google Drive** limité aux **deux seuls dossiers autorisés**, avec le rôle **Éditeur** accordé au compte de service (`google_drive_credentials.json`) afin de créer le sous-dossier `Archives` et d'y déplacer les relevés importés :
   - **BoursoBank** : `1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h`
   - **Revolut** : `1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus`
 - **Node.js 22 LTS** et **npm** (pour pousser le schéma SQL et exécuter les vérifications locales).
@@ -65,22 +65,23 @@ Il s'adresse au Product Owner / exploitant de l'instance personnelle, avec des c
 
 3. Renseignez les clés d'ingestion côté serveur (`sync-worker` uniquement) :
    - **`GEMINI_API_KEY`** : votre clé Google AI Studio / Gemini. Elle n'est transmise qu'en en-tête HTTP `x-goog-api-key` depuis le conteneur isolé `sync-worker` et n'apparaît jamais dans l'application Web ni dans l'APK Android.
-   - **Credentials Google Drive (lecture seule stricte `drive.readonly`)** :
+   - **Credentials Google Drive (rôle Éditeur limité aux 2 dossiers autorisés — zéro modification du `.env` Portainer lors de la mise à jour)** :
      - Créez un dossier `./secrets/` (ou un chemin sécurisé hors Git) et déposez-y votre fichier JSON de credentials Google Drive (`./secrets/google_drive_credentials.json`).
+     - Dans Google Drive, partagez **uniquement** les deux dossiers autorisés ci-dessous avec l'adresse email du compte de service (`client_email` présent dans `google_drive_credentials.json`) en sélectionnant le rôle **Éditeur** (nécessaire pour créer automatiquement le sous-dossier `Archives` de chaque banque et y ranger les PDF importés sans jamais rien supprimer) :
+       - **BoursoBank** : `1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h`
+       - **Revolut** : `1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus`
+     - **Migration depuis une version antérieure (`<= v1.1.0-build.4`) sur Portainer** : aucune variable `.env` ni aucun secret n'est à ajouter ou modifier dans Portainer. Le worker utilise désormais le scope `https://www.googleapis.com/auth/drive` strictement verrouillé par code et contrainte SQL `CHECK` sur ces 2 dossiers. Si le compte de service est encore en *Lecteur*, vos relevés sont quand même importés en base, l'onglet **Synchro** affiche un avertissement explicite, et la synchronisation suivante rattrapera automatiquement le rangement dans `Archives` dès le passage en **Éditeur**.
      - Dans `.env`, vérifiez :
        - `GOOGLE_DRIVE_CREDENTIALS_HOST_PATH=./secrets/google_drive_credentials.json` (monté en lecture seule `:ro` dans `sync-worker`),
        - `GOOGLE_DRIVE_CREDENTIALS_PATH=/run/secrets/google_drive_credentials.json`,
-       - `GOOGLE_DRIVE_ACCESS_TOKEN=...` (jeton d'accès OAuth2 `drive.readonly`).
-     - **Périmètre verrouillé** : ne partagez avec ce compte/token **que** les deux dossiers autorisés :
-       - **BoursoBank** : `1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h`
-       - **Revolut** : `1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus`
-       *(Tout autre dossier Drive est bloqué au niveau applicatif et par contrainte SQL `CHECK` dans Neon).*
+       - `GOOGLE_DRIVE_ACCESS_TOKEN=...` *(optionnel si `google_drive_credentials.json` est utilisé ; laisser vide avec Portainer)*.
+     *(Tout autre dossier Drive est bloqué au niveau applicatif et par contrainte SQL `CHECK` dans Neon).*
 
 4. Renseignez la configuration Web, API et APK :
    - `CLAIRFLUX_WEB_PORT=8080` (ou le port exposé derrière votre reverse proxy HTTPS).
    - `CLAIRFLUX_WEB_ORIGIN=https://clairflux.votre-domaine.fr` (ou `http://localhost:8080` en réseau local/test) — utilisé par la garde CSRF fail-closed de l'API.
    - `VITE_API_BASE_URL=/api` pour le build Web Docker (ou l'URL HTTPS complète `https://clairflux.votre-domaine.fr/api` si l'APK pointe directement vers votre serveur).
-   - `VITE_APP_VERSION=1.0.0-rc1`.
+   - `VITE_APP_VERSION=1.1.0-build.5` (ou laisser la valeur par défaut de `docker-compose.yml`).
    - `APK_OUTPUT_PATH=/shared-apk/clairflux-release.apk`.
    - *(Optionnel pour signature Release Android)* : `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (sans ces variables, `scripts/build-apk.sh` produit un APK fonctionnel avec signature de développement/non signée pour usage personnel).
 
@@ -190,3 +191,4 @@ Les 64 caractères hexadécimaux doivent correspondre **à l'identique** avant d
 | `GET /readyz` renvoie `503` (`db: "error"`) | Base Neon inaccessible ou schéma non poussé | Tester la connectivité Neon et exécuter `npm --workspace apps/api run db:push`. |
 | `GET /api/apk/status` affiche `available: false` | Le conteneur `apk-builder` compile encore ou n'a pas été lancé | Consulter `docker compose logs apk-builder` ou vérifier le montage du volume `apk-artifacts:/shared-apk`. |
 | Erreur `403 CSRF_ORIGIN_MISMATCH` en Web | `CLAIRFLUX_WEB_ORIGIN` dans `.env` ne correspond pas exactement à l'URL du navigateur | Aligner `CLAIRFLUX_WEB_ORIGIN` (protocole + hôte + port exacts) et redémarrer `api`. |
+| `Importé en base, mais archivage Drive impossible` | Le compte de service Google Drive (`google_drive_credentials.json`) n'a encore que le rôle **Lecteur** | Passer le compte de service en rôle **Éditeur** sur les 2 dossiers BoursoBank & Revolut dans Google Drive (zéro modification `.env`), puis relancer **Synchroniser**. |
