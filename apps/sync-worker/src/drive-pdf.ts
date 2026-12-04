@@ -132,6 +132,18 @@ export interface GoogleDriveClientOptions {
   readonly timeoutMs?: number | undefined;
 }
 
+export interface ArchivePdfFileInput {
+  readonly driveFileId: string;
+  readonly driveFolderId: string;
+  readonly fileName: string;
+  readonly md5Checksum: string;
+}
+
+export interface ArchivePdfFileResult {
+  readonly archivesFolderId: string;
+  readonly archivedFileName: string;
+}
+
 export interface GoogleDriveClient {
   listFolderPdfFiles(folderId: string): Promise<readonly DiscoveredDrivePdf[]>;
   discoverAllAllowedPdfs(): Promise<readonly DiscoveredDrivePdf[]>;
@@ -139,10 +151,11 @@ export interface GoogleDriveClient {
     readonly driveFileId: string;
     readonly driveFolderId: string;
   }): Promise<Uint8Array>;
+  archivePdfFile(input: ArchivePdfFileInput): Promise<ArchivePdfFileResult>;
 }
 
 const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const GOOGLE_DRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 
 const ServiceAccountCredentialsSchema = z.object({
@@ -186,7 +199,7 @@ function signServiceAccountJwt(input: {
   const headerB64 = encodeBase64UrlJson({ alg: 'RS256', typ: 'JWT' });
   const claimB64 = encodeBase64UrlJson({
     iss: input.clientEmail,
-    scope: GOOGLE_DRIVE_READONLY_SCOPE,
+    scope: GOOGLE_DRIVE_SCOPE,
     aud: input.tokenUri,
     iat: input.issuedAtSec,
     exp: input.issuedAtSec + 3600,
@@ -374,11 +387,63 @@ function parseFileSizeBytes(rawSize: string | number | undefined): number {
   return parsed;
 }
 
+const DriveFolderItemSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  name: z.string().trim().min(1).max(255),
+});
+
+const DriveFolderLookupResponseSchema = z.object({
+  files: z.array(DriveFolderItemSchema).default([]),
+});
+
+const DriveFolderCreateResponseSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  name: z.string().trim().min(1).max(255).optional(),
+});
+
+/**
+ * Escapes backslashes and single quotes for Google Drive v3 `q` search expressions.
+ */
+export function escapeDriveQueryString(value: string): string {
+  return value.replace(/\\/gu, '\\\\').replace(/'/gu, "\\'");
+}
+
+/**
+ * Generates an unambiguous archive file name (`<basename>_copie_<md5.slice(0,8)>.pdf`)
+ * when a homonym already exists in the `Archives` folder.
+ */
+export function buildDuplicateArchiveFileName(fileName: string, md5Checksum: string): string {
+  const shortMd5 = md5Checksum.trim().toLowerCase().slice(0, 8);
+  const suffix = `_copie_${shortMd5}`;
+  if (fileName.toLowerCase().endsWith('.pdf')) {
+    const ext = fileName.slice(-4);
+    const base = fileName.slice(0, -4);
+    const maxBaseLength = Math.max(1, 255 - suffix.length - ext.length);
+    return `${base.slice(0, maxBaseLength)}${suffix}${ext}`;
+  }
+  const maxBaseLength = Math.max(1, 255 - suffix.length);
+  return `${fileName.slice(0, maxBaseLength)}${suffix}`;
+}
+
+function createArchiveHttpError(status: number, context: string): DriveDownloadError {
+  if (status === 401 || status === 403) {
+    return new DriveDownloadError(
+      `Archivage Google Drive refusé (HTTP ${status}) lors de ${context} : vérifiez que le compte de service dispose du rôle Éditeur sur le dossier Google Drive.`,
+      status,
+    );
+  }
+  return new DriveDownloadError(
+    `Échec Google Drive (HTTP ${status}) lors de ${context}.`,
+    status,
+  );
+}
+
 export function createGoogleDriveClient(
   options: GoogleDriveClientOptions,
 ): GoogleDriveClient {
   const fetchFn: FetchLike = options.fetchFn ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_DRIVE_TIMEOUT_MS;
+  const archivesFolderIdCache = new Map<AllowedDriveFolderId, string>();
 
   async function resolveToken(): Promise<string> {
     const token = (await options.getAccessToken()).trim();
@@ -540,10 +605,235 @@ export function createGoogleDriveClient(
     return new Uint8Array(buffer);
   }
 
+  async function ensureArchivesFolderId(
+    folderId: AllowedDriveFolderId,
+    token: string,
+  ): Promise<string> {
+    const cached = archivesFolderIdCache.get(folderId);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const searchUrl = new URL(`${GOOGLE_DRIVE_API_BASE}/files`);
+    searchUrl.searchParams.set(
+      'q',
+      `'${folderId}' in parents and name = 'Archives' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+    );
+    searchUrl.searchParams.set('fields', 'files(id, name)');
+    searchUrl.searchParams.set('pageSize', '10');
+    searchUrl.searchParams.set('supportsAllDrives', 'true');
+    searchUrl.searchParams.set('includeItemsFromAllDrives', 'true');
+
+    let searchResponse: Response;
+    try {
+      searchResponse = await fetchFn(searchUrl.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new DriveDownloadError(
+        `Erreur réseau Google Drive lors de la recherche du dossier Archives (${folderId}) : ${message}`,
+      );
+    }
+
+    if (!searchResponse.ok) {
+      throw createArchiveHttpError(searchResponse.status, 'la recherche du dossier Archives');
+    }
+
+    let searchJson: unknown;
+    try {
+      searchJson = await searchResponse.json();
+    } catch {
+      throw new DriveDownloadError(
+        `Réponse JSON invalide reçue de Google Drive lors de la recherche du dossier Archives (${folderId}).`,
+        searchResponse.status,
+      );
+    }
+
+    const parsedSearch = DriveFolderLookupResponseSchema.safeParse(searchJson);
+    if (!parsedSearch.success) {
+      throw new DriveDownloadError(
+        `Schéma Google Drive invalide lors de la recherche du dossier Archives (${folderId}).`,
+        searchResponse.status,
+      );
+    }
+
+    const existing = parsedSearch.data.files[0];
+    if (existing !== undefined) {
+      archivesFolderIdCache.set(folderId, existing.id);
+      return existing.id;
+    }
+
+    const createUrl = new URL(`${GOOGLE_DRIVE_API_BASE}/files`);
+    createUrl.searchParams.set('supportsAllDrives', 'true');
+    createUrl.searchParams.set('fields', 'id, name');
+
+    let createResponse: Response;
+    try {
+      createResponse = await fetchFn(createUrl.toString(), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'Archives',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: [folderId],
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new DriveDownloadError(
+        `Erreur réseau Google Drive lors de la création du dossier Archives (${folderId}) : ${message}`,
+      );
+    }
+
+    if (!createResponse.ok) {
+      throw createArchiveHttpError(createResponse.status, 'la création du dossier Archives');
+    }
+
+    let createJson: unknown;
+    try {
+      createJson = await createResponse.json();
+    } catch {
+      throw new DriveDownloadError(
+        `Réponse JSON invalide reçue de Google Drive lors de la création du dossier Archives (${folderId}).`,
+        createResponse.status,
+      );
+    }
+
+    const parsedCreate = DriveFolderCreateResponseSchema.safeParse(createJson);
+    if (!parsedCreate.success) {
+      throw new DriveDownloadError(
+        `Schéma Google Drive invalide lors de la création du dossier Archives (${folderId}).`,
+        createResponse.status,
+      );
+    }
+
+    archivesFolderIdCache.set(folderId, parsedCreate.data.id);
+    return parsedCreate.data.id;
+  }
+
+  async function archivePdfFile(input: ArchivePdfFileInput): Promise<ArchivePdfFileResult> {
+    const scope = assertAllowedDriveFolderId(input.driveFolderId);
+    const driveFileId = parseDriveFileId(input.driveFileId);
+    const token = await resolveToken();
+    const archivesFolderId = await ensureArchivesFolderId(scope.folderId, token);
+
+    const escapedName = escapeDriveQueryString(input.fileName);
+    const homonymUrl = new URL(`${GOOGLE_DRIVE_API_BASE}/files`);
+    homonymUrl.searchParams.set(
+      'q',
+      `'${archivesFolderId}' in parents and name = '${escapedName}' and trashed = false`,
+    );
+    homonymUrl.searchParams.set('fields', 'files(id, name)');
+    homonymUrl.searchParams.set('pageSize', '10');
+    homonymUrl.searchParams.set('supportsAllDrives', 'true');
+    homonymUrl.searchParams.set('includeItemsFromAllDrives', 'true');
+
+    let homonymResponse: Response;
+    try {
+      homonymResponse = await fetchFn(homonymUrl.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new DriveDownloadError(
+        `Erreur réseau Google Drive lors du contrôle d'homonyme dans Archives : ${message}`,
+      );
+    }
+
+    if (!homonymResponse.ok) {
+      throw createArchiveHttpError(
+        homonymResponse.status,
+        'la vérification des homonymes dans Archives',
+      );
+    }
+
+    let homonymJson: unknown;
+    try {
+      homonymJson = await homonymResponse.json();
+    } catch {
+      throw new DriveDownloadError(
+        'Réponse JSON invalide reçue de Google Drive lors du contrôle d’homonyme dans Archives.',
+        homonymResponse.status,
+      );
+    }
+
+    const parsedHomonyms = DriveFolderLookupResponseSchema.safeParse(homonymJson);
+    if (!parsedHomonyms.success) {
+      throw new DriveDownloadError(
+        'Schéma Google Drive invalide lors du contrôle d’homonyme dans Archives.',
+        homonymResponse.status,
+      );
+    }
+
+    const hasThirdPartyHomonym = parsedHomonyms.data.files.some(
+      (item) => item.id !== driveFileId,
+    );
+    const archivedFileName = hasThirdPartyHomonym
+      ? buildDuplicateArchiveFileName(input.fileName, input.md5Checksum)
+      : input.fileName;
+    const needsRename = archivedFileName !== input.fileName;
+
+    const patchUrl = new URL(
+      `${GOOGLE_DRIVE_API_BASE}/files/${encodeURIComponent(driveFileId)}`,
+    );
+    patchUrl.searchParams.set('addParents', archivesFolderId);
+    patchUrl.searchParams.set('removeParents', scope.folderId);
+    patchUrl.searchParams.set('supportsAllDrives', 'true');
+    patchUrl.searchParams.set('fields', 'id, name');
+
+    let patchResponse: Response;
+    try {
+      patchResponse = await fetchFn(patchUrl.toString(), {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+          ...(needsRename ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(needsRename ? { body: JSON.stringify({ name: archivedFileName }) } : {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new DriveDownloadError(
+        `Erreur réseau Google Drive lors du déplacement de ${input.fileName} vers Archives : ${message}`,
+      );
+    }
+
+    if (!patchResponse.ok) {
+      throw createArchiveHttpError(
+        patchResponse.status,
+        `le déplacement de ${input.fileName} vers Archives`,
+      );
+    }
+
+    return {
+      archivesFolderId,
+      archivedFileName,
+    };
+  }
+
   return {
     listFolderPdfFiles,
     discoverAllAllowedPdfs,
     downloadPdfFile,
+    archivePdfFile,
   };
 }
 

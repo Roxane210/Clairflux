@@ -5,6 +5,7 @@ import { Pool, neon } from '@neondatabase/serverless';
 import {
   AccountTypeSchema,
   AiTriggerSourceSchema,
+  ArchiveStatusSchema,
   BankSchema,
   CLAIRFLUX_BUILD_VERSION,
   CentsSchema,
@@ -23,6 +24,7 @@ import {
   type AccountType,
   type AiTriggerSource,
   type AllowedDriveFolderId,
+  type ArchiveStatus,
   type Bank,
   type Cents,
   type CheckpointErrorCode,
@@ -1792,6 +1794,12 @@ export const driveFilesTable = pgTable('drive_files', {
   isMissingOnDrive: boolean('is_missing_on_drive').notNull().default(false),
   lastSeenInRunId: uuid('last_seen_in_run_id').notNull(),
   firstCommittedAt: timestamp('first_committed_at', { withTimezone: true, mode: 'date' }),
+  archiveStatus: varchar('archive_status', { length: 24 })
+    .$type<ArchiveStatus>()
+    .notNull()
+    .default('pending'),
+  archiveErrorMessage: text('archive_error_message'),
+  archivedAt: timestamp('archived_at', { withTimezone: true, mode: 'date' }),
   revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
   createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
@@ -1898,7 +1906,16 @@ export interface ResolvedTransactionFx {
   readonly fxSource: FxSource;
 }
 
+export interface CommittedDuplicateFileRecord {
+  readonly driveFileRecordId: string;
+  readonly checkpointId: string;
+  readonly driveFileId: string;
+  readonly fileName: string;
+  readonly archiveStatus: ArchiveStatus;
+}
+
 export interface CheckpointStore extends FxRateStore {
+  ensureArchiveSchema?(): Promise<void>;
   ensureRun(runId?: string): Promise<{ readonly runId: string }>;
   reconcileOrphanedRuns?(reason: string): Promise<number>;
   finalizeRun(input: {
@@ -1910,6 +1927,10 @@ export interface CheckpointStore extends FxRateStore {
     readonly filesFailed: number;
     readonly errorSummary: string | null;
   }): Promise<void>;
+  findCommittedDuplicateByMd5(input: {
+    readonly bank: Bank;
+    readonly md5Checksum: string;
+  }): Promise<CommittedDuplicateFileRecord | null>;
   upsertDriveFileAndLoadCheckpoint(input: {
     readonly runId: string;
     readonly file: DiscoveredDrivePdf;
@@ -1917,6 +1938,15 @@ export interface CheckpointStore extends FxRateStore {
   markFileSkipped(input: {
     readonly checkpointId: string;
     readonly runId: string;
+  }): Promise<void>;
+  markFileArchived(input: {
+    readonly driveFileRecordId: string;
+    readonly archivesFolderId: string;
+    readonly archivedFileName: string;
+  }): Promise<void>;
+  markFileArchiveFailed(input: {
+    readonly driveFileRecordId: string;
+    readonly message: string;
   }): Promise<void>;
   markFileExtracting(input: {
     readonly checkpointId: string;
@@ -1990,6 +2020,35 @@ export class NeonCheckpointStore implements CheckpointStore {
 
   public async close(): Promise<void> {
     await this.pool.end();
+  }
+
+  public async ensureArchiveSchema(): Promise<void> {
+    const statements: readonly string[] = [
+      `ALTER TABLE drive_files
+        ADD COLUMN IF NOT EXISTS archive_status varchar(24) NOT NULL DEFAULT 'pending',
+        ADD COLUMN IF NOT EXISTS archive_error_message text,
+        ADD COLUMN IF NOT EXISTS archived_at timestamptz;`,
+      `DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_drive_files_archive_status_enum'
+        ) THEN
+          ALTER TABLE drive_files
+            ADD CONSTRAINT chk_drive_files_archive_status_enum
+            CHECK (archive_status IN ('pending', 'archived', 'archive_failed'));
+        END IF;
+      END $$;`,
+      `CREATE INDEX IF NOT EXISTS idx_drive_files_bank_md5
+        ON drive_files (bank, md5_checksum);`,
+      `CREATE INDEX IF NOT EXISTS idx_drive_files_archive_status
+        ON drive_files (archive_status)
+        WHERE archive_status <> 'archived';`,
+    ];
+    await this.poolDb.transaction(async (tx) => {
+      for (const stmt of statements) {
+        await tx.execute(sql.raw(stmt));
+      }
+    });
   }
 
   public async ensureRun(runId?: string): Promise<{ readonly runId: string }> {
@@ -2159,6 +2218,49 @@ export class NeonCheckpointStore implements CheckpointStore {
       .onConflictDoNothing();
   }
 
+  public async findCommittedDuplicateByMd5(input: {
+    readonly bank: Bank;
+    readonly md5Checksum: string;
+  }): Promise<CommittedDuplicateFileRecord | null> {
+    const normalizedMd5 = input.md5Checksum.trim().toLowerCase();
+    const rows = await this.httpDb
+      .select({
+        driveFileRecordId: driveFilesTable.id,
+        checkpointId: pdfIngestionCheckpointsTable.id,
+        driveFileId: driveFilesTable.driveFileId,
+        fileName: driveFilesTable.fileName,
+        archiveStatus: driveFilesTable.archiveStatus,
+      })
+      .from(driveFilesTable)
+      .innerJoin(
+        pdfIngestionCheckpointsTable,
+        eq(pdfIngestionCheckpointsTable.driveFileRecordId, driveFilesTable.id),
+      )
+      .where(
+        and(
+          eq(driveFilesTable.bank, input.bank),
+          sql`lower(${driveFilesTable.md5Checksum}) = ${normalizedMd5}`,
+          eq(pdfIngestionCheckpointsTable.status, 'committed'),
+        ),
+      )
+      .orderBy(desc(pdfIngestionCheckpointsTable.committedAt))
+      .limit(1);
+
+    const row = rows[0];
+    if (row === undefined) {
+      return null;
+    }
+
+    const parsedArchive = ArchiveStatusSchema.safeParse(row.archiveStatus);
+    return {
+      driveFileRecordId: row.driveFileRecordId,
+      checkpointId: row.checkpointId,
+      driveFileId: row.driveFileId,
+      fileName: row.fileName,
+      archiveStatus: parsedArchive.success ? parsedArchive.data : 'pending',
+    };
+  }
+
   public async upsertDriveFileAndLoadCheckpoint(input: {
     readonly runId: string;
     readonly file: DiscoveredDrivePdf;
@@ -2247,6 +2349,41 @@ export class NeonCheckpointStore implements CheckpointStore {
         updatedAt: new Date(),
       })
       .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId));
+  }
+
+  public async markFileArchived(input: {
+    readonly driveFileRecordId: string;
+    readonly archivesFolderId: string;
+    readonly archivedFileName: string;
+  }): Promise<void> {
+    const now = new Date();
+    await this.httpDb
+      .update(driveFilesTable)
+      .set({
+        archiveStatus: 'archived',
+        archiveErrorMessage: null,
+        archivedAt: now,
+        revision: sql`nextval('sync_revision_seq')`,
+        updatedAt: now,
+      })
+      .where(eq(driveFilesTable.id, input.driveFileRecordId));
+  }
+
+  public async markFileArchiveFailed(input: {
+    readonly driveFileRecordId: string;
+    readonly message: string;
+  }): Promise<void> {
+    const now = new Date();
+    const safeMessage = input.message.trim().slice(0, 1000) || 'Erreur archivage Google Drive.';
+    await this.httpDb
+      .update(driveFilesTable)
+      .set({
+        archiveStatus: 'archive_failed',
+        archiveErrorMessage: safeMessage,
+        revision: sql`nextval('sync_revision_seq')`,
+        updatedAt: now,
+      })
+      .where(eq(driveFilesTable.id, input.driveFileRecordId));
   }
 
   public async markFileExtracting(input: {
@@ -2643,6 +2780,8 @@ export interface SyncRunFileResult {
   readonly dedupSkippedTxCount: number;
   readonly errorCode: CheckpointErrorCode | null;
   readonly errorMessage: string | null;
+  readonly archiveStatus?: ArchiveStatus | undefined;
+  readonly archiveErrorMessage?: string | null | undefined;
 }
 
 export interface SyncRunResult {
@@ -2748,6 +2887,49 @@ export async function runIngestionPipeline(
   let filesFailed = 0;
   const fileResults: SyncRunFileResult[] = [];
 
+  const attemptDriveArchive = async (input: {
+    readonly file: DiscoveredDrivePdf;
+    readonly driveFileRecordId: string;
+  }): Promise<{ readonly archiveStatus: ArchiveStatus; readonly archiveErrorMessage: string | null }> => {
+    try {
+      const archived = await deps.driveClient.archivePdfFile({
+        driveFileId: input.file.driveFileId,
+        driveFolderId: input.file.driveFolderId,
+        fileName: input.file.fileName,
+        md5Checksum: input.file.md5Checksum,
+      });
+      await deps.checkpointStore.markFileArchived({
+        driveFileRecordId: input.driveFileRecordId,
+        archivesFolderId: archived.archivesFolderId,
+        archivedFileName: archived.archivedFileName,
+      });
+      console.info(
+        `[sync-worker] Fichier archivé dans Drive/Archives: [${input.file.bank}] ${archived.archivedFileName}`,
+      );
+      return { archiveStatus: 'archived', archiveErrorMessage: null };
+    } catch (archiveErr) {
+      const message =
+        archiveErr instanceof Error
+          ? archiveErr.message
+          : 'Archivage Google Drive impossible — vérifiez le droit Éditeur sur Google Drive.';
+      console.warn(
+        `[sync-worker] Échec archivage Drive (transactions conservées committed) pour ${input.file.fileName} : ${message}`,
+      );
+      try {
+        await deps.checkpointStore.markFileArchiveFailed({
+          driveFileRecordId: input.driveFileRecordId,
+          message,
+        });
+      } catch (persistErr) {
+        console.error(
+          `[sync-worker] Impossible d'enregistrer archive_failed pour ${input.file.fileName}:`,
+          persistErr,
+        );
+      }
+      return { archiveStatus: 'archive_failed', archiveErrorMessage: message };
+    }
+  };
+
   try {
     console.info(
       `[sync-worker] v${CLAIRFLUX_BUILD_VERSION} démarrage découverte Google Drive (run=${runId}).`,
@@ -2766,6 +2948,44 @@ export async function runIngestionPipeline(
     for (const file of filesToProcess) {
       assertAllowedDriveFolderId(file.driveFolderId);
 
+      const committedMatch = await deps.checkpointStore.findCommittedDuplicateByMd5({
+        bank: file.bank,
+        md5Checksum: file.md5Checksum,
+      });
+
+      if (committedMatch !== null) {
+        if (committedMatch.driveFileId === file.driveFileId) {
+          await deps.checkpointStore.upsertDriveFileAndLoadCheckpoint({
+            runId,
+            file,
+          });
+        }
+        await deps.checkpointStore.markFileSkipped({
+          checkpointId: committedMatch.checkpointId,
+          runId,
+        });
+        filesSkippedUnchanged += 1;
+        console.info(
+          `[sync-worker] Fichier déjà importé (${committedMatch.driveFileId === file.driveFileId ? 'rattrapage Archives' : 'copie MD5 bloquée avant Gemini'}): [${file.bank}] ${file.fileName}`,
+        );
+        const archiveOutcome = await attemptDriveArchive({
+          file,
+          driveFileRecordId: committedMatch.driveFileRecordId,
+        });
+        fileResults.push({
+          driveFileId: file.driveFileId,
+          fileName: file.fileName,
+          status: 'skipped',
+          insertedTxCount: 0,
+          dedupSkippedTxCount: 0,
+          errorCode: null,
+          errorMessage: null,
+          archiveStatus: archiveOutcome.archiveStatus,
+          archiveErrorMessage: archiveOutcome.archiveErrorMessage,
+        });
+        continue;
+      }
+
       const checkpoint =
         await deps.checkpointStore.upsertDriveFileAndLoadCheckpoint({
           runId,
@@ -2779,6 +2999,10 @@ export async function runIngestionPipeline(
         });
         filesSkippedUnchanged += 1;
         console.info(`[sync-worker] Fichier inchangé ignoré: [${file.bank}] ${file.fileName}`);
+        const archiveOutcome = await attemptDriveArchive({
+          file,
+          driveFileRecordId: checkpoint.driveFileRecordId,
+        });
         fileResults.push({
           driveFileId: file.driveFileId,
           fileName: file.fileName,
@@ -2787,10 +3011,13 @@ export async function runIngestionPipeline(
           dedupSkippedTxCount: 0,
           errorCode: null,
           errorMessage: null,
+          archiveStatus: archiveOutcome.archiveStatus,
+          archiveErrorMessage: archiveOutcome.archiveErrorMessage,
         });
         continue;
       }
 
+      let commitOutcome: FileCommitOutcome | null = null;
       try {
         let statementToCommit: GeminiStatementExtraction;
 
@@ -2905,7 +3132,7 @@ export async function runIngestionPipeline(
           deps.fxRateService,
         );
 
-        const commitOutcome = await deps.checkpointStore.commitParsedStatement({
+        commitOutcome = await deps.checkpointStore.commitParsedStatement({
           checkpointId: checkpoint.checkpointId,
           driveFileRecordId: checkpoint.driveFileRecordId,
           bank: file.bank,
@@ -2917,15 +3144,6 @@ export async function runIngestionPipeline(
         console.info(
           `[sync-worker] Fichier importé (${file.fileName}): ${commitOutcome.insertedTxCount} ajoutée(s), ${commitOutcome.dedupSkippedTxCount} doublon(s) ignoré(s).`,
         );
-        fileResults.push({
-          driveFileId: file.driveFileId,
-          fileName: file.fileName,
-          status: 'committed',
-          insertedTxCount: commitOutcome.insertedTxCount,
-          dedupSkippedTxCount: commitOutcome.dedupSkippedTxCount,
-          errorCode: null,
-          errorMessage: null,
-        });
       } catch (err) {
         const mapped = mapUnknownToCheckpointError(err);
         console.error(
@@ -2946,6 +3164,24 @@ export async function runIngestionPipeline(
           dedupSkippedTxCount: 0,
           errorCode: mapped.code,
           errorMessage: mapped.message,
+        });
+      }
+
+      if (commitOutcome !== null) {
+        const archiveOutcome = await attemptDriveArchive({
+          file,
+          driveFileRecordId: checkpoint.driveFileRecordId,
+        });
+        fileResults.push({
+          driveFileId: file.driveFileId,
+          fileName: file.fileName,
+          status: 'committed',
+          insertedTxCount: commitOutcome.insertedTxCount,
+          dedupSkippedTxCount: commitOutcome.dedupSkippedTxCount,
+          errorCode: null,
+          errorMessage: null,
+          archiveStatus: archiveOutcome.archiveStatus,
+          archiveErrorMessage: archiveOutcome.archiveErrorMessage,
         });
       }
     }
@@ -3616,6 +3852,11 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
 
   const startupReconcilePromise = Promise.all([
     store
+      .ensureArchiveSchema()
+      .catch((err: unknown) => {
+        console.error('[sync-worker] Échec vérification schéma archive drive_files:', err);
+      }),
+    store
       .reconcileOrphanedRuns('Synchronisation interrompue (redémarrage du service sync-worker).')
       .catch((err: unknown) => {
         console.error('[sync-worker] Échec réconciliation des runs Drive orphelins au démarrage:', err);
@@ -3629,7 +3870,7 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
         console.error('[sync-worker] Échec réconciliation des runs IA orphelins au démarrage:', err);
         return 0;
       }),
-  ]).then(([driveCount, aiCount]) => {
+  ]).then(([, driveCount, aiCount]) => {
     console.info(
       `[sync-worker] v${CLAIRFLUX_BUILD_VERSION} prêt sur le port ${env.PORT} (${driveCount} run(s) Drive et ${aiCount} run(s) IA orphelin(s) réconcilié(s)).`,
     );

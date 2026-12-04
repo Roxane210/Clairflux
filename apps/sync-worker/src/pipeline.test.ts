@@ -5,6 +5,7 @@ import {
   parseDriveFileId,
   toCents,
   toFxRateMicro,
+  type ArchiveStatus,
   type Bank,
   type CheckpointErrorCode,
   type CheckpointStatus,
@@ -16,10 +17,13 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import {
   DriveDownloadError,
+  GOOGLE_DRIVE_SCOPE,
   InvalidDriveFolderScopeError,
   assertAllowedDriveFolderId,
+  buildDuplicateArchiveFileName,
   createDriveAccessTokenProvider,
   createGoogleDriveClient,
+  escapeDriveQueryString,
   extractPdfPagesInSubprocess,
   extractPdfPagesWithPdfjs,
   inferAccountMetadata,
@@ -53,6 +57,7 @@ import {
   type CheckpointPayloadEnvelope,
   type CheckpointStateRecord,
   type CheckpointStore,
+  type CommittedDuplicateFileRecord,
   type FileCommitOutcome,
   type FxRateLookupHit,
   type GeminiModelClient,
@@ -114,6 +119,19 @@ class InMemoryNeonCheckpointStore implements CheckpointStore {
     }
   >();
   public readonly driveFilesByComposite = new Map<string, string>();
+  public readonly driveFilesById = new Map<
+    string,
+    {
+      readonly id: string;
+      readonly driveFileId: string;
+      readonly bank: Bank;
+      fileName: string;
+      readonly md5Checksum: string;
+      archiveStatus: ArchiveStatus;
+      archiveErrorMessage: string | null;
+      archivedAt: Date | null;
+    }
+  >();
   public readonly checkpointsByDriveFileRecordId = new Map<string, StoredCheckpointRow>();
   public readonly checkpointsById = new Map<string, StoredCheckpointRow>();
   public readonly accountsByIdentity = new Map<
@@ -240,6 +258,28 @@ class InMemoryNeonCheckpointStore implements CheckpointStore {
     }
   }
 
+  public async findCommittedDuplicateByMd5(input: {
+    readonly bank: Bank;
+    readonly md5Checksum: string;
+  }): Promise<CommittedDuplicateFileRecord | null> {
+    const normalizedMd5 = input.md5Checksum.trim().toLowerCase();
+    for (const file of this.driveFilesById.values()) {
+      if (file.bank === input.bank && file.md5Checksum.toLowerCase() === normalizedMd5) {
+        const cp = this.checkpointsByDriveFileRecordId.get(file.id);
+        if (cp !== undefined && cp.status === 'committed') {
+          return {
+            driveFileRecordId: file.id,
+            checkpointId: cp.checkpointId,
+            driveFileId: file.driveFileId,
+            fileName: file.fileName,
+            archiveStatus: file.archiveStatus,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   public async upsertDriveFileAndLoadCheckpoint(input: {
     readonly runId: string;
     readonly file: DiscoveredDrivePdf;
@@ -249,6 +289,21 @@ class InMemoryNeonCheckpointStore implements CheckpointStore {
     if (recordId === undefined) {
       recordId = randomUUID();
       this.driveFilesByComposite.set(composite, recordId);
+      this.driveFilesById.set(recordId, {
+        id: recordId,
+        driveFileId: input.file.driveFileId,
+        bank: input.file.bank,
+        fileName: input.file.fileName,
+        md5Checksum: input.file.md5Checksum.toLowerCase(),
+        archiveStatus: 'pending',
+        archiveErrorMessage: null,
+        archivedAt: null,
+      });
+    } else {
+      const existingFile = this.driveFilesById.get(recordId);
+      if (existingFile !== undefined) {
+        existingFile.fileName = input.file.fileName;
+      }
     }
 
     let cp = this.checkpointsByDriveFileRecordId.get(recordId);
@@ -291,6 +346,30 @@ class InMemoryNeonCheckpointStore implements CheckpointStore {
     const cp = this.checkpointsById.get(input.checkpointId);
     if (cp !== undefined) {
       cp.lastRunId = input.runId;
+    }
+  }
+
+  public async markFileArchived(input: {
+    readonly driveFileRecordId: string;
+    readonly archivesFolderId: string;
+    readonly archivedFileName: string;
+  }): Promise<void> {
+    const file = this.driveFilesById.get(input.driveFileRecordId);
+    if (file !== undefined) {
+      file.archiveStatus = 'archived';
+      file.archiveErrorMessage = null;
+      file.archivedAt = new Date();
+    }
+  }
+
+  public async markFileArchiveFailed(input: {
+    readonly driveFileRecordId: string;
+    readonly message: string;
+  }): Promise<void> {
+    const file = this.driveFilesById.get(input.driveFileRecordId);
+    if (file !== undefined) {
+      file.archiveStatus = 'archive_failed';
+      file.archiveErrorMessage = input.message;
     }
   }
 
@@ -1073,6 +1152,10 @@ describe('Checkpoint SQL persistence & exact resume without loss or duplicates',
       downloadPdfFile: vi.fn(async ({ driveFileId }: { driveFileId: string }) =>
         driveFileId === 'file-bourso-nov' ? boursoPdfBytes : revolutPdfBytes,
       ),
+      archivePdfFile: vi.fn(async (input: { readonly fileName: string }) => ({
+        archivesFolderId: 'archives-folder-id',
+        archivedFileName: input.fileName,
+      })),
     };
 
     // Revolut PDF has 5 pages -> 2 batches (maxPagesPerBatch=4 in pipeline)
@@ -1450,6 +1533,10 @@ describe('Worker internal HTTP server & INTERNAL_WORKER_TOKEN auth', () => {
         );
       }),
       downloadPdfFile: vi.fn(async () => new Uint8Array()),
+      archivePdfFile: vi.fn(async (input) => ({
+        archivesFolderId: 'archives-folder-id',
+        archivedFileName: input.fileName,
+      })),
     };
 
     const geminiClient: GeminiModelClient = {
@@ -1534,7 +1621,16 @@ describe('Worker internal HTTP server & INTERNAL_WORKER_TOKEN auth', () => {
       fetchFn: async (input, init) => {
         tokenCalls += 1;
         expect(String(input)).toBe('https://oauth2.googleapis.com/token');
-        expect(String(init?.body)).toContain('grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer');
+        const bodyStr = String(init?.body ?? '');
+        expect(bodyStr).toContain('grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer');
+        const params = new URLSearchParams(bodyStr);
+        const assertion = params.get('assertion') ?? '';
+        const claimSegment = assertion.split('.')[1] ?? '';
+        const decodedClaim = JSON.parse(
+          Buffer.from(claimSegment, 'base64url').toString('utf8'),
+        ) as { scope?: string };
+        expect(decodedClaim.scope).toBe(GOOGLE_DRIVE_SCOPE);
+        expect(decodedClaim.scope).toBe('https://www.googleapis.com/auth/drive');
         return new Response(JSON.stringify({ access_token: 'sa-access-token', expires_in: 3600 }), {
           status: 200,
         });
@@ -1703,6 +1799,10 @@ describe('Worker internal HTTP server & INTERNAL_WORKER_TOKEN auth', () => {
         },
       ]),
       downloadPdfFile: vi.fn(async () => rawPdfBytes),
+      archivePdfFile: vi.fn(async (input) => ({
+        archivesFolderId: 'archives-bourso-id',
+        archivedFileName: input.fileName,
+      })),
     };
 
     const requestsSeen: Array<{ readonly pdfInlineBase64?: string | undefined; readonly prompt: string }> = [];
@@ -2097,5 +2197,425 @@ describe('Worker internal HTTP server & INTERNAL_WORKER_TOKEN auth', () => {
     ]);
     expect(merged.accounts).toHaveLength(2);
     expect(merged.transactions).toHaveLength(1);
+  });
+});
+
+describe('Drive Archives, anti-homonym renaming & MD5 copy blocking', () => {
+  it('crée le dossier Archives si absent, le met en cache mémoire et le réutilise sans doublon', async () => {
+    const requests: Array<{ readonly method: string; readonly url: string; readonly body?: string }> = [];
+    let archivesCreatedCount = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      requests.push({
+        method,
+        url: urlStr,
+        ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      });
+
+      const url = new URL(urlStr);
+      const q = url.searchParams.get('q') ?? '';
+
+      if (method === 'GET' && q.includes("name = 'Archives'")) {
+        // BoursoBank doesn't have Archives yet; Revolut already has it
+        if (q.includes(ALLOWED_DRIVE_FOLDERS.boursobank)) {
+          return new Response(JSON.stringify({ files: [] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ files: [{ id: 'existing-revolut-archives', name: 'Archives' }] }),
+          { status: 200 },
+        );
+      }
+
+      if (method === 'POST' && url.pathname.endsWith('/drive/v3/files')) {
+        archivesCreatedCount += 1;
+        return new Response(
+          JSON.stringify({ id: 'created-bourso-archives', name: 'Archives' }),
+          { status: 200 },
+        );
+      }
+
+      if (method === 'GET' && q.includes('in parents')) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+
+      if (method === 'PATCH') {
+        return new Response(JSON.stringify({ id: 'file-ok', name: 'ok.pdf' }), { status: 200 });
+      }
+
+      return new Response('unexpected', { status: 500 });
+    });
+
+    const client = createGoogleDriveClient({
+      getAccessToken: () => 'drive-token',
+      fetchFn: fetchMock,
+    });
+
+    const firstBourso = await client.archivePdfFile({
+      driveFileId: 'pdf-bourso-1',
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.boursobank,
+      fileName: 'Bourso_1.pdf',
+      md5Checksum: '11223344556677889900aabbccddeeff',
+    });
+    expect(firstBourso).toEqual({
+      archivesFolderId: 'created-bourso-archives',
+      archivedFileName: 'Bourso_1.pdf',
+    });
+    expect(archivesCreatedCount).toBe(1);
+
+    // Second file in BoursoBank reuses memory-cached Archives ID (no extra search or POST)
+    const secondBourso = await client.archivePdfFile({
+      driveFileId: 'pdf-bourso-2',
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.boursobank,
+      fileName: 'Bourso_2.pdf',
+      md5Checksum: 'ffeeddccbbaa00998877665544332211',
+    });
+    expect(secondBourso.archivesFolderId).toBe('created-bourso-archives');
+    expect(archivesCreatedCount).toBe(1);
+
+    // Revolut reuses existing Archives folder without POST
+    const rev = await client.archivePdfFile({
+      driveFileId: 'pdf-rev-1',
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.revolut,
+      fileName: 'Revolut_1.pdf',
+      md5Checksum: 'abcdef1234567890abcdef1234567890',
+    });
+    expect(rev.archivesFolderId).toBe('existing-revolut-archives');
+    expect(archivesCreatedCount).toBe(1);
+    expect(requests.some((r) => r.method === 'DELETE')).toBe(false);
+  });
+
+  it('bloque immédiatement archivePdfFile hors des 2 dossiers autorisés avec InvalidDriveFolderScopeError', async () => {
+    const fetchSpy = vi.fn<typeof fetch>();
+    const client = createGoogleDriveClient({
+      getAccessToken: () => 'drive-token',
+      fetchFn: fetchSpy,
+    });
+
+    await expect(
+      client.archivePdfFile({
+        driveFileId: 'file-outside',
+        driveFolderId: 'unauthorized-folder-id',
+        fileName: 'Secret.pdf',
+        md5Checksum: '00112233445566778899aabbccddeeff',
+      }),
+    ).rejects.toThrowError(InvalidDriveFolderScopeError);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("échappe les apostrophes dans les requêtes Drive et renomme tout homonyme tiers en <basename>_copie_<md5>.pdf", async () => {
+    expect(escapeDriveQueryString("Releve_d'octobre\\2026.pdf")).toBe("Releve_d\\'octobre\\\\2026.pdf");
+    expect(buildDuplicateArchiveFileName("Releve_d'octobre.pdf", 'A1B2C3D4E5F600112233445566778899')).toBe(
+      "Releve_d'octobre_copie_a1b2c3d4.pdf",
+    );
+
+    const seenQueries: string[] = [];
+    let patchBodySent: string | undefined;
+    let patchUrlSent = '';
+
+    const client = createGoogleDriveClient({
+      getAccessToken: () => 'drive-token',
+      fetchFn: async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        const url = new URL(urlStr);
+        const method = init?.method ?? 'GET';
+        const q = url.searchParams.get('q');
+        if (q !== null) {
+          seenQueries.push(q);
+        }
+
+        if (method === 'GET' && q?.includes("name = 'Archives'")) {
+          return new Response(
+            JSON.stringify({ files: [{ id: 'archives-id', name: 'Archives' }] }),
+            { status: 200 },
+          );
+        }
+
+        if (method === 'GET' && q?.includes("'archives-id' in parents")) {
+          // Existing third-party homonym in Archives (id !== incoming driveFileId)
+          return new Response(
+            JSON.stringify({
+              files: [{ id: 'existing-original-id', name: "Releve_d'octobre.pdf" }],
+            }),
+            { status: 200 },
+          );
+        }
+
+        if (method === 'PATCH') {
+          patchUrlSent = urlStr;
+          patchBodySent = typeof init?.body === 'string' ? init.body : undefined;
+          return new Response(
+            JSON.stringify({
+              id: 'incoming-copy-id',
+              name: "Releve_d'octobre_copie_a1b2c3d4.pdf",
+            }),
+            { status: 200 },
+          );
+        }
+
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+
+    const result = await client.archivePdfFile({
+      driveFileId: 'incoming-copy-id',
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.boursobank,
+      fileName: "Releve_d'octobre.pdf",
+      md5Checksum: 'A1B2C3D4E5F600112233445566778899',
+    });
+
+    expect(result).toEqual({
+      archivesFolderId: 'archives-id',
+      archivedFileName: "Releve_d'octobre_copie_a1b2c3d4.pdf",
+    });
+    expect(seenQueries.some((q) => q.includes("Releve_d\\'octobre.pdf"))).toBe(true);
+    expect(patchUrlSent).toContain('addParents=archives-id');
+    expect(patchUrlSent).toContain(`removeParents=${ALLOWED_DRIVE_FOLDERS.boursobank}`);
+    expect(patchBodySent).toBe(
+      JSON.stringify({ name: "Releve_d'octobre_copie_a1b2c3d4.pdf" }),
+    );
+  });
+
+  it('rattrape un fichier déjà committed à la racine et bloque une copie re-déposée (même banque + MD5) sans appel Gemini ni orphelin', async () => {
+    const store = new InMemoryNeonCheckpointStore();
+    const fxRateService = createFxRateService({ store });
+    const sharedMd5 = createHash('md5').update('shared-statement-bytes').digest('hex');
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+
+    const originalFile: DiscoveredDrivePdf = {
+      driveFileId: parseDriveFileId('drive-orig-1'),
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.boursobank,
+      bank: 'boursobank',
+      fileName: 'Bourso_2026_09.pdf',
+      md5Checksum: sharedMd5,
+      fileSizeBytes: pdfBytes.byteLength,
+      driveModifiedTime: new Date('2026-10-01T10:00:00.000Z'),
+    };
+
+    // Simulate legacy committed record still sitting at root (archiveStatus = 'pending')
+    const legacyCp = await store.upsertDriveFileAndLoadCheckpoint({
+      runId: '11111111-1111-4111-8111-111111111111',
+      file: originalFile,
+    });
+    await store.commitParsedStatement({
+      checkpointId: legacyCp.checkpointId,
+      driveFileRecordId: legacyCp.driveFileRecordId,
+      bank: 'boursobank',
+      statement: {
+        statement_period_start: '2026-09-01',
+        statement_period_end: '2026-09-30',
+        accounts: [
+          {
+            detected_name: 'Compte Bourso',
+            external_ref_masked: '****4821',
+            account_type: 'courant',
+            currency: 'EUR',
+            closing_balance_cents: toCents(120000),
+          },
+        ],
+        transactions: [
+          {
+            account_ref_masked: '****4821',
+            currency: 'EUR',
+            booking_date: '2026-09-10',
+            raw_label: 'CB BOULANGERIE',
+            clean_label: 'Boulangerie',
+            amount_cents: toCents(-450),
+          },
+        ],
+      },
+      fxByTxIndex: new Map([
+        [0, { fxRateMicro: EUR_FX_RATE_MICRO, amountEurCents: toCents(-450), fxSource: 'revolut_statement' }],
+      ]),
+    });
+
+    const downloadSpy = vi.fn(async () => pdfBytes);
+    const extractSpy = vi.fn(async () => [{ pageNumber: 1, rawText: 'unused' }]);
+    const geminiSpy = vi.fn(async () => ({ ok: true as const, rawJsonText: '{}' }));
+    const archivedCalls: Array<{ readonly driveFileId: string; readonly archivedFileName: string }> = [];
+
+    const driveClient: GoogleDriveClient = {
+      listFolderPdfFiles: vi.fn(async () => []),
+      discoverAllAllowedPdfs: vi
+        .fn()
+        // Run A: original committed file still at root (catch-up)
+        .mockResolvedValueOnce([originalFile])
+        // Run B: re-uploaded copy with NEW driveFileId but SAME (bank, md5Checksum)
+        .mockResolvedValueOnce([
+          {
+            ...originalFile,
+            driveFileId: parseDriveFileId('drive-copy-2'),
+            fileName: 'Bourso_2026_09.pdf',
+          },
+        ]),
+      downloadPdfFile: downloadSpy,
+      archivePdfFile: vi.fn(async (input) => {
+        const archivedName =
+          input.driveFileId === 'drive-copy-2'
+            ? buildDuplicateArchiveFileName(input.fileName, input.md5Checksum)
+            : input.fileName;
+        archivedCalls.push({ driveFileId: input.driveFileId, archivedFileName: archivedName });
+        return { archivesFolderId: 'archives-bourso', archivedFileName: archivedName };
+      }),
+    };
+
+    const geminiClient: GeminiModelClient = {
+      generateStructuredStatement: geminiSpy,
+    };
+
+    // Run A: Catch-up move to Archives
+    const catchupRun = await runIngestionPipeline({
+      driveClient,
+      geminiClient,
+      checkpointStore: store,
+      fxRateService,
+      extractPdfPages: extractSpy,
+    });
+    expect(catchupRun.status).toBe('completed');
+    expect(catchupRun.filesSkippedUnchanged).toBe(1);
+    expect(catchupRun.filesCommitted).toBe(0);
+    expect(catchupRun.filesFailed).toBe(0);
+    expect(catchupRun.fileResults[0]?.archiveStatus).toBe('archived');
+    expect(downloadSpy).not.toHaveBeenCalled();
+    expect(extractSpy).not.toHaveBeenCalled();
+    expect(geminiSpy).not.toHaveBeenCalled();
+    expect(store.driveFilesById.get(legacyCp.driveFileRecordId)?.archiveStatus).toBe('archived');
+
+    // Run B: Re-uploaded copy with new driveFileId -> blocked before Gemini, moved with anti-homonym name, ZERO orphan rows
+    const copyRun = await runIngestionPipeline({
+      driveClient,
+      geminiClient,
+      checkpointStore: store,
+      fxRateService,
+      extractPdfPages: extractSpy,
+    });
+    expect(copyRun.status).toBe('completed');
+    expect(copyRun.filesSkippedUnchanged).toBe(1);
+    expect(copyRun.filesCommitted).toBe(0);
+    expect(copyRun.filesFailed).toBe(0);
+    expect(downloadSpy).not.toHaveBeenCalled();
+    expect(extractSpy).not.toHaveBeenCalled();
+    expect(geminiSpy).not.toHaveBeenCalled();
+    expect(store.driveFilesById.size).toBe(1);
+    expect(store.checkpointsByDriveFileRecordId.size).toBe(1);
+    expect(archivedCalls).toEqual([
+      { driveFileId: 'drive-orig-1', archivedFileName: 'Bourso_2026_09.pdf' },
+      {
+        driveFileId: 'drive-copy-2',
+        archivedFileName: `Bourso_2026_09_copie_${sharedMd5.slice(0, 8)}.pdf`,
+      },
+    ]);
+  });
+
+  it("conserve les transactions committed si l'archivage Drive échoue (HTTP 403), marque archive_failed, puis rattrape au run suivant", async () => {
+    const store = new InMemoryNeonCheckpointStore();
+    const fxRateService = createFxRateService({ store });
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+    const file: DiscoveredDrivePdf = {
+      driveFileId: parseDriveFileId('drive-403-1'),
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.revolut,
+      bank: 'revolut',
+      fileName: 'Revolut_2026_11.pdf',
+      md5Checksum: createHash('md5').update('rev-403').digest('hex'),
+      fileSizeBytes: pdfBytes.byteLength,
+      driveModifiedTime: new Date('2026-11-24T12:00:00.000Z'),
+    };
+
+    let return403 = true;
+    const driveClient: GoogleDriveClient = {
+      listFolderPdfFiles: vi.fn(async () => []),
+      discoverAllAllowedPdfs: vi.fn(async () => [file]),
+      downloadPdfFile: vi.fn(async () => pdfBytes),
+      archivePdfFile: vi.fn(async (input) => {
+        if (return403) {
+          throw new DriveDownloadError(
+            'Archivage Google Drive refusé (HTTP 403) : vérifiez que le compte de service dispose du rôle Éditeur sur le dossier Google Drive.',
+            403,
+          );
+        }
+        return { archivesFolderId: 'archives-rev', archivedFileName: input.fileName };
+      }),
+    };
+
+    const geminiClient: GeminiModelClient = {
+      generateStructuredStatement: vi.fn(async () => ({
+        ok: true as const,
+        rawJsonText: JSON.stringify({
+          statement_period_start: '2026-11-01',
+          statement_period_end: '2026-11-30',
+          accounts: [
+            {
+              detected_name: 'Revolut EUR',
+              external_ref_masked: '****3310',
+              account_type: 'courant',
+              currency: 'EUR',
+              closing_balance_cents: 194500,
+            },
+          ],
+          transactions: [
+            {
+              account_ref_masked: '****3310',
+              currency: 'EUR',
+              booking_date: '2026-11-12',
+              raw_label: 'HETZNER',
+              clean_label: 'Hetzner',
+              amount_cents: -2500,
+            },
+          ],
+        }),
+      })),
+    };
+
+    const extractSpy = vi.fn(async () => [
+      { pageNumber: 1, rawText: '12/11/2026 HETZNER -25,00 EUR' },
+    ]);
+
+    // Run 1: Gemini & SQL commit succeed, Drive archive fails with HTTP 403
+    const run1 = await runIngestionPipeline({
+      driveClient,
+      geminiClient,
+      checkpointStore: store,
+      fxRateService,
+      extractPdfPages: extractSpy,
+    });
+
+    expect(run1.status).toBe('completed');
+    expect(run1.filesCommitted).toBe(1);
+    expect(run1.filesFailed).toBe(0);
+    expect(run1.fileResults[0]?.status).toBe('committed');
+    expect(run1.fileResults[0]?.archiveStatus).toBe('archive_failed');
+    expect(run1.fileResults[0]?.archiveErrorMessage).toContain('Éditeur');
+    expect(store.transactionsByDedupHash.size).toBe(1);
+
+    const recordId = store.driveFilesByComposite.get(`${file.driveFileId}|${file.md5Checksum}`);
+    expect(recordId).toBeDefined();
+    if (recordId === undefined) {
+      throw new Error('Expected driveFile recordId');
+    }
+    expect(store.checkpointsByDriveFileRecordId.get(recordId)?.status).toBe('committed');
+    expect(store.driveFilesById.get(recordId)?.archiveStatus).toBe('archive_failed');
+    expect(store.driveFilesById.get(recordId)?.archiveErrorMessage).toContain('Éditeur');
+
+    // Run 2: Permissions fixed -> automatic catch-up without calling Gemini
+    return403 = false;
+    const run2 = await runIngestionPipeline({
+      driveClient,
+      geminiClient,
+      checkpointStore: store,
+      fxRateService,
+      extractPdfPages: extractSpy,
+    });
+
+    expect(run2.status).toBe('completed');
+    expect(run2.filesSkippedUnchanged).toBe(1);
+    expect(run2.filesCommitted).toBe(0);
+    expect(run2.filesFailed).toBe(0);
+    expect(run2.fileResults[0]?.archiveStatus).toBe('archived');
+    expect(run2.fileResults[0]?.archiveErrorMessage).toBeNull();
+    expect(geminiClient.generateStructuredStatement).toHaveBeenCalledTimes(1);
+    expect(store.driveFilesById.get(recordId)?.archiveStatus).toBe('archived');
+    expect(store.driveFilesById.get(recordId)?.archiveErrorMessage).toBeNull();
+    expect(store.driveFilesById.get(recordId)?.archivedAt).not.toBeNull();
   });
 });
