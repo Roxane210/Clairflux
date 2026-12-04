@@ -4,6 +4,7 @@ import {
   AiBackfillRunStatusSchema,
   AiReviewStatusSchema,
   AiRuleSuggestionStatusSchema,
+  ArchiveStatusSchema,
   BankSchema,
   BudgetGroupSchema,
   CategorySourceSchema,
@@ -19,6 +20,7 @@ import {
   SyncRunStatusSchema,
   SyncTriggerSchema,
   type AiMonthlyBriefSummary,
+  type ArchiveStatus,
   type CheckpointErrorCode,
 } from '@clairflux/shared';
 import { relations, sql } from 'drizzle-orm';
@@ -48,6 +50,7 @@ export {
   AiBackfillRunStatusSchema,
   AiReviewStatusSchema,
   AiRuleSuggestionStatusSchema,
+  ArchiveStatusSchema,
   BankSchema,
   BudgetGroupSchema,
   CategorySourceSchema,
@@ -281,6 +284,12 @@ export const driveFiles = pgTable(
       .notNull()
       .references(() => driveSyncRuns.id, { onDelete: 'restrict' }),
     firstCommittedAt: timestamp('first_committed_at', { withTimezone: true, mode: 'date' }),
+    archiveStatus: varchar('archive_status', { length: 24 })
+      .$type<ArchiveStatus>()
+      .notNull()
+      .default('pending'),
+    archiveErrorMessage: text('archive_error_message'),
+    archivedAt: timestamp('archived_at', { withTimezone: true, mode: 'date' }),
     revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
@@ -296,7 +305,15 @@ export const driveFiles = pgTable(
       'chk_drive_files_folder_bank_match',
       sql`(drive_folder_id = '1pGDvmcePbmIjxJ-lyKdeBMt974GxEx_h' AND bank = 'boursobank') OR (drive_folder_id = '1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus' AND bank = 'revolut')`,
     ),
+    check(
+      'chk_drive_files_archive_status_enum',
+      sql`archive_status IN ('pending', 'archived', 'archive_failed')`,
+    ),
     index('idx_drive_files_folder_missing').on(t.driveFolderId, t.isMissingOnDrive),
+    index('idx_drive_files_bank_md5').on(t.bank, t.md5Checksum),
+    index('idx_drive_files_archive_status')
+      .on(t.archiveStatus)
+      .where(sql`archive_status <> 'archived'`),
     index('idx_drive_files_revision').on(t.revision),
   ],
 );

@@ -148,6 +148,13 @@ export const CheckpointStatusSchema = z.enum([
 ]);
 export type CheckpointStatus = z.infer<typeof CheckpointStatusSchema>;
 
+export const ArchiveStatusSchema = z.enum([
+  'pending',
+  'archived',
+  'archive_failed',
+]);
+export type ArchiveStatus = z.infer<typeof ArchiveStatusSchema>;
+
 export const CheckpointErrorCodeSchema = z.enum([
   'GEMINI_TIMEOUT',
   'GEMINI_SCHEMA_INVALID',
@@ -338,6 +345,9 @@ export const DriveSyncFileStatusSchema = z.object({
   attempt_count: z.number().int().nonnegative(),
   error_code: CheckpointErrorCodeSchema.nullable(),
   error_message: z.string().nullable(),
+  archive_status: ArchiveStatusSchema.default('pending'),
+  archive_error_message: z.string().nullable().default(null),
+  archived_at: IsoDateTimeSchema.nullable().default(null),
   revision: SyncRevisionSchema,
   updated_at: IsoDateTimeSchema,
 });

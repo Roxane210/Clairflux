@@ -1,5 +1,20 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ALLOWED_DRIVE_FOLDERS,
+  ArchiveStatusSchema,
+  DriveSyncFileStatusSchema,
+  parseDriveFileId,
+  toSyncRevision,
+} from '@clairflux/shared';
 import { describe, expect, it } from 'vitest';
-import { assertValidNeonDatabaseUrl } from './client.js';
+import { assertValidNeonDatabaseUrl, type NeonClients } from './client.js';
+import {
+  DRIVE_ARCHIVES_DDL_STATEMENTS,
+  ensureDriveArchivesSchema,
+} from './ensure-v2-schema.js';
+import { driveFiles } from './schema.js';
 import {
   assignStatementDedupHashes,
   computeDedupHash,
@@ -453,5 +468,94 @@ describe('assertValidNeonDatabaseUrl', () => {
     ).toThrow(/sslmode=require/u);
 
     expect(() => assertValidNeonDatabaseUrl('not-a-url')).toThrow();
+  });
+});
+
+describe('Drive Archives & MD5 Dedup Schema + Migration 0005', () => {
+  it('validates ArchiveStatusSchema and DriveSyncFileStatusSchema with backward-compatible defaults', () => {
+    expect(ArchiveStatusSchema.options).toEqual(['pending', 'archived', 'archive_failed']);
+    expect(ArchiveStatusSchema.safeParse('invalid_state').success).toBe(false);
+
+    const legacyPayload = {
+      drive_file_id: parseDriveFileId('1FileLegacy'),
+      drive_folder_id: ALLOWED_DRIVE_FOLDERS.boursobank,
+      bank: 'boursobank',
+      file_name: 'Bourso_2026_10.pdf',
+      status: 'committed',
+      attempt_count: 1,
+      error_code: null,
+      error_message: null,
+      revision: toSyncRevision(12),
+      updated_at: '2026-11-24T10:00:00.000Z',
+    };
+
+    const parsedLegacy = DriveSyncFileStatusSchema.parse(legacyPayload);
+    expect(parsedLegacy.archive_status).toBe('pending');
+    expect(parsedLegacy.archive_error_message).toBeNull();
+    expect(parsedLegacy.archived_at).toBeNull();
+
+    const parsedArchived = DriveSyncFileStatusSchema.parse({
+      ...legacyPayload,
+      archive_status: 'archived',
+      archive_error_message: null,
+      archived_at: '2026-11-24T10:05:00.000Z',
+    });
+    expect(parsedArchived.archive_status).toBe('archived');
+    expect(parsedArchived.archived_at).toBe('2026-11-24T10:05:00.000Z');
+
+    const parsedFailed = DriveSyncFileStatusSchema.parse({
+      ...legacyPayload,
+      archive_status: 'archive_failed',
+      archive_error_message: 'Droit Éditeur requis sur Google Drive.',
+      archived_at: null,
+    });
+    expect(parsedFailed.archive_status).toBe('archive_failed');
+    expect(parsedFailed.archive_error_message).toContain('Éditeur');
+  });
+
+  it('defines 100% additive idempotent SQL migration 0005 and Drizzle driveFiles archive columns', () => {
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const sqlPath = resolve(currentDir, './migrations/0005_drive_archives_md5_expand.sql');
+    const migrationSql = readFileSync(sqlPath, 'utf8');
+
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS archive_status');
+    expect(migrationSql).toContain("DEFAULT 'pending'");
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS archive_error_message text');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS archived_at timestamptz');
+    expect(migrationSql).toContain('chk_drive_files_archive_status_enum');
+    expect(migrationSql).toContain("CHECK (archive_status IN ('pending', 'archived', 'archive_failed'))");
+    expect(migrationSql).toContain('CREATE INDEX IF NOT EXISTS idx_drive_files_bank_md5');
+    expect(migrationSql).toContain('CREATE INDEX IF NOT EXISTS idx_drive_files_archive_status');
+    expect(migrationSql).not.toMatch(/\b(?:DROP|TRUNCATE|DELETE)\b/iu);
+
+    expect(driveFiles.archiveStatus.name).toBe('archive_status');
+    expect(driveFiles.archiveErrorMessage.name).toBe('archive_error_message');
+    expect(driveFiles.archivedAt.name).toBe('archived_at');
+  });
+
+  it('executes ensureDriveArchivesSchema idempotently across fresh and existing schemas', async () => {
+    const executedCounts: number[] = [];
+    const fakeClients = {
+      poolDb: {
+        transaction: async <T>(fn: (tx: { execute: (stmt: unknown) => Promise<void> }) => Promise<T>): Promise<T> => {
+          let count = 0;
+          const result = await fn({
+            execute: async () => {
+              count += 1;
+            },
+          });
+          executedCounts.push(count);
+          return result;
+        },
+      },
+    } as unknown as NeonClients;
+
+    await ensureDriveArchivesSchema(fakeClients);
+    await ensureDriveArchivesSchema(fakeClients);
+
+    expect(executedCounts).toEqual([
+      DRIVE_ARCHIVES_DDL_STATEMENTS.length,
+      DRIVE_ARCHIVES_DDL_STATEMENTS.length,
+    ]);
   });
 });

@@ -778,3 +778,37 @@ export async function ensureLot4AnalyticsRecurringSchema(
     }
   });
 }
+
+export const DRIVE_ARCHIVES_DDL_STATEMENTS: readonly string[] = [
+  `ALTER TABLE drive_files
+  ADD COLUMN IF NOT EXISTS archive_status varchar(24) NOT NULL DEFAULT 'pending',
+  ADD COLUMN IF NOT EXISTS archive_error_message text,
+  ADD COLUMN IF NOT EXISTS archived_at timestamptz;`,
+  `DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'chk_drive_files_archive_status_enum'
+  ) THEN
+    ALTER TABLE drive_files
+      ADD CONSTRAINT chk_drive_files_archive_status_enum
+      CHECK (archive_status IN ('pending', 'archived', 'archive_failed'));
+  END IF;
+END $$;`,
+  `CREATE INDEX IF NOT EXISTS idx_drive_files_bank_md5
+  ON drive_files (bank, md5_checksum);`,
+  `CREATE INDEX IF NOT EXISTS idx_drive_files_archive_status
+  ON drive_files (archive_status)
+  WHERE archive_status <> 'archived';`,
+];
+
+/**
+ * Applies the Drive Archives & MD5 dedup additive DDL objects on `drive_files`
+ * idempotently and non-destructively at API startup.
+ */
+export async function ensureDriveArchivesSchema(clients: NeonClients): Promise<void> {
+  await clients.poolDb.transaction(async (tx) => {
+    for (const statement of DRIVE_ARCHIVES_DDL_STATEMENTS) {
+      await tx.execute(sql.raw(statement));
+    }
+  });
+}
