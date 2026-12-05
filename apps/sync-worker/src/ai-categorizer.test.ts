@@ -8,8 +8,12 @@ import {
 } from '@clairflux/shared';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  AI_DECISIONS_ENDPOINT,
+  AI_DECISION_OTHER_REVIEW_KEY,
+  AI_GEMINI_DECISION_MODEL,
   AI_GEMINI_FALLBACK_MODELS,
   buildActiveCategoryCatalog,
+  buildDecisionCategoryCatalog,
   categorizeBatchWithFallback,
   computeRuleSuggestionsFromAiSamples,
   createHttpGeminiCategorizerClient,
@@ -544,7 +548,7 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
     expect(reviewRow?.revision).toBeGreaterThan(1);
   });
 
-  it('bascule sur la chaîne de repli 3 modèles (429 -> 503/JSON invalide -> succès) et envoie x-goog-api-key en header uniquement', async () => {
+  it('bascule sur la chaîne de repli 3 modèles (decisions 503 -> 429 -> JSON invalide -> succès) et envoie x-goog-api-key en header uniquement', async () => {
     const calledUrls: string[] = [];
     const calledHeaders: Array<HeadersInit | undefined> = [];
 
@@ -553,6 +557,11 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
       calledUrls.push(urlStr);
       calledHeaders.push(init?.headers);
 
+      if (urlStr.includes('/v1beta/decisions')) {
+        return new Response(JSON.stringify({ error: { message: 'Decisions unavailable' } }), {
+          status: 503,
+        });
+      }
       if (urlStr.includes('gemini-4-hydrogen')) {
         return new Response(JSON.stringify({ error: { message: 'Quota exceeded' } }), {
           status: 429,
@@ -616,13 +625,16 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
     if (outcome.ok) {
       expect(outcome.modelUsed).toBe('gemini-3.1-flash-lite');
       expect(outcome.estimatedTokens).toBe(312);
-      expect(outcome.attempts.map((a) => a.model)).toEqual([...AI_GEMINI_FALLBACK_MODELS]);
+      expect(outcome.attempts.map((a) => a.model)).toEqual([
+        AI_GEMINI_DECISION_MODEL,
+        ...AI_GEMINI_FALLBACK_MODELS,
+      ]);
       expect(outcome.validation.decisions).toHaveLength(1);
       expect(outcome.validation.decisions[0]?.categoryId).toBe(CAT_TRANSPORTS);
       expect(outcome.validation.decisions[0]?.subcategoryId).toBe(SUB_CARBURANT);
     }
 
-    expect(calledUrls).toHaveLength(3);
+    expect(calledUrls).toHaveLength(4);
     for (const url of calledUrls) {
       expect(url).not.toContain('key=');
       expect(url).not.toContain('secret-gemini-api-key-123');
@@ -852,6 +864,438 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
       activeRules: [],
     });
     expect(belowThreshold).toHaveLength(0);
+  });
+});
+
+describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optimisé, révision & fallback', () => {
+  it('1. classe un lot nominal via gemini-decision-1 (>= 85 %) avec mapping IDs sécurisés, input partagé et logs sans fuite', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      const decisionCatalog = buildDecisionCategoryCatalog(catalog);
+      const coursesOpt = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_COURSES,
+      );
+      expect(coursesOpt).toBeDefined();
+      const coursesKey = coursesOpt!.key;
+
+      interface CapturedDecisionsPayload {
+        model: string;
+        input: string;
+        questions: Record<
+          string,
+          { type: string; instructions: string; criteria: Record<string, string> }
+        >;
+      }
+      let capturedUrl = '';
+      let capturedHeaders: Record<string, string> = {};
+      const capturedBodies: CapturedDecisionsPayload[] = [];
+
+      const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+        capturedUrl = String(url);
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        capturedBodies.push(JSON.parse(String(init?.body)) as CapturedDecisionsPayload);
+
+        return new Response(
+          JSON.stringify({
+            answers: {
+              k1: {
+                type: 'choice',
+                choice: coursesKey,
+                confidence: 0.94,
+                probabilities: {
+                  [coursesKey]: 0.94,
+                  [AI_DECISION_OTHER_REVIEW_KEY]: 0.06,
+                },
+              },
+            },
+            usage: {
+              total_tokens: 410,
+              total_input_tokens: 410,
+              total_output_tokens: 0,
+            },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const secretApiKey = 'super-secret-decisions-key';
+      const client = createHttpGeminiCategorizerClient({
+        apiKey: secretApiKey,
+        fetchImpl,
+        timeoutMs: 5000,
+      });
+
+      const tx = makeCandidate({
+        cleanLabel: 'MONOPRIX SECRET LIBELLE BANCAIRE 75011',
+        amountEurCents: -5430,
+      });
+
+      const outcome = await categorizeBatchWithFallback({
+        client,
+        catalog,
+        batch: [tx],
+      });
+
+      expect(capturedUrl).toBe(AI_DECISIONS_ENDPOINT);
+      expect(capturedUrl).not.toContain('key=');
+      expect(capturedHeaders['x-goog-api-key']).toBe(secretApiKey);
+      const capturedBody = capturedBodies[0];
+      expect(capturedBody).toBeDefined();
+      expect(capturedBody?.model).toBe(AI_GEMINI_DECISION_MODEL);
+
+      // Shared catalog placed once in `input`, criteria keys strictly <= 64 chars [A-Za-z0-9_-] with empty descriptions
+      expect(capturedBody?.input).toContain('Courses & Supermarché');
+      expect(capturedBody?.input).toContain(coursesKey);
+      const q1 = capturedBody?.questions['k1'];
+      expect(q1?.type).toBe('choice');
+      expect(q1?.criteria[AI_DECISION_OTHER_REVIEW_KEY]).toBe('');
+      for (const [k, v] of Object.entries(q1?.criteria ?? {})) {
+        expect(k).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+        expect(v).toBe('');
+      }
+
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) {
+        expect(outcome.modelUsed).toBe(AI_GEMINI_DECISION_MODEL);
+        expect(outcome.estimatedTokens).toBe(410);
+        expect(outcome.validation.decisions).toHaveLength(1);
+        const decision = outcome.validation.decisions[0]!;
+        expect(decision.kind).toBe('auto_apply');
+        expect(decision.categoryId).toBe(CAT_ALIMENTATION);
+        expect(decision.subcategoryId).toBe(SUB_COURSES);
+        expect(decision.dualWriteCategoryLabel).toBe('Courses & Supermarché');
+        expect(decision.confidenceBp).toBe(9400);
+        expect(decision.model).toBe(AI_GEMINI_DECISION_MODEL);
+        expect(decision.reason).toBe('Catégorie probable : Courses & Supermarché (94 %).');
+      }
+
+      const infoMessages = infoSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(infoMessages).toContain('gemini-decision-1');
+      expect(infoMessages).toContain('latency_ms=');
+      expect(infoMessages).toContain('auto_categorized=1');
+      expect(infoMessages).toContain('pending_review=0');
+      expect(infoMessages).not.toContain(secretApiKey);
+      expect(infoMessages).not.toContain('MONOPRIX SECRET LIBELLE BANCAIRE');
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('2. envoie une opération ambiguë (< 85 %) en À réviser (IA) avec le Top 2 des probabilités en français', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      const decisionCatalog = buildDecisionCategoryCatalog(catalog);
+      const coursesKey = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_COURSES,
+      )!.key;
+      const restaurantsKey = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_RESTAURANTS,
+      )!.key;
+
+      const fetchImpl = vi.fn<typeof fetch>(async () => {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              k1: {
+                type: 'choice',
+                choice: coursesKey,
+                confidence: 0.62,
+                probabilities: {
+                  [coursesKey]: 0.62,
+                  [restaurantsKey]: 0.31,
+                  [AI_DECISION_OTHER_REVIEW_KEY]: 0.07,
+                },
+              },
+            },
+            usage: { total_input_tokens: 280, total_output_tokens: 0, total_tokens: 280 },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const tx = makeCandidate({ cleanLabel: 'BOULANGERIE TRAITEUR LYON' });
+      const store = new InMemoryAiCategorizationStore({ transactions: [tx] });
+      const geminiClient = createHttpGeminiCategorizerClient({
+        apiKey: 'secret-key',
+        fetchImpl,
+      });
+
+      const runResult = await runAiCategorizationBackfill({ store, geminiClient });
+
+      expect(runResult.status).toBe('completed');
+      expect(runResult.modelUsed).toBe(AI_GEMINI_DECISION_MODEL);
+      expect(runResult.autoAppliedCount).toBe(0);
+      expect(runResult.queuedReviewCount).toBe(1);
+
+      const saved = store.transactions.get(tx.id);
+      expect(saved?.candidate.categorySource).toBe('uncategorized');
+      expect(saved?.candidate.aiReviewStatus).toBe('pending_review');
+      expect(saved?.category).toBe('Non catégorisé');
+      expect(saved?.aiSuggestedCategoryId).toBe(CAT_ALIMENTATION);
+      expect(saved?.aiSuggestedSubcategoryId).toBe(SUB_COURSES);
+      expect(saved?.aiConfidenceBp).toBe(6200);
+      expect(saved?.aiModel).toBe(AI_GEMINI_DECISION_MODEL);
+      expect(saved?.aiReason).toBe(
+        'Hésitation entre Courses & Supermarché (62 %) et Restaurants & Cafés (31 %).',
+      );
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('3. envoie une opération classée other_review en À réviser (IA) même si sa probabilité >= 85 %', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      const decisionCatalog = buildDecisionCategoryCatalog(catalog);
+      const coursesKey = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_COURSES,
+      )!.key;
+      const restaurantsKey = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_RESTAURANTS,
+      )!.key;
+
+      const fetchImpl = vi.fn<typeof fetch>(async () => {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              k1: {
+                type: 'choice',
+                choice: AI_DECISION_OTHER_REVIEW_KEY,
+                confidence: 0.92,
+                probabilities: {
+                  [AI_DECISION_OTHER_REVIEW_KEY]: 0.92,
+                  [coursesKey]: 0.05,
+                  [restaurantsKey]: 0.03,
+                },
+              },
+            },
+            usage: { total_tokens: 245 },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const client = createHttpGeminiCategorizerClient({
+        apiKey: 'secret-key',
+        fetchImpl,
+      });
+      const tx = makeCandidate({ cleanLabel: 'OPERATION ATYPIQUE DIVERS' });
+      const outcome = await categorizeBatchWithFallback({
+        client,
+        catalog,
+        batch: [tx],
+      });
+
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) {
+        expect(outcome.modelUsed).toBe(AI_GEMINI_DECISION_MODEL);
+        expect(outcome.validation.decisions).toHaveLength(1);
+        const decision = outcome.validation.decisions[0]!;
+        expect(decision.kind).toBe('pending_review');
+        expect(decision.categoryId).toBe(UNCATEGORIZED_CATEGORY_ID);
+        expect(decision.subcategoryId).toBeNull();
+        expect(decision.dualWriteCategoryLabel).toBe('Non catégorisé');
+        expect(decision.confidenceBp).toBeLessThan(8500);
+        expect(decision.confidenceBp).toBe(500);
+        expect(decision.model).toBe(AI_GEMINI_DECISION_MODEL);
+        expect(decision.reason).toContain('Courses & Supermarché (5 %)');
+        expect(decision.reason).toContain('Restaurants & Cafés (3 %)');
+        expect(decision.reason).toContain('à réviser');
+      }
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('4. bascule automatiquement sur le fallback génératif en cas d’erreur v1beta (4xx, 5xx, timeout/réseau, JSON invalide)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      const tx = makeCandidate({ cleanLabel: 'CARREFOUR CITY 75001' });
+
+      const failureScenarios: Array<{
+        readonly label: string;
+        readonly decisionMock: () => Promise<Response>;
+      }> = [
+        {
+          label: 'HTTP 401',
+          decisionMock: async () =>
+            new Response(JSON.stringify({ error: { message: 'API key invalid' } }), { status: 401 }),
+        },
+        {
+          label: 'HTTP 503',
+          decisionMock: async () =>
+            new Response(JSON.stringify({ error: { message: 'Service unavailable' } }), {
+              status: 503,
+            }),
+        },
+        {
+          label: 'Timeout réseau',
+          decisionMock: async () => {
+            throw new DOMException('The operation timed out', 'TimeoutError');
+          },
+        },
+        {
+          label: 'JSON invalide',
+          decisionMock: async () => new Response('<<<not-json>>>', { status: 200 }),
+        },
+      ];
+
+      for (const scenario of failureScenarios) {
+        const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+          const urlStr = String(url);
+          if (urlStr.includes('/v1beta/decisions')) {
+            return scenario.decisionMock();
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          results: [
+                            {
+                              key: 'k1',
+                              category_id: CAT_ALIMENTATION,
+                              subcategory_id: SUB_COURSES,
+                              confidence_bp: 9000,
+                              reason: 'Fallback génératif',
+                            },
+                          ],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { totalTokenCount: 190 },
+            }),
+            { status: 200 },
+          );
+        });
+
+        const client = createHttpGeminiCategorizerClient({
+          apiKey: 'secret-key-no-leak',
+          fetchImpl,
+          timeoutMs: 2000,
+        });
+
+        const outcome = await categorizeBatchWithFallback({
+          client,
+          catalog,
+          batch: [tx],
+        });
+
+        expect(outcome.ok, scenario.label).toBe(true);
+        if (outcome.ok) {
+          expect(outcome.modelUsed, scenario.label).toBe('gemini-4-hydrogen');
+          expect(outcome.attempts[0]?.model, scenario.label).toBe(AI_GEMINI_DECISION_MODEL);
+          expect(outcome.attempts[0]?.errorCode, scenario.label).toBeDefined();
+        }
+      }
+
+      const warnMessages = warnSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(warnMessages).toContain('gemini-decision-1');
+      expect(warnMessages).not.toContain('secret-key-no-leak');
+      expect(warnMessages).not.toContain('CARREFOUR CITY 75001');
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('5. bascule proprement sur le fallback génératif sans appeler v1beta/decisions si le catalogue dépasse 254 options actives', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const rootId = 'c1000000-0000-4000-8000-000000000900';
+      const firstSubId = 'c1000000-0000-4000-8000-000000000901';
+      const largeCategories: AiCategoryOption[] = [
+        {
+          id: rootId,
+          parentId: null,
+          name: 'Grande Catégorie',
+          budgetGroup: 'variable',
+          isArchived: false,
+        },
+        ...Array.from({ length: 255 }, (_, idx) => ({
+          id: idx === 0 ? firstSubId : `c1000000-0000-4000-8000-${String(idx + 1000).padStart(12, '0')}`,
+          parentId: rootId,
+          name: `Sous-catégorie éàü ${idx + 1}`,
+          budgetGroup: 'variable' as const,
+          isArchived: false,
+        })),
+      ];
+
+      const catalog = buildActiveCategoryCatalog(largeCategories);
+      const calledUrls: string[] = [];
+
+      const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+        calledUrls.push(String(url));
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        results: [
+                          {
+                            key: 'k1',
+                            category_id: rootId,
+                            subcategory_id: firstSubId,
+                            confidence_bp: 9100,
+                            reason: 'Fallback catalogue large',
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { totalTokenCount: 1500 },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const client = createHttpGeminiCategorizerClient({
+        apiKey: 'secret-key',
+        fetchImpl,
+      });
+
+      const tx = makeCandidate({ cleanLabel: 'COMMERCANT TEST' });
+      const outcome = await categorizeBatchWithFallback({
+        client,
+        catalog,
+        batch: [tx],
+      });
+
+      expect(calledUrls.some((u) => u.includes('/v1beta/decisions'))).toBe(false);
+      expect(calledUrls).toHaveLength(1);
+      expect(calledUrls[0]).toContain('gemini-4-hydrogen');
+
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) {
+        expect(outcome.modelUsed).toBe('gemini-4-hydrogen');
+        expect(outcome.validation.decisions).toHaveLength(1);
+        expect(outcome.validation.decisions[0]?.subcategoryId).toBe(firstSubId);
+      }
+
+      const warnMessages = warnSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(warnMessages).toContain('254');
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
   });
 });
 
