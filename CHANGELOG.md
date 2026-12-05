@@ -4,6 +4,16 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [Non publié] - 2026-12-05 — Catégorisation IA via Gemini Decisions API (`gemini-decision-1`)
+
+### Moteur de catégorisation par lots (`apps/sync-worker/src/ai-categorizer.ts`)
+- **Bascule sur Gemini Decisions API (`POST https://generativelanguage.googleapis.com/v1beta/decisions`, modèle `gemini-decision-1`)** : authentification stricte par en-tête `x-goog-api-key` sans aucune modification de base de données, de contrat API, de variable `.env` Portainer ni d'interface web (seuil normatif `85 %` / `8500 bp` conservé à l'identique).
+- **Lots de 50 opérations optimisés** : le catalogue des catégories/sous-catégories actives est transmis **une seule fois** dans le bloc `input` partagé (table de correspondance locale vers des identifiants ASCII `<= 64` caractères), sans répéter les descriptions dans les `criteria` des 50 questions `choice`.
+- **Cas atypiques, plafond 254 options & explication locale** : ajout de l'option explicite `other_review` (tout choix `other_review` ou `< 85 %` passe en `Transactions > À réviser (IA)`), bascule automatique sur la chaîne générative si le catalogue dépasse 254 options actives, et génération locale de l'explication en français à partir des probabilités (`Catégorie probable : ... (94 %).` ou `Hésitation entre ... (62 %) et ... (31 %).`).
+- **Repli automatique & observabilité** : conservation du repli transparent vers `gemini-4-hydrogen → gemini-3.8-flash → gemini-3.1-flash-lite` en cas d'erreur réseau, timeout, statut HTTP non-2xx ou réponse invalide, avec journalisation par lot du moteur utilisé, de la latence en ms et du comptage auto-catégorisées / à réviser (sans clé API ni donnée bancaire en clair).
+
+---
+
 ## [1.1.0-build.5] - 2026-12-04 — Archivage Google Drive (`Archives`) & Déduplication anti-copie par empreinte MD5
 
 ### Contrats partagés & Migration SQL additive (`0005_drive_archives_md5_expand.sql`)

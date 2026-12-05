@@ -241,8 +241,8 @@ Concrètement :
 4. À tout moment, vous pouvez cliquer sur **Annuler** : le lot en cours se termine proprement et tout le travail déjà validé reste sauvegardé (vous pourrez reprendre plus tard sans recommencer de zéro).
 
 ### Lire et traiter la Boîte de révision IA (`Transactions > À réviser (IA)`)
-- **Confiance élevée (`>= 85 %`)** : l'IA classe directement l'opération dans votre grand livre (vous pouvez toujours la modifier ensuite).
-- **Confiance modérée (`< 85 %`)** : par prudence, l'opération apparaît dans **`Transactions > À réviser (IA)`** avec la suggestion de l'IA, son score de confiance et une brève justification.
+- **Confiance élevée (`>= 85 %`)** : l'IA classe directement l'opération dans votre grand livre (avec une explication synthétique locale du type `Catégorie probable : Courses (94 %).`, toujours modifiable ensuite).
+- **Confiance modérée (`< 85 %`) ou opération atypique** : par prudence, l'opération apparaît dans **`Transactions > À réviser (IA)`** avec la suggestion de l'IA, son score de confiance et une explication locale construite à partir des probabilités comparées (par exemple : `Hésitation entre Courses (62 %) et Restaurants (31 %).`).
 
 Sur chaque opération à réviser, vous disposez de 4 gestes simples :
 1. **Valider en 1 clic** : confirme la proposition de l'IA et la verrouille comme choix validé.
