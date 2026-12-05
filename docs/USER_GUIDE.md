@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.1.0-build.5`)
+# Mode d'emploi ClairFlux (`v1.2.0`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -274,7 +274,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.1.0-build.5`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.2.0`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

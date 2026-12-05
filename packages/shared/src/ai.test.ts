@@ -32,7 +32,7 @@ describe('AI constants & enums', () => {
     expect(AI_RULE_SUGGESTION_MIN_SAMPLES).toBe(3);
     expect(AI_MAX_REASON_LENGTH).toBe(240);
     expect(AI_MAX_LABEL_LENGTH).toBe(160);
-    expect(CLAIRFLUX_BUILD_VERSION).toMatch(/^\d+\.\d+\.\d+-build\.\d+$/);
+    expect(CLAIRFLUX_BUILD_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-build\.\d+)?$/);
   });
 
   it('validates status, action, and error enums', () => {

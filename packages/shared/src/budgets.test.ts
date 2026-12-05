@@ -119,7 +119,7 @@ function makeTx(
 
 describe('Budget schemas & month utilities', () => {
   it('validates build version format, Zod contracts, and DeltaSyncResponseSchema backward compatibility', () => {
-    expect(CLAIRFLUX_BUILD_VERSION).toMatch(/^\d+\.\d+\.\d+-build\.\d+$/);
+    expect(CLAIRFLUX_BUILD_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-build\.\d+)?$/);
     expect(BudgetMonthSchema.safeParse('2026-11').success).toBe(true);
     expect(BudgetMonthSchema.safeParse('2026-13').success).toBe(false);
     expect(BudgetAlertStatusSchema.options).toEqual(['ok', 'warning', 'exceeded']);

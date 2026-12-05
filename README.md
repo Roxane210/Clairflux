@@ -2,12 +2,19 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.1.0-build.5` (Archivage Google Drive `Archives`, rattrapage automatique & blocage anti-copie MD5)
+- **Version active** : `v1.2.0` (Catégorisation IA par lots via Gemini Decisions API `gemini-decision-1`)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.2.0`
+
+### Catégorisation IA via Gemini Decisions API (`gemini-decision-1`)
+- **Moteur principal `gemini-decision-1` (`apps/sync-worker/src/ai-categorizer.ts`)** : bascule de la catégorisation par lots de 50 opérations sur `POST /v1beta/decisions` (`x-goog-api-key`) avec catalogue partagé une seule fois dans `input`, identifiants ASCII sécurisés, option explicite `other_review` (plafond 254 options actives), explication locale en français à partir des probabilités, et repli automatique conservé sur `gemini-4-hydrogen → gemini-3.8-flash → gemini-3.1-flash-lite`.
 
 ---
 
@@ -127,7 +134,7 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 
 ## Index des packages (EGM Blueprint)
 
-| Workspace / Artefact | Rôle (`v1.1.0-build.5`) | Documentation EGM |
+| Workspace / Artefact | Rôle (`v1.2.0`) | Documentation EGM |
 | :--- | :--- | :--- |
 | **`@clairflux/shared`** | Contrats Zod partagés (`ArchiveStatusSchema`, `DriveSyncFileStatusSchema`), Branded Types, constantes Drive, pack français de catégories à 2 niveaux, primitives IA (`ai.ts`), moteur pur rollover en centimes (`budgets.ts`), moteurs analytiques/prévisions/récurrents (`analytics.ts`), arithmétique centimes/FX, `CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0'` et `CLAIRFLUX_BUILD_VERSION`. | [./packages/shared/README.md](./packages/shared/README.md) |
 | **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/categories`, `/api/ai/*`, `/api/budgets/*`, `/api/analytics/*`, `/api/transactions`, `/api/rules`, `/api/aggregates`, `GET/POST /api/sync/delta` v2 avec `archive_status`, `POST /api/sync/drive`, `GET /api/apk/status`, `GET /api/apk/download`), persistance Drizzle Neon & migrations Expand (`0001..0005`). | [./apps/api/README.md](./apps/api/README.md) |
