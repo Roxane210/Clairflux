@@ -1,0 +1,40 @@
+# Git & tooling
+.git
+.github
+.agent
+.vscode
+.idea
+.neon
+
+# Dependencies & build artifacts
+node_modules
+**/node_modules
+dist
+**/dist
+coverage
+**/coverage
+.vite
+**/.vite
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+secrets/
+
+# Android / APK build artifacts & signing secrets
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+out-apk/
+apps/web/android/app/build
+apps/web/android/.gradle
+
+# Docs, logs & OS files
+docs/
+*.md
+*.log
+.DS_Store
+Thumbs.db
