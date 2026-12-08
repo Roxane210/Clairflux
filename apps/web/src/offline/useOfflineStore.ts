@@ -4,6 +4,7 @@ import {
   AiReviewItemSchema,
   AiRuleSuggestionSchema,
   ApiErrorEnvelopeSchema,
+  BalanceAnchorSchema,
   BudgetConfigSchema,
   BudgetMonthlyOverrideSchema,
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
@@ -16,6 +17,7 @@ import {
   type AiMonthlyBrief,
   type AiReviewItem,
   type AiRuleSuggestion,
+  type BalanceAnchor,
   type Bank,
   type BudgetConfig,
   type BudgetGroup,
@@ -34,6 +36,7 @@ import {
   type TransactionId,
   type TransactionNote,
   type UpdateRecurringSeriesBody,
+  type UpsertBalanceAnchorBody,
   type UpsertBudgetConfigBody,
   type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
@@ -77,6 +80,9 @@ export const RECURRING_OFFLINE_MESSAGE =
 export const AI_BRIEF_OFFLINE_MESSAGE =
   'Génération du bilan IA mensuel indisponible hors-ligne — connexion requise.' as const;
 
+export const BALANCE_ANCHOR_OFFLINE_MESSAGE =
+  'La gestion des soldes réels de référence nécessite une connexion active.' as const;
+
 export interface AiBackfillStatusSummary {
   readonly run: AiCategorizationRun | null;
   readonly pending_review_count: number;
@@ -93,6 +99,10 @@ export type BudgetActionResult =
 
 export type RecurringActionResult =
   | { readonly ok: true; readonly message: string; readonly series?: RecurringSeries | undefined }
+  | { readonly ok: false; readonly message: string };
+
+export type BalanceAnchorActionResult =
+  | { readonly ok: true; readonly message: string; readonly anchor?: BalanceAnchor | undefined }
   | { readonly ok: false; readonly message: string };
 
 export type AiBriefActionResult =
@@ -198,6 +208,10 @@ export interface OfflineStoreApi {
     payload: UpdateRecurringSeriesBody,
   ) => Promise<RecurringActionResult>;
   readonly deleteRecurringSeries: (id: string) => Promise<RecurringActionResult>;
+  readonly upsertBalanceAnchor: (
+    payload: UpsertBalanceAnchorBody,
+  ) => Promise<BalanceAnchorActionResult>;
+  readonly deleteBalanceAnchor: (id: string) => Promise<BalanceAnchorActionResult>;
   readonly generateAiMonthlyBrief: (
     payload: GenerateAiMonthlyBriefBody,
   ) => Promise<AiBriefActionResult>;
@@ -271,6 +285,8 @@ export interface OfflineController {
     payload: UpdateRecurringSeriesBody,
   ): Promise<RecurringActionResult>;
   deleteRecurringSeries(id: string): Promise<RecurringActionResult>;
+  upsertBalanceAnchor(payload: UpsertBalanceAnchorBody): Promise<BalanceAnchorActionResult>;
+  deleteBalanceAnchor(id: string): Promise<BalanceAnchorActionResult>;
   generateAiMonthlyBrief(payload: GenerateAiMonthlyBriefBody): Promise<AiBriefActionResult>;
   syncFromServer(): Promise<void>;
   flushNow(): Promise<void>;
@@ -1359,6 +1375,82 @@ export function createOfflineController(
       }
     }
 
+    async function upsertBalanceAnchor(
+      payload: UpsertBalanceAnchorBody,
+    ): Promise<BalanceAnchorActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/balance-anchors',
+        'POST',
+        { ...payload },
+        'Impossible d’enregistrer le solde réel de référence',
+        BALANCE_ANCHOR_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      let savedAnchor: BalanceAnchor | undefined;
+      let nextAnchors = state.dataset.balanceAnchors ?? [];
+      if (
+        typeof apiOutcome.json === 'object' &&
+        apiOutcome.json !== null &&
+        'anchor' in apiOutcome.json
+      ) {
+        const parsed = BalanceAnchorSchema.safeParse(Reflect.get(apiOutcome.json, 'anchor'));
+        if (parsed.success) {
+          savedAnchor = parsed.data;
+          nextAnchors = [
+            parsed.data,
+            ...nextAnchors.filter(
+              (a) =>
+                a.id !== parsed.data.id &&
+                !(a.account_id === parsed.data.account_id && a.anchor_date === parsed.data.anchor_date),
+            ),
+          ].sort(
+            (left, right) =>
+              right.anchor_date.localeCompare(left.anchor_date) ||
+              left.account_id.localeCompare(right.account_id),
+          );
+        }
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        balanceAnchors: nextAnchors,
+        syncedAt: nowProvider(),
+      };
+      const outcome = await finalizeCategoryDataset(
+        nextDataset,
+        `Solde réel au ${payload.anchor_date} enregistré.`,
+      );
+      if (!outcome.ok) {
+        return outcome;
+      }
+      return savedAnchor !== undefined
+        ? { ok: true, message: outcome.message, anchor: savedAnchor }
+        : { ok: true, message: outcome.message };
+    }
+
+    async function deleteBalanceAnchor(id: string): Promise<BalanceAnchorActionResult> {
+      const apiOutcome = await requestJsonApi(
+        `/api/balance-anchors/${encodeURIComponent(id)}`,
+        'DELETE',
+        null,
+        'Impossible de supprimer le solde réel de référence',
+        BALANCE_ANCHOR_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        balanceAnchors: (state.dataset.balanceAnchors ?? []).filter((item) => item.id !== id),
+        syncedAt: nowProvider(),
+      };
+      return finalizeCategoryDataset(nextDataset, 'Solde réel de référence supprimé.');
+    }
+
     return {
       getState(): OfflineStoreState {
       return state;
@@ -1798,6 +1890,8 @@ export function createOfflineController(
     createRecurringSeries,
     updateRecurringSeries,
     deleteRecurringSeries,
+    upsertBalanceAnchor,
+    deleteBalanceAnchor,
     generateAiMonthlyBrief,
     syncFromServer,
     flushNow,
@@ -1971,6 +2065,14 @@ export function useOfflineStore(
     (id: string) => controller.deleteRecurringSeries(id),
     [controller],
   );
+  const upsertBalanceAnchor = useCallback(
+    (payload: UpsertBalanceAnchorBody) => controller.upsertBalanceAnchor(payload),
+    [controller],
+  );
+  const deleteBalanceAnchor = useCallback(
+    (id: string) => controller.deleteBalanceAnchor(id),
+    [controller],
+  );
   const generateAiMonthlyBrief = useCallback(
     (payload: GenerateAiMonthlyBriefBody) => controller.generateAiMonthlyBrief(payload),
     [controller],
@@ -2012,6 +2114,8 @@ export function useOfflineStore(
     createRecurringSeries,
     updateRecurringSeries,
     deleteRecurringSeries,
+    upsertBalanceAnchor,
+    deleteBalanceAnchor,
     generateAiMonthlyBrief,
     syncFromServer,
     flushNow,

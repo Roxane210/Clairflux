@@ -2,6 +2,8 @@ import {
   ALLOWED_DRIVE_FOLDERS,
   DEFAULT_FRENCH_CATEGORY_PACK,
   assertNever,
+  computeAnchoredAccountBalanceOnDate,
+  computeAnchoredAccountCurrentBalance,
   convertToEurCents,
   parseAccountId,
   parseDriveFileId,
@@ -14,6 +16,7 @@ import {
   type AccountType,
   type AiMonthlyBrief,
   type AiRuleSuggestion,
+  type BalanceAnchor,
   type Bank,
   type BudgetConfig,
   type BudgetMonthlyOverride,
@@ -87,6 +90,7 @@ export type ClairFluxDataset = {
   readonly budgetConfigs?: readonly BudgetConfig[] | undefined;
   readonly budgetMonthlyOverrides?: readonly BudgetMonthlyOverride[] | undefined;
   readonly recurringSeries?: readonly RecurringSeries[] | undefined;
+  readonly balanceAnchors?: readonly BalanceAnchor[] | undefined;
   readonly latestAiBrief?: AiMonthlyBrief | null | undefined;
   readonly ai_rule_suggestions?: readonly AiRuleSuggestion[] | undefined;
   readonly pending_ai_review_count?: number | undefined;
@@ -232,15 +236,39 @@ function matchesDashboardScope(
   return true;
 }
 
+function getMonthLastIsoDate(ym: string): string {
+  const [yearStr, monthStr] = ym.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    return `${ym}-31`;
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+}
+
 export function computeKpiMetrics(
   accounts: readonly Account[],
   transactions: readonly Transaction[],
   bankFilter: DashboardBankFilter,
   currencyMode: CurrencyViewMode,
   dateBounds?: ResolvedDateBounds,
+  balanceAnchors: readonly BalanceAnchor[] = [],
 ): KpiMetricsSummary {
   const displayCurrency: Currency = currencyMode === 'usd_only' ? 'USD' : 'EUR';
   const latestMonth = MONTH_WINDOW[MONTH_WINDOW.length - 1]?.month ?? '2026-11';
+  const anchorsByAccount = new Map<string, BalanceAnchor[]>();
+  for (const anchor of balanceAnchors) {
+    const existing = anchorsByAccount.get(anchor.account_id);
+    if (existing) existing.push(anchor);
+    else anchorsByAccount.set(anchor.account_id, [anchor]);
+  }
+  const txsByAccount = new Map<string, Transaction[]>();
+  for (const tx of transactions) {
+    const existing = txsByAccount.get(tx.account_id);
+    if (existing) existing.push(tx);
+    else txsByAccount.set(tx.account_id, [tx]);
+  }
 
   let balanceSum = 0;
   for (const acc of accounts) {
@@ -250,10 +278,20 @@ export function computeKpiMetrics(
     if (currencyMode === 'usd_only' && acc.currency !== 'USD') {
       continue;
     }
-    balanceSum +=
-      displayCurrency === 'USD'
-        ? acc.current_balance_cents
-        : acc.current_balance_eur_cents;
+    const accAnchors = anchorsByAccount.get(acc.id);
+    if (accAnchors !== undefined && accAnchors.length > 0) {
+      balanceSum += computeAnchoredAccountCurrentBalance({
+        account: acc,
+        anchors: accAnchors,
+        transactions: txsByAccount.get(acc.id) ?? [],
+        currencyMode,
+      });
+    } else {
+      balanceSum +=
+        displayCurrency === 'USD'
+          ? acc.current_balance_cents
+          : acc.current_balance_eur_cents;
+    }
   }
 
   let incomeSum = 0;
@@ -296,15 +334,85 @@ export function buildCumulativeBalanceSeries(
   bankFilter: DashboardBankFilter,
   currencyMode: CurrencyViewMode,
   dateBounds?: ResolvedDateBounds,
+  balanceAnchors: readonly BalanceAnchor[] = [],
 ): readonly CumulativeBalancePoint[] {
-  let closingBalance = 0;
-  for (const acc of accounts) {
+  const scopedAccounts = accounts.filter((acc) => {
     if (bankFilter !== 'all' && acc.bank !== bankFilter) {
-      continue;
+      return false;
     }
     if (currencyMode === 'usd_only' && acc.currency !== 'USD') {
-      continue;
+      return false;
     }
+    return true;
+  });
+
+  const anchorsByAccount = new Map<string, BalanceAnchor[]>();
+  for (const anchor of balanceAnchors) {
+    const existing = anchorsByAccount.get(anchor.account_id);
+    if (existing) existing.push(anchor);
+    else anchorsByAccount.set(anchor.account_id, [anchor]);
+  }
+  const hasScopedAnchors = scopedAccounts.some(
+    (acc) => (anchorsByAccount.get(acc.id)?.length ?? 0) > 0,
+  );
+
+  if (hasScopedAnchors) {
+    const txsByAccount = new Map<string, Transaction[]>();
+    const netBySlot = new Map<string, number>();
+    for (const tx of transactions) {
+      if (!matchesDashboardScope(tx, bankFilter, currencyMode)) {
+        continue;
+      }
+      const list = txsByAccount.get(tx.account_id);
+      if (list) list.push(tx);
+      else txsByAccount.set(tx.account_id, [tx]);
+
+      const key =
+        dateBounds !== undefined && dateBounds.granularity === 'day'
+          ? tx.booking_date
+          : tx.booking_date.slice(0, 7);
+      netBySlot.set(key, (netBySlot.get(key) ?? 0) + getTxDisplayCents(tx, currencyMode));
+    }
+
+    const slots =
+      dateBounds !== undefined
+        ? dateBounds.granularity === 'day'
+          ? enumerateDaySlots(dateBounds.from, dateBounds.to)
+          : enumerateMonthSlots(dateBounds.from, dateBounds.to)
+        : MONTH_WINDOW.map((m) => ({ key: m.month, label: m.label }));
+
+    return slots.map((slot) => {
+      const slotEndDate =
+        dateBounds !== undefined
+          ? dateBounds.granularity === 'day'
+            ? slot.key
+            : slot.key === dateBounds.to.slice(0, 7)
+              ? dateBounds.to
+              : getMonthLastIsoDate(slot.key)
+          : getMonthLastIsoDate(slot.key);
+
+      let closingSum = 0;
+      for (const acc of scopedAccounts) {
+        closingSum += computeAnchoredAccountBalanceOnDate({
+          account: acc,
+          anchors: anchorsByAccount.get(acc.id) ?? [],
+          transactions: txsByAccount.get(acc.id) ?? [],
+          targetDate: slotEndDate,
+          currencyMode,
+        });
+      }
+
+      return {
+        month: slot.key,
+        label: slot.label,
+        closing_balance_cents: toCents(closingSum),
+        net_change_cents: toCents(netBySlot.get(slot.key) ?? 0),
+      };
+    });
+  }
+
+  let closingBalance = 0;
+  for (const acc of scopedAccounts) {
     closingBalance +=
       currencyMode === 'usd_only'
         ? acc.current_balance_cents
@@ -1112,6 +1220,7 @@ export const EMPTY_LIVE_DATASET: ClairFluxDataset = {
   budgetConfigs: [],
   budgetMonthlyOverrides: [],
   recurringSeries: [],
+  balanceAnchors: [],
   latestAiBrief: null,
   ai_rule_suggestions: [],
   pending_ai_review_count: 0,
@@ -1131,6 +1240,7 @@ export const INITIAL_SEED_DATASET: ClairFluxDataset = {
   budgetConfigs: [],
   budgetMonthlyOverrides: [],
   recurringSeries: [],
+  balanceAnchors: [],
   latestAiBrief: null,
   ai_rule_suggestions: [],
   pending_ai_review_count: 0,

@@ -311,6 +311,23 @@ export function applyDeltaToDataset(
       left.display_name.localeCompare(right.display_name, 'fr'),
   );
 
+  const balanceAnchorMap = new Map(
+    (reset ? [] : (current.balanceAnchors ?? [])).map((anchor) => [anchor.id, anchor] as const),
+  );
+  if (delta.balance_anchors !== undefined) {
+    for (const deletedId of delta.balance_anchors.deleted_ids) {
+      balanceAnchorMap.delete(deletedId);
+    }
+    for (const anchor of delta.balance_anchors.upserted) {
+      balanceAnchorMap.set(anchor.id, anchor);
+    }
+  }
+  const sortedBalanceAnchors = [...balanceAnchorMap.values()].sort(
+    (left, right) =>
+      right.anchor_date.localeCompare(left.anchor_date) ||
+      left.account_id.localeCompare(right.account_id),
+  );
+
   const nextLatestAiBrief =
     delta.latest_ai_brief !== undefined
       ? delta.latest_ai_brief
@@ -345,6 +362,9 @@ export function applyDeltaToDataset(
       : {}),
     ...(current.recurringSeries !== undefined || delta.recurring_series !== undefined || reset
       ? { recurringSeries: sortedRecurringSeries }
+      : {}),
+    ...(current.balanceAnchors !== undefined || delta.balance_anchors !== undefined || reset
+      ? { balanceAnchors: sortedBalanceAnchors }
       : {}),
     ...(nextLatestAiBrief !== undefined ? { latestAiBrief: nextLatestAiBrief } : {}),
     budgets: current.budgets,
