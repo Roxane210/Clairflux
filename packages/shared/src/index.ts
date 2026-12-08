@@ -28,6 +28,7 @@ export * from './analytics.js';
 export * from './balance-anchors.js';
 export * from './budgets.js';
 export * from './categories.js';
+export * from './transfers.js';
 
 // ============================================================================
 // Branded Primitives & Safe Constructors
