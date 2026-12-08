@@ -211,6 +211,7 @@ export const TransactionsSection = memo(function TransactionsSection({
         <AiReviewTab
           items={aiReviewItems}
           suggestions={aiRuleSuggestions}
+          accounts={accounts}
           categories={categories}
           isOnline={isOnline}
           isAiLoading={isAiLoading}
@@ -287,7 +288,11 @@ export const TransactionsSection = memo(function TransactionsSection({
                       return (
                         <tr key={tx.id} className={index >= 8 ? 'cf-tx-row-deferred' : undefined} onClick={() => onSelectTransaction(tx.id)} style={{ cursor: 'pointer' }}>
                           <td className="tabular-amount">{tx.booking_date}</td>
-                          <td>{BANK_LABELS[tx.bank]}</td>
+                          <td>
+                            <span className="cf-bank-label" data-bank={tx.bank}>
+                              {BANK_LABELS[tx.bank]}
+                            </span>
+                          </td>
                           <td>{accountDesc}</td>
                           <td>
                             <button
@@ -329,7 +334,12 @@ export const TransactionsSection = memo(function TransactionsSection({
                         <span className="tabular-amount" style={{ fontWeight: 600, flexShrink: 0 }}>{formatMoney(tx.amount_cents, tx.currency)}</span>
                       </span>
                       <span className="cf-row-line" style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
-                        <span className="cf-truncate">{tx.booking_date} · {BANK_LABELS[tx.bank]} · {accountLabel} · {tx.category}{formatCategorySourceSuffix(tx)}</span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', minInlineSize: 0 }}>
+                          <span className="cf-bank-label" data-bank={tx.bank}>
+                            {BANK_LABELS[tx.bank]}
+                          </span>
+                          <span className="cf-truncate">{tx.booking_date} · {accountLabel} · {tx.category}{formatCategorySourceSuffix(tx)}</span>
+                        </span>
                         {tx.currency === 'USD' && currencyMode === 'eur_consolidated' ? (
                           <span className="tabular-amount" style={{ flexShrink: 0 }}>≈ {formatMoney(tx.amount_eur_cents, 'EUR')}</span>
                         ) : null}

@@ -3852,7 +3852,7 @@ export function createNeonAppDependencies(
     },
 
     async getReviewQueue(options) {
-      const [txRows, pendingRows, catRows] = await Promise.all([
+      const [txRows, pendingRows, catRows, accountRows] = await Promise.all([
         clients.httpDb
           .select()
           .from(transactions)
@@ -3868,12 +3868,18 @@ export function createNeonAppDependencies(
           .select({ id: categories.id, name: categories.name })
           .from(categories)
           .where(isNull(categories.deletedAt)),
+        clients.httpDb
+          .select({ id: accounts.id, bank: accounts.bank, nickname: accounts.nickname })
+          .from(accounts)
+          .where(isNull(accounts.deletedAt)),
       ]);
 
       const catNamesById = new Map<string, string>(catRows.map((c) => [c.id, c.name]));
+      const accountById = new Map(accountRows.map((a) => [a.id, a]));
       const items: AiReviewItem[] = txRows.map((tx) => {
         const suggestedCatId = tx.aiSuggestedCategoryId ?? UNCATEGORIZED_CATEGORY_ID;
         const suggestedSubId = tx.aiSuggestedSubcategoryId;
+        const account = accountById.get(tx.accountId);
         return AiReviewItemSchema.parse({
           transaction_id: tx.id,
           date: tx.bookingDate,
@@ -3882,6 +3888,7 @@ export function createNeonAppDependencies(
           currency: tx.currency,
           amount_eur_cents: tx.amountEurCents,
           account_id: tx.accountId,
+          ...(account !== undefined ? { bank: account.bank, account_nickname: account.nickname } : {}),
           suggested_category_id: suggestedCatId,
           suggested_subcategory_id: suggestedSubId,
           suggested_category_name: catNamesById.get(suggestedCatId) ?? 'Non catégorisé',

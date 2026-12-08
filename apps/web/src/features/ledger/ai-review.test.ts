@@ -17,6 +17,7 @@ import {
   createOfflineController,
 } from '../../offline/useOfflineStore';
 import { AiReviewTab } from './AiReviewTab';
+import { TransactionsSection } from './TransactionsSection';
 
 function makeReviewItem(overrides: Partial<AiReviewItem> = {}): AiReviewItem {
   return {
@@ -248,12 +249,21 @@ describe('Lot 2 — Boîte de révision IA, Suggestions de règles & Garde Hors-
 
   it('rend AiReviewTab en HTML échappé sûr avec bouton Tout accepter >= 80 %, 4 actions, suggestions et état vide/hors-ligne', () => {
     const item = makeReviewItem({ ai_confidence_bp: 8200 });
+    const revolutItem = makeReviewItem({
+      transaction_id: '33333333-3333-4333-8333-333333333402',
+      clean_label: 'Uber Trip Paris',
+      account_id: '22222222-2222-4222-8222-222222222221',
+      bank: 'revolut',
+      account_nickname: 'Revolut Quotidien',
+      ai_confidence_bp: 7900,
+    });
     const suggestion = makeRuleSuggestion();
 
     const populatedHtml = renderToStaticMarkup(
       createElement(AiReviewTab, {
-        items: [item],
+        items: [item, revolutItem],
         suggestions: [suggestion],
+        accounts: INITIAL_SEED_DATASET.accounts,
         categories: DEFAULT_FRENCH_CATEGORY_PACK,
         isOnline: true,
         isAiLoading: false,
@@ -266,6 +276,13 @@ describe('Lot 2 — Boîte de révision IA, Suggestions de règles & Garde Hors-
 
     expect(populatedHtml).toContain('Tout accepter &gt;= 80 % (1)');
     expect(populatedHtml).toContain('Pharmacie Lafayette');
+    expect(populatedHtml).toContain('cf-bank-label');
+    expect(populatedHtml).toContain('data-bank="boursobank"');
+    expect(populatedHtml).toContain('BoursoBank');
+    expect(populatedHtml).toContain('Perso BoursoBank');
+    expect(populatedHtml).toContain('data-bank="revolut"');
+    expect(populatedHtml).toContain('Revolut');
+    expect(populatedHtml).toContain('Revolut Quotidien');
     expect(populatedHtml).toContain('Vie quotidienne &amp; Achats › Pharmacie &amp; Soins');
     expect(populatedHtml).toContain('82 %');
     expect(populatedHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
@@ -294,5 +311,38 @@ describe('Lot 2 — Boîte de révision IA, Suggestions de règles & Garde Hors-
     expect(emptyOfflineHtml).toContain('Tout est classé ! Aucune suggestion IA en attente de validation.');
     expect(emptyOfflineHtml).toContain('Mode hors-ligne');
     expect(emptyOfflineHtml).not.toContain('Tout accepter');
+  });
+
+  it('rend TransactionsSection en affichant la banque d origine BoursoBank et Revolut dans le tableau et la liste mobile', () => {
+    const html = renderToStaticMarkup(
+      createElement(TransactionsSection, {
+        accounts: INITIAL_SEED_DATASET.accounts,
+        transactions: INITIAL_SEED_DATASET.transactions,
+        notes: INITIAL_SEED_DATASET.notes,
+        rules: INITIAL_SEED_DATASET.rules,
+        categories: DEFAULT_FRENCH_CATEGORY_PACK,
+        activeSubTab: 'operations',
+        onChangeSubTab: () => undefined,
+        currencyMode: 'eur_consolidated',
+        bankFilter: 'all',
+        isOnline: true,
+        rulePrefillPattern: '',
+        onSelectTransaction: () => undefined,
+        onSaveRule: () => undefined,
+        onReorderRule: () => undefined,
+        onToggleRule: () => undefined,
+        onReapplyRules: () => undefined,
+        onCreateCategory: async () => ({ ok: true, message: 'OK' }),
+        onUpdateCategory: async () => ({ ok: true, message: 'OK' }),
+        onMergeCategory: async () => ({ ok: true, message: 'OK' }),
+        onDeleteCategory: async () => ({ ok: true, message: 'OK' }),
+      }),
+    );
+
+    expect(html).toContain('cf-bank-label');
+    expect(html).toContain('data-bank="boursobank"');
+    expect(html).toContain('data-bank="revolut"');
+    expect(html).toContain('BoursoBank');
+    expect(html).toContain('Revolut');
   });
 });

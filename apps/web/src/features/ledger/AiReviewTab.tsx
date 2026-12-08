@@ -2,6 +2,7 @@ import {
   extractMerchantPatternForRule,
   formatMoney,
   toCents,
+  type Account,
   type AiReviewItem,
   type AiRuleSuggestion,
   type Category,
@@ -9,11 +10,13 @@ import {
 } from '@clairflux/shared';
 import { memo, useMemo, useState, type ReactElement } from 'react';
 import type { AiActionResult } from '../../offline/useOfflineStore';
+import { BANK_LABELS } from '../dashboard/types';
 import { CategoryTwoLevelSelect, type CategoryTwoLevelPair } from './CategorySelectors';
 
 export interface AiReviewTabProps {
   readonly items: readonly AiReviewItem[];
   readonly suggestions: readonly AiRuleSuggestion[];
+  readonly accounts?: readonly Account[] | undefined;
   readonly categories?: readonly Category[] | undefined;
   readonly isOnline: boolean;
   readonly isAiLoading: boolean;
@@ -38,6 +41,7 @@ const WRAP_GAP = { display: 'flex', flexWrap: 'wrap', gap: '8px' } as const;
 export const AiReviewTab = memo(function AiReviewTab({
   items,
   suggestions,
+  accounts = [],
   categories,
   isOnline,
   isAiLoading,
@@ -50,6 +54,10 @@ export const AiReviewTab = memo(function AiReviewTab({
   const [selectedIdByTx, setSelectedIdByTx] = useState<Readonly<Record<string, string>>>({});
   const [pairByTx, setPairByTx] = useState<Readonly<Record<string, CategoryTwoLevelPair | null>>>({});
 
+  const accountsById = useMemo(
+    () => new Map<string, Account>(accounts.map((acc) => [acc.id, acc])),
+    [accounts],
+  );
   const highConfidenceItems = useMemo(() => items.filter((item) => item.ai_confidence_bp >= 8000), [items]);
   const pendingSuggestions = useMemo(() => suggestions.filter((sug) => sug.status === 'pending'), [suggestions]);
   const isDisabled = !isOnline || isAiLoading;
@@ -122,6 +130,9 @@ export const AiReviewTab = memo(function AiReviewTab({
               : item.suggested_category_name;
             const isEditing = editingTxId === item.transaction_id;
             const pattern = extractMerchantPatternForRule(item.clean_label);
+            const account = accountsById.get(item.account_id);
+            const resolvedBank = item.bank ?? account?.bank ?? null;
+            const resolvedAccountName = item.account_nickname ?? account?.nickname ?? null;
 
             return (
               <article key={item.transaction_id} className="cf-ai-review-row">
@@ -137,6 +148,17 @@ export const AiReviewTab = memo(function AiReviewTab({
                     ) : null}
                   </div>
                 </div>
+
+                {resolvedBank !== null ? (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 10px', fontSize: '0.8125rem' }}>
+                    <span className="cf-bank-label" data-bank={resolvedBank}>
+                      {BANK_LABELS[resolvedBank]}
+                    </span>
+                    {resolvedAccountName ? (
+                      <span style={{ color: 'var(--text-secondary)' }}>· {resolvedAccountName}</span>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 14px', fontSize: '0.8125rem' }}>
                   <span>Proposition : <strong>{proposed}</strong></span>

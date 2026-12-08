@@ -953,6 +953,42 @@
         white-space: nowrap;
       }
 
+      .cf-bank-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 600;
+        font-size: 0.8125rem;
+        white-space: nowrap;
+        flex-shrink: 0;
+        color: var(--text-primary);
+      }
+
+      .cf-bank-label::before {
+        content: '';
+        inline-size: 7px;
+        block-size: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: var(--text-secondary);
+      }
+
+      .cf-bank-label[data-bank='boursobank'] {
+        color: #1e3a8a;
+      }
+
+      .cf-bank-label[data-bank='boursobank']::before {
+        background: #2563eb;
+      }
+
+      .cf-bank-label[data-bank='revolut'] {
+        color: #0f5c4d;
+      }
+
+      .cf-bank-label[data-bank='revolut']::before {
+        background: #0d9488;
+      }
+
       /* Validation post-interaction :user-valid / :user-invalid + :has() borné */
       .cf-field-group {
         display: flex;

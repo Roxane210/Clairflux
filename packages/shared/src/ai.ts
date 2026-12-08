@@ -27,6 +27,7 @@ const AiIsoDateSchema = z
 
 const AiIsoDateTimeSchema = z.string().datetime({ offset: true });
 const AiCurrencySchema = z.enum(['EUR', 'USD']);
+const AiBankSchema = z.enum(['boursobank', 'revolut']);
 const AiRuleMatchModeSchema = z.enum(['contains', 'starts_with', 'exact', 'regex']);
 
 export const AiBackfillRunStatusSchema = z.enum([
@@ -73,6 +74,8 @@ export const AiReviewItemSchema = z.object({
   currency: AiCurrencySchema,
   amount_eur_cents: AiSafeIntSchema,
   account_id: z.string().uuid(),
+  bank: AiBankSchema.optional(),
+  account_nickname: z.string().trim().min(1).max(80).optional(),
   suggested_category_id: z.string().uuid(),
   suggested_subcategory_id: z.string().uuid().nullable(),
   suggested_category_name: z.string().trim().min(1).max(64),
