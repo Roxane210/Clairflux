@@ -1,5 +1,14 @@
-import { formatMoney, toCents, type Account, type Currency, type Transaction } from '@clairflux/shared';
-import { memo, useCallback, useMemo, type ReactElement } from 'react';
+import {
+  computeReconciliationSummary,
+  formatMoney,
+  toCents,
+  type Account,
+  type BalanceAnchor,
+  type Currency,
+  type Transaction,
+  type UpsertBalanceAnchorBody,
+} from '@clairflux/shared';
+import { memo, useCallback, useMemo, useState, type ReactElement } from 'react';
 import {
   Area,
   AreaChart,
@@ -10,6 +19,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import type { BalanceAnchorActionResult } from '../../offline/useOfflineStore';
+import { BalanceAnchorsDialog } from './BalanceAnchorsDialog';
 import {
   buildCumulativeBalanceSeries,
   buildMonthlyExpenseSeries,
@@ -22,12 +33,20 @@ import {
 export interface DashboardChartsProps {
   readonly accounts: readonly Account[];
   readonly transactions: readonly Transaction[];
+  readonly balanceAnchors?: readonly BalanceAnchor[] | undefined;
   readonly bankFilter: DashboardBankFilter;
   readonly currencyMode: CurrencyViewMode;
   readonly comparisonMode: ExpenseComparisonMode;
   readonly dateBounds: ResolvedDateBounds;
+  readonly isOnline?: boolean | undefined;
   readonly prefersReducedMotion: boolean;
   readonly onChangeComparisonMode: (mode: ExpenseComparisonMode) => void;
+  readonly onUpsertBalanceAnchor?:
+    | ((payload: UpsertBalanceAnchorBody) => Promise<BalanceAnchorActionResult>)
+    | undefined;
+  readonly onDeleteBalanceAnchor?:
+    | ((id: string) => Promise<BalanceAnchorActionResult>)
+    | undefined;
 }
 
 interface TooltipPayloadEntry {
@@ -98,13 +117,18 @@ function formatSignedPercentDelta(current: number, baseline: number): string {
 export const DashboardCharts = memo(function DashboardCharts({
   accounts,
   transactions,
+  balanceAnchors = [],
   bankFilter,
   currencyMode,
   comparisonMode,
   dateBounds,
+  isOnline = true,
   prefersReducedMotion,
   onChangeComparisonMode,
+  onUpsertBalanceAnchor,
+  onDeleteBalanceAnchor,
 }: DashboardChartsProps): ReactElement {
+  const [anchorsDialogOpen, setAnchorsDialogOpen] = useState<boolean>(false);
   const displayCurrency: Currency = currencyMode === 'usd_only' ? 'USD' : 'EUR';
   const isDaily = dateBounds.granularity === 'day';
 
@@ -116,8 +140,21 @@ export const DashboardCharts = memo(function DashboardCharts({
         bankFilter,
         currencyMode,
         dateBounds,
+        balanceAnchors,
       ),
-    [accounts, transactions, bankFilter, currencyMode, dateBounds],
+    [accounts, transactions, bankFilter, currencyMode, dateBounds, balanceAnchors],
+  );
+
+  const reconciliationSummary = useMemo(
+    () =>
+      computeReconciliationSummary(
+        accounts,
+        balanceAnchors,
+        transactions,
+        bankFilter,
+        currencyMode,
+      ),
+    [accounts, balanceAnchors, transactions, bankFilter, currencyMode],
   );
 
   const expenseSeries = useMemo(
@@ -153,14 +190,47 @@ export const DashboardCharts = memo(function DashboardCharts({
         <div className="cf-charts-grid">
           <section className="cf-surface cf-chart-card" aria-labelledby="chart-balance-title">
             <div className="cf-chart-controls">
-              <h2 id="chart-balance-title" style={{ fontSize: '1rem' }}>
-                {isDaily
-                  ? `Solde bancaire cumulé — jour par jour (${displayCurrency})`
-                  : `Solde bancaire cumulé (${displayCurrency})`}
-              </h2>
-              <span style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-                {currencyMode === 'usd_only' ? 'Natifs USD uniquement' : 'Taux historique figé'}
-              </span>
+              <div>
+                <h2 id="chart-balance-title" style={{ fontSize: '1rem' }}>
+                  {isDaily
+                    ? `Solde bancaire cumulé — jour par jour (${displayCurrency})`
+                    : `Solde bancaire cumulé (${displayCurrency})`}
+                </h2>
+                <p
+                  style={{
+                    fontSize: '0.75rem',
+                    fontWeight: reconciliationSummary.total_anchor_count > 0 ? 600 : 400,
+                    color:
+                      reconciliationSummary.discrepancy_segments > 0
+                        ? 'var(--danger)'
+                        : reconciliationSummary.total_segments > 0
+                          ? 'var(--accent)'
+                          : 'var(--text-secondary)',
+                  }}
+                >
+                  {reconciliationSummary.total_anchor_count === 0
+                    ? 'Basé sur les relevés PDF (aucun solde réel saisi)'
+                    : reconciliationSummary.discrepancy_segments > 0
+                      ? `Écart de réconciliation détecté (${reconciliationSummary.discrepancy_segments} période(s))`
+                      : reconciliationSummary.total_segments > 0
+                        ? `Ancré sur ${reconciliationSummary.anchored_account_count} compte(s) · Réconcilié`
+                        : `Ancré sur ${reconciliationSummary.anchored_account_count} compte(s)`}
+                </p>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' }}>
+                <span style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+                  {currencyMode === 'usd_only' ? 'Natifs USD uniquement' : 'Taux historique figé'}
+                </span>
+                {onUpsertBalanceAnchor !== undefined && onDeleteBalanceAnchor !== undefined ? (
+                  <button
+                    type="button"
+                    className="cf-btn"
+                    onClick={() => setAnchorsDialogOpen(true)}
+                  >
+                    Soldes réels &amp; réconciliation
+                  </button>
+                ) : null}
+              </div>
             </div>
 
             <div className="cf-chart-frame">
@@ -296,6 +366,19 @@ export const DashboardCharts = memo(function DashboardCharts({
           </section>
         </div>
       </div>
+
+      {onUpsertBalanceAnchor !== undefined && onDeleteBalanceAnchor !== undefined ? (
+        <BalanceAnchorsDialog
+          open={anchorsDialogOpen}
+          accounts={accounts}
+          transactions={transactions}
+          balanceAnchors={balanceAnchors}
+          isOnline={isOnline}
+          onClose={() => setAnchorsDialogOpen(false)}
+          onUpsertAnchor={onUpsertBalanceAnchor}
+          onDeleteAnchor={onDeleteBalanceAnchor}
+        />
+      ) : null}
     </div>
   );
 });

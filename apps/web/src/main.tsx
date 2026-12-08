@@ -177,9 +177,18 @@ function ClairFluxApp(): ReactElement {
             bankFilter,
             currencyMode,
             dateBounds,
+            dataset.balanceAnchors,
           )
         : null,
-    [activeTab.kind, dataset.accounts, dataset.transactions, bankFilter, currencyMode, dateBounds],
+    [
+      activeTab.kind,
+      dataset.accounts,
+      dataset.transactions,
+      dataset.balanceAnchors,
+      bankFilter,
+      currencyMode,
+      dateBounds,
+    ],
   );
 
   const { selectedTx, selectedAccount, currentNote } = useMemo(
@@ -327,12 +336,16 @@ function ClairFluxApp(): ReactElement {
               <DashboardCharts
                 accounts={dataset.accounts}
                 transactions={dataset.transactions}
+                balanceAnchors={dataset.balanceAnchors}
                 bankFilter={bankFilter}
                 currencyMode={currencyMode}
                 comparisonMode={comparisonMode}
                 dateBounds={dateBounds}
+                isOnline={isOnline}
                 prefersReducedMotion={prefersReducedMotion}
                 onChangeComparisonMode={setComparisonMode}
+                onUpsertBalanceAnchor={store.upsertBalanceAnchor}
+                onDeleteBalanceAnchor={store.deleteBalanceAnchor}
               />
             </Suspense>
             <Suspense fallback={<ChartsSkeleton />}>

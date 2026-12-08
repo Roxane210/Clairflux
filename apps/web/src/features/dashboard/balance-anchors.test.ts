@@ -9,6 +9,8 @@ import {
   type DeltaSyncResponse,
   type Transaction,
 } from '@clairflux/shared';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { applyDeltaToDataset, type FetchLike } from '../../offline/deltaSyncEngine';
 import { ClairFluxDatasetSchema, createMemoryOfflineStore } from '../../offline/indexedDbStore';
@@ -16,6 +18,8 @@ import {
   BALANCE_ANCHOR_OFFLINE_MESSAGE,
   createOfflineController,
 } from '../../offline/useOfflineStore';
+import { BalanceAnchorsDialog, parseDecimalMoneyToCents } from './BalanceAnchorsDialog';
+import { DashboardCharts } from './DashboardCharts';
 import {
   INITIAL_SEED_DATASET,
   buildCumulativeBalanceSeries,
@@ -244,5 +248,88 @@ describe('Lot 2C — Store hors-ligne, Delta Sync & Courbe/KPI ancrés sur solde
     // Total KPI across all accounts: Bourso anchored latest (195000) + Revolut unanchored (50000) = 245000
     const kpi = computeKpiMetrics(accounts, transactions, 'all', 'eur_consolidated', bounds, anchors);
     expect(kpi.balanceCents).toBe(245000);
+  });
+
+  it('rend DashboardCharts et BalanceAnchorsDialog avec états Réconcilié, Écart, parsing décimal et garde hors-ligne', () => {
+    expect(parseDecimalMoneyToCents('2 450,50')).toBe(245050);
+    expect(parseDecimalMoneyToCents('-642.10')).toBe(-64210);
+    expect(parseDecimalMoneyToCents('abc')).toBeNull();
+
+    const reconciledAnchors: readonly BalanceAnchor[] = [
+      {
+        id: ANCHOR_1_ID,
+        account_id: ACC_BOURSO.id,
+        anchor_date: '2026-11-10',
+        balance_cents: 200000,
+        balance_eur_cents: 200000,
+        currency: 'EUR',
+        note: 'Relevé mi-mois',
+        revision: toSyncRevision(1),
+        updated_at: '2026-11-10T18:00:00.000Z',
+      },
+      {
+        id: ANCHOR_2_ID,
+        account_id: ACC_BOURSO.id,
+        anchor_date: '2026-11-15',
+        balance_cents: 200000,
+        balance_eur_cents: 200000,
+        currency: 'EUR',
+        note: 'Pointage final',
+        revision: toSyncRevision(2),
+        updated_at: '2026-11-15T18:00:00.000Z',
+      },
+    ];
+
+    const bounds = resolveDateBounds(
+      { preset: 'custom', from: '2026-11-01', to: '2026-11-30' },
+      [],
+    );
+
+    const chartsReconciledHtml = renderToStaticMarkup(
+      createElement(DashboardCharts, {
+        accounts: [ACC_BOURSO],
+        transactions: [],
+        balanceAnchors: reconciledAnchors,
+        bankFilter: 'boursobank',
+        currencyMode: 'eur_consolidated',
+        comparisonMode: 'none',
+        dateBounds: bounds,
+        isOnline: true,
+        prefersReducedMotion: true,
+        onChangeComparisonMode: () => undefined,
+        onUpsertBalanceAnchor: async () => ({ ok: true, message: 'OK' }),
+        onDeleteBalanceAnchor: async () => ({ ok: true, message: 'OK' }),
+      }),
+    );
+
+    expect(chartsReconciledHtml).toContain('Soldes réels &amp; réconciliation');
+    expect(chartsReconciledHtml).toContain('Ancré sur 1 compte(s) · Réconcilié');
+
+    const discrepancyAnchors: readonly BalanceAnchor[] = [
+      reconciledAnchors[0]!,
+      {
+        ...reconciledAnchors[1]!,
+        balance_cents: 192500,
+        balance_eur_cents: 192500,
+      },
+    ];
+
+    const dialogDiscrepancyHtml = renderToStaticMarkup(
+      createElement(BalanceAnchorsDialog, {
+        open: true,
+        accounts: [ACC_BOURSO],
+        transactions: [],
+        balanceAnchors: discrepancyAnchors,
+        isOnline: false,
+        onClose: () => undefined,
+        onUpsertAnchor: async () => ({ ok: true, message: 'OK' }),
+        onDeleteAnchor: async () => ({ ok: true, message: 'OK' }),
+      }),
+    );
+
+    expect(dialogDiscrepancyHtml).toContain('Soldes réels de référence &amp; réconciliation');
+    expect(dialogDiscrepancyHtml).toContain('Écart : -75,00');
+    expect(dialogDiscrepancyHtml).toContain('Relevé PDF manquant ou opération non extraite');
+    expect(dialogDiscrepancyHtml).toContain('Connexion requise');
   });
 });

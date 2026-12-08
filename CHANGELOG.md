@@ -4,10 +4,15 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
-## [Unreleased] — Lot 1 : Provenance bancaire & Cash Flow agrandi
+## [Unreleased]
 
+### Lot 1 : Provenance bancaire & Cash Flow agrandi
 - **Banque d'origine dans Transactions et la Boîte de révision IA (`packages/shared`, `apps/api`, `apps/web`)** : affichage visuel systématique de la banque (**BoursoBank** / **Revolut**) sur chaque opération du grand livre (desktop & mobile) et sur chaque carte de la boîte de révision IA (avec nom du compte associé).
 - **Graphique Cash Flow & Taux d'épargne agrandi (`apps/web`)** : passage en pleine largeur dans l'onglet **Synthèse** et agrandissement du diagramme Sankey (`1120 × 500`, étiquettes et colonnes plus lisibles).
+
+### Lot 2 : Ancres multi-dates de solde réel & réconciliation
+- **Points de contrôle de solde réel par compte (`packages/shared`, `apps/api`, `apps/web`)** : nouvelle table additive `account_balance_anchors` + API `/api/balance-anchors` + Delta Sync permettant de saisir un ou plusieurs soldes exacts datés par compte depuis **Synthèse > Soldes réels & réconciliation**.
+- **Courbe ancrée sans dérive & contrôle d'écart multi-dates** : la courbe **Solde bancaire cumulé** et le KPI **Solde consolidé** s'ancrent directement sur vos soldes réels saisis (les nouveaux imports PDF ne les écrasent plus), et chaque paire de dates consécutives sur un compte affiche automatiquement le statut **Réconcilié (`0,00 €` d'écart)** ou l'**Écart détecté**.
 
 ---
 

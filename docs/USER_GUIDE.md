@@ -60,6 +60,8 @@ En haut de **Synthèse** (et de **Transactions**), le bandeau de filtres vous pe
 
 ### Lire les graphiques d'évolution et les alertes budgets
 1. **Graphique 1 — Solde bancaire cumulé** : montre l'évolution de votre trésorerie sur la période (en courbe continue, jour par jour ou mois par mois). Survolez ou touchez un point pour voir le montant exact.
+   - **Ancres de solde réel & réconciliation** : cliquez sur **Soldes réels & réconciliation** pour saisir un ou plusieurs soldes exacts datés par compte (fin de journée). La courbe et le solde consolidé utilisent alors vos soldes réels comme points fixes (les nouveaux relevés PDF ne les écrasent pas).
+   - **Contrôle d'écart entre deux dates** : dès que deux dates sont saisies sur un même compte, ClairFlux vérifie si vos opérations PDF expliquent exactement le passage d'un solde à l'autre (**Réconcilié**) ou signale un éventuel relevé manquant (**Écart détecté**).
 2. **Graphique 2 — Dépenses (hors transferts internes)** : affiche vos dépenses et propose **3 modes de comparaison** en un clic :
    - **Sans comparaison** : uniquement vos dépenses de la période.
    - **Période précédente (M-1)** : compare avec le mois précédent.
