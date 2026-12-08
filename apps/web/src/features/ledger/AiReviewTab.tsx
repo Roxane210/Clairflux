@@ -6,17 +6,23 @@ import {
   type AiReviewItem,
   type AiRuleSuggestion,
   type Category,
+  type DetectedTransferPair,
   type ResolveAiReviewDecision,
+  type ResolveTransferPairBody,
+  type Transaction,
 } from '@clairflux/shared';
 import { memo, useMemo, useState, type ReactElement } from 'react';
-import type { AiActionResult } from '../../offline/useOfflineStore';
+import type { AiActionResult, TransferActionResult } from '../../offline/useOfflineStore';
 import { BANK_LABELS } from '../dashboard/types';
 import { CategoryTwoLevelSelect, type CategoryTwoLevelPair } from './CategorySelectors';
+import { TransferReconciliationPanel } from './TransferReconciliationPanel';
 
 export interface AiReviewTabProps {
   readonly items: readonly AiReviewItem[];
   readonly suggestions: readonly AiRuleSuggestion[];
   readonly accounts?: readonly Account[] | undefined;
+  readonly transactions?: readonly Transaction[] | undefined;
+  readonly pendingTransferPairs?: readonly DetectedTransferPair[] | undefined;
   readonly categories?: readonly Category[] | undefined;
   readonly isOnline: boolean;
   readonly isAiLoading: boolean;
@@ -24,6 +30,11 @@ export interface AiReviewTabProps {
   readonly onResolveDecisions: (decisions: readonly ResolveAiReviewDecision[]) => Promise<AiActionResult>;
   readonly onAcceptSuggestion: (id: string) => Promise<AiActionResult>;
   readonly onDismissSuggestion: (id: string) => Promise<AiActionResult>;
+  readonly onReconcileTransfers?: (() => Promise<TransferActionResult>) | undefined;
+  readonly onResolveTransferPair?:
+    | ((payload: ResolveTransferPairBody) => Promise<TransferActionResult>)
+    | undefined;
+  readonly onUnmarkTransferGroup?: ((transferGroupId: string) => Promise<TransferActionResult>) | undefined;
 }
 
 const HEADER_ROW_STYLE = {
@@ -42,6 +53,8 @@ export const AiReviewTab = memo(function AiReviewTab({
   items,
   suggestions,
   accounts = [],
+  transactions = [],
+  pendingTransferPairs = [],
   categories,
   isOnline,
   isAiLoading,
@@ -49,6 +62,9 @@ export const AiReviewTab = memo(function AiReviewTab({
   onResolveDecisions,
   onAcceptSuggestion,
   onDismissSuggestion,
+  onReconcileTransfers,
+  onResolveTransferPair,
+  onUnmarkTransferGroup,
 }: AiReviewTabProps): ReactElement {
   const [editingTxId, setEditingTxId] = useState<string | null>(null);
   const [selectedIdByTx, setSelectedIdByTx] = useState<Readonly<Record<string, string>>>({});
@@ -220,6 +236,21 @@ export const AiReviewTab = memo(function AiReviewTab({
           })}
         </div>
       )}
+
+      {onReconcileTransfers !== undefined &&
+      onResolveTransferPair !== undefined &&
+      onUnmarkTransferGroup !== undefined ? (
+        <TransferReconciliationPanel
+          accounts={accounts}
+          transactions={transactions}
+          pendingTransferPairs={pendingTransferPairs}
+          isOnline={isOnline}
+          isAiLoading={isAiLoading}
+          onReconcileTransfers={onReconcileTransfers}
+          onResolveTransferPair={onResolveTransferPair}
+          onUnmarkTransferGroup={onUnmarkTransferGroup}
+        />
+      ) : null}
 
       <div style={HEADER_ROW_STYLE}>
         <div>

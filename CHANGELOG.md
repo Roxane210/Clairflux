@@ -14,6 +14,10 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 - **Points de contrôle de solde réel par compte (`packages/shared`, `apps/api`, `apps/web`)** : nouvelle table additive `account_balance_anchors` + API `/api/balance-anchors` + Delta Sync permettant de saisir un ou plusieurs soldes exacts datés par compte depuis **Synthèse > Soldes réels & réconciliation**.
 - **Courbe ancrée sans dérive & contrôle d'écart multi-dates** : la courbe **Solde bancaire cumulé** et le KPI **Solde consolidé** s'ancrent directement sur vos soldes réels saisis (les nouveaux imports PDF ne les écrasent plus), et chaque paire de dates consécutives sur un compte affiche automatiquement le statut **Réconcilié (`0,00 €` d'écart)** ou l'**Écart détecté**.
 
+### Lot 3 : Réconciliation hybride des virements inter-comptes (`gemini-decision-1`)
+- **Détection & appariement 1-à-1 hybride (`packages/shared`, `apps/sync-worker`, `apps/api`)** : détection des virements sortants/entrants entre vos comptes BoursoBank et Revolut avec marquage automatique des paires exactes ou validées à `>= 85 %` par `gemini-decision-1` (`/internal/ai/transfer-decisions`, masquage des IBAN).
+- **Confirmation 1 clic & annulation réversible (`apps/web`)** : nouvel encart **Virements entre vos comptes** dans **`Transactions > À réviser (IA)`** permettant de confirmer ou d'écarter les cas ambigus (EUR/USD, décalages, frais) en 1 clic et d'annuler à tout moment un transfert réconcilié pour assainir vos revenus et dépenses partout (Synthèse, Cash Flow, Budget).
+
 ---
 
 ## [1.2.0] - 2026-12-05 — Catégorisation IA via Gemini Decisions API (`gemini-decision-1`)

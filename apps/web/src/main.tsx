@@ -430,6 +430,10 @@ function ClairFluxApp(): ReactElement {
               onResolveAiReviewDecisions={resolveAiReviewDecisions}
               onAcceptAiRuleSuggestion={acceptAiRuleSuggestion}
               onDismissAiRuleSuggestion={dismissAiRuleSuggestion}
+              pendingTransferPairs={store.pendingTransferPairs}
+              onReconcileTransfers={() => store.reconcileTransfers(true)}
+              onResolveTransferPair={store.resolveTransferPair}
+              onUnmarkTransferGroup={store.unmarkTransferGroup}
             />
           </Suspense>
         );

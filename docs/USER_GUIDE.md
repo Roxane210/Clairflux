@@ -257,6 +257,13 @@ Lorsque vous classez ou recevez au moins **3 opérations similaires** d'un même
 - Cliquez sur **Accepter** en 1 clic pour transformer ce commerçant en règle permanente (et classer automatiquement l'historique non verrouillé) : **les mois suivants, ce commerçant sera classé instantanément et gratuitement sans jamais appeler l'IA**.
 - Cliquez sur **Ignorer** si vous ne souhaitez pas créer de règle pour ce libellé.
 
+### Réconcilier vos virements entre comptes (`Transactions > À réviser (IA)`)
+Pour éviter qu'un virement mensuel entre **BoursoBank** et **Revolut** ne gonfle artificiellement vos revenus ou vos dépenses :
+- Cliquez sur **Analyser & réconcilier (IA)** dans l'encart **Virements entre vos comptes**.
+- Les paires exactes (ou validées à `>= 85 %` par Gemini) sont marquées automatiquement en **Transfert interne**.
+- Les cas ambigus (change EUR/USD, décalage de dates, frais) vous sont proposés en **confirmation 1 clic** (**Confirmer transfert** ou **C'est un vrai revenu / opération**).
+- En cas d'erreur, dépliez **Virements réconciliés** puis cliquez sur **Annuler ce transfert**.
+
 ---
 
 ## 7. Synchroniser Google Drive manuellement et installer l'APK Android

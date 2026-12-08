@@ -9,6 +9,7 @@ import {
   BudgetMonthlyOverrideSchema,
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
   CategorySchema,
+  ReconcileTransfersResponseSchema,
   RecurringSeriesSchema,
   parseRuleId,
   toSyncRevision,
@@ -27,10 +28,12 @@ import {
   type Category,
   type CategoryId,
   type CreateRecurringSeriesBody,
+  type DetectedTransferPair,
   type DriveSyncRunSummary,
   type GenerateAiMonthlyBriefBody,
   type RecurringSeries,
   type ResolveAiReviewDecision,
+  type ResolveTransferPairBody,
   type RuleId,
   type Transaction,
   type TransactionId,
@@ -83,6 +86,9 @@ export const AI_BRIEF_OFFLINE_MESSAGE =
 export const BALANCE_ANCHOR_OFFLINE_MESSAGE =
   'La gestion des soldes réels de référence nécessite une connexion active.' as const;
 
+export const TRANSFER_OFFLINE_MESSAGE =
+  'La réconciliation des virements inter-comptes nécessite une connexion active.' as const;
+
 export interface AiBackfillStatusSummary {
   readonly run: AiCategorizationRun | null;
   readonly pending_review_count: number;
@@ -103,6 +109,10 @@ export type RecurringActionResult =
 
 export type BalanceAnchorActionResult =
   | { readonly ok: true; readonly message: string; readonly anchor?: BalanceAnchor | undefined }
+  | { readonly ok: false; readonly message: string };
+
+export type TransferActionResult =
+  | { readonly ok: true; readonly message: string }
   | { readonly ok: false; readonly message: string };
 
 export type AiBriefActionResult =
@@ -165,6 +175,7 @@ export interface OfflineStoreApi {
   readonly aiBackfillStatus: AiBackfillStatusSummary | null;
   readonly aiReviewItems: readonly AiReviewItem[];
   readonly aiRuleSuggestions: readonly AiRuleSuggestion[];
+  readonly pendingTransferPairs: readonly DetectedTransferPair[];
   readonly isAiLoading: boolean;
   readonly saveQuickNote: (transactionId: TransactionId, content: string) => Promise<void>;
   readonly updateManualCategory: (
@@ -212,6 +223,11 @@ export interface OfflineStoreApi {
     payload: UpsertBalanceAnchorBody,
   ) => Promise<BalanceAnchorActionResult>;
   readonly deleteBalanceAnchor: (id: string) => Promise<BalanceAnchorActionResult>;
+  readonly reconcileTransfers: (useAi?: boolean) => Promise<TransferActionResult>;
+  readonly resolveTransferPair: (
+    payload: ResolveTransferPairBody,
+  ) => Promise<TransferActionResult>;
+  readonly unmarkTransferGroup: (transferGroupId: string) => Promise<TransferActionResult>;
   readonly generateAiMonthlyBrief: (
     payload: GenerateAiMonthlyBriefBody,
   ) => Promise<AiBriefActionResult>;
@@ -228,6 +244,7 @@ export interface OfflineStoreState {
   readonly aiBackfillStatus: AiBackfillStatusSummary | null;
   readonly aiReviewItems: readonly AiReviewItem[];
   readonly aiRuleSuggestions: readonly AiRuleSuggestion[];
+  readonly pendingTransferPairs: readonly DetectedTransferPair[];
   readonly isAiLoading: boolean;
 }
 
@@ -287,6 +304,9 @@ export interface OfflineController {
   deleteRecurringSeries(id: string): Promise<RecurringActionResult>;
   upsertBalanceAnchor(payload: UpsertBalanceAnchorBody): Promise<BalanceAnchorActionResult>;
   deleteBalanceAnchor(id: string): Promise<BalanceAnchorActionResult>;
+  reconcileTransfers(useAi?: boolean): Promise<TransferActionResult>;
+  resolveTransferPair(payload: ResolveTransferPairBody): Promise<TransferActionResult>;
+  unmarkTransferGroup(transferGroupId: string): Promise<TransferActionResult>;
   generateAiMonthlyBrief(payload: GenerateAiMonthlyBriefBody): Promise<AiBriefActionResult>;
   syncFromServer(): Promise<void>;
   flushNow(): Promise<void>;
@@ -393,6 +413,7 @@ export function createOfflineController(
     aiBackfillStatus: null,
     aiReviewItems: [],
     aiRuleSuggestions: initialSeed.ai_rule_suggestions ?? [],
+    pendingTransferPairs: [],
     isAiLoading: false,
   };
 
@@ -1451,6 +1472,96 @@ export function createOfflineController(
       return finalizeCategoryDataset(nextDataset, 'Solde réel de référence supprimé.');
     }
 
+    async function reconcileTransfers(useAi = true): Promise<TransferActionResult> {
+      if (!state.isOnline) {
+        emit({ syncMessage: TRANSFER_OFFLINE_MESSAGE });
+        return { ok: false, message: TRANSFER_OFFLINE_MESSAGE };
+      }
+
+      emit({ isAiLoading: true });
+      try {
+        const apiOutcome = await requestJsonApi(
+          '/api/transfers/reconcile',
+          'POST',
+          { use_ai: useAi },
+          'Impossible d’analyser les virements inter-comptes',
+          TRANSFER_OFFLINE_MESSAGE,
+        );
+        if (!apiOutcome.ok) {
+          return apiOutcome;
+        }
+
+        const parsed = ReconcileTransfersResponseSchema.safeParse(apiOutcome.json);
+        if (!parsed.success) {
+          const msg = 'Réponse de réconciliation des virements non conforme au contrat Zod.';
+          emit({ syncMessage: msg });
+          return { ok: false, message: msg };
+        }
+
+        if (parsed.data.auto_reconciled_count > 0) {
+          await syncFromServer();
+        }
+
+        const message =
+          parsed.data.auto_reconciled_count > 0 || parsed.data.pending_review_pairs.length > 0
+            ? `${parsed.data.auto_reconciled_count} virement(s) réconcilié(s) automatiquement${parsed.data.auto_reconciled_by_ai_count > 0 ? ` (dont ${parsed.data.auto_reconciled_by_ai_count} via IA)` : ''}, ${parsed.data.pending_review_pairs.length} paire(s) à confirmer.`
+            : 'Aucun nouveau virement inter-comptes détecté.';
+
+        emit({
+          pendingTransferPairs: parsed.data.pending_review_pairs,
+          syncMessage: message,
+        });
+        return { ok: true, message };
+      } finally {
+        emit({ isAiLoading: false });
+      }
+    }
+
+    async function resolveTransferPair(
+      payload: ResolveTransferPairBody,
+    ): Promise<TransferActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/transfers/resolve',
+        'POST',
+        { ...payload },
+        'Impossible d’enregistrer votre choix sur ce virement',
+        TRANSFER_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      const pairKey = `${payload.debit_tx_id}:${payload.credit_tx_id}`;
+      emit({
+        pendingTransferPairs: state.pendingTransferPairs.filter((p) => p.pair_key !== pairKey),
+      });
+      await syncFromServer();
+      const message =
+        payload.action === 'confirm_transfer'
+          ? 'Virement interne confirmé et exclu des revenus/dépenses.'
+          : 'Paire écartée : opérations conservées comme mouvements normaux.';
+      emit({ syncMessage: message });
+      return { ok: true, message };
+    }
+
+    async function unmarkTransferGroup(transferGroupId: string): Promise<TransferActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/transfers/unmark',
+        'POST',
+        { transfer_group_id: transferGroupId },
+        'Impossible d’annuler ce transfert interne',
+        TRANSFER_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      await syncFromServer();
+      const message = 'Transfert interne annulé : les deux opérations redeviennent normales.';
+      emit({ syncMessage: message });
+      return { ok: true, message };
+    }
+
     return {
       getState(): OfflineStoreState {
       return state;
@@ -1892,6 +2003,9 @@ export function createOfflineController(
     deleteRecurringSeries,
     upsertBalanceAnchor,
     deleteBalanceAnchor,
+    reconcileTransfers,
+    resolveTransferPair,
+    unmarkTransferGroup,
     generateAiMonthlyBrief,
     syncFromServer,
     flushNow,
@@ -2073,6 +2187,18 @@ export function useOfflineStore(
     (id: string) => controller.deleteBalanceAnchor(id),
     [controller],
   );
+  const reconcileTransfers = useCallback(
+    (useAi = true) => controller.reconcileTransfers(useAi),
+    [controller],
+  );
+  const resolveTransferPair = useCallback(
+    (payload: ResolveTransferPairBody) => controller.resolveTransferPair(payload),
+    [controller],
+  );
+  const unmarkTransferGroup = useCallback(
+    (transferGroupId: string) => controller.unmarkTransferGroup(transferGroupId),
+    [controller],
+  );
   const generateAiMonthlyBrief = useCallback(
     (payload: GenerateAiMonthlyBriefBody) => controller.generateAiMonthlyBrief(payload),
     [controller],
@@ -2089,6 +2215,7 @@ export function useOfflineStore(
     aiBackfillStatus: state.aiBackfillStatus,
     aiReviewItems: state.aiReviewItems,
     aiRuleSuggestions: state.aiRuleSuggestions,
+    pendingTransferPairs: state.pendingTransferPairs,
     isAiLoading: state.isAiLoading,
     saveQuickNote,
     updateManualCategory,
@@ -2116,6 +2243,9 @@ export function useOfflineStore(
     deleteRecurringSeries,
     upsertBalanceAnchor,
     deleteBalanceAnchor,
+    reconcileTransfers,
+    resolveTransferPair,
+    unmarkTransferGroup,
     generateAiMonthlyBrief,
     syncFromServer,
     flushNow,

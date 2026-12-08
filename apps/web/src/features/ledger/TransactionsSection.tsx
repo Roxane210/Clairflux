@@ -5,7 +5,9 @@ import {
   type AiRuleSuggestion,
   type CategorizationRule,
   type Category,
+  type DetectedTransferPair,
   type ResolveAiReviewDecision,
+  type ResolveTransferPairBody,
   type RuleId,
   type Transaction,
   type TransactionId,
@@ -18,6 +20,7 @@ import type {
   CreateCategoryInput,
   DeleteCategoryInput,
   MergeCategoryInput,
+  TransferActionResult,
   UpdateCategoryInput,
 } from '../../offline/useOfflineStore';
 import {
@@ -66,6 +69,12 @@ export interface TransactionsSectionProps {
     | undefined;
   readonly onAcceptAiRuleSuggestion?: ((id: string) => Promise<AiActionResult>) | undefined;
   readonly onDismissAiRuleSuggestion?: ((id: string) => Promise<AiActionResult>) | undefined;
+  readonly pendingTransferPairs?: readonly DetectedTransferPair[] | undefined;
+  readonly onReconcileTransfers?: (() => Promise<TransferActionResult>) | undefined;
+  readonly onResolveTransferPair?:
+    | ((payload: ResolveTransferPairBody) => Promise<TransferActionResult>)
+    | undefined;
+  readonly onUnmarkTransferGroup?: ((transferGroupId: string) => Promise<TransferActionResult>) | undefined;
 }
 
 function formatCategorySourceSuffix(tx: Transaction): string {
@@ -124,6 +133,10 @@ export const TransactionsSection = memo(function TransactionsSection({
   onResolveAiReviewDecisions,
   onAcceptAiRuleSuggestion,
   onDismissAiRuleSuggestion,
+  pendingTransferPairs = [],
+  onReconcileTransfers,
+  onResolveTransferPair,
+  onUnmarkTransferGroup,
 }: TransactionsSectionProps): ReactElement {
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyWithNotes, setOnlyWithNotes] = useState(false);
@@ -212,6 +225,8 @@ export const TransactionsSection = memo(function TransactionsSection({
           items={aiReviewItems}
           suggestions={aiRuleSuggestions}
           accounts={accounts}
+          transactions={transactions}
+          pendingTransferPairs={pendingTransferPairs}
           categories={categories}
           isOnline={isOnline}
           isAiLoading={isAiLoading}
@@ -228,6 +243,9 @@ export const TransactionsSection = memo(function TransactionsSection({
             onDismissAiRuleSuggestion ??
             (async () => ({ ok: false, message: 'Action IA indisponible.' }))
           }
+          onReconcileTransfers={onReconcileTransfers}
+          onResolveTransferPair={onResolveTransferPair}
+          onUnmarkTransferGroup={onUnmarkTransferGroup}
         />
       ) : activeSubTab === 'categories' ? (
         <CategoriesTab
