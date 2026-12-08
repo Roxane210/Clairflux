@@ -73,12 +73,15 @@ import {
   PostSyncDeltaBodySchema,
   PutBudgetBodySchema,
   ReapplyRulesBodySchema,
+  ReconcileTransfersRequestSchema,
   RecurringSeriesIdParamSchema,
   ReorderRulesBodySchema,
   ResolveAiReviewBatchSchema,
+  ResolveTransferPairBodySchema,
   RuleIdParamSchema,
   TransactionIdParamSchema,
   TransactionsQuerySchema,
+  UnmarkTransferGroupBodySchema,
   UpdateCategoryBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpdateRuleBodySchema,
@@ -113,6 +116,8 @@ import {
   type TransactionPatchInput,
   type TransactionsFilter,
   type TransactionsRepository,
+  type TransferDecisionDispatcher,
+  type TransferReconciliationRepository,
 } from './contracts.js';
 
 export interface RouteDependencies {
@@ -131,6 +136,8 @@ export interface RouteDependencies {
   readonly aiMonthlyBriefDispatcher?: AiMonthlyBriefDispatcher | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
   readonly balanceAnchorsRepository?: BalanceAnchorsRepository | undefined;
+  readonly transferReconciliationRepository?: TransferReconciliationRepository | undefined;
+  readonly transferDecisionDispatcher?: TransferDecisionDispatcher | undefined;
   readonly apk?: ApkArtifactRepository | undefined;
 }
 
@@ -1166,6 +1173,37 @@ function createDefaultBalanceAnchorsRepository(getNow: () => Date): BalanceAncho
   };
 }
 
+function createDefaultTransferReconciliationRepository(): TransferReconciliationRepository {
+  return {
+    async reconcileTransfers() {
+      return {
+        auto_reconciled_count: 0,
+        auto_reconciled_by_ai_count: 0,
+        pending_review_pairs: [],
+        latest_revision: toSyncRevision(0),
+      };
+    },
+    async resolveTransferPair(input) {
+      return {
+        ok: true,
+        data: {
+          resolved_pair_key: `${input.debit_tx_id}:${input.credit_tx_id}`,
+          action: input.action,
+          transfer_group_id: input.action === 'confirm_transfer' ? randomUUID() : null,
+          latest_revision: toSyncRevision(0),
+        },
+      };
+    },
+    async unmarkTransferGroup() {
+      return {
+        ok: false,
+        reason: 'not_found',
+        message: 'Groupe de transfert interne introuvable.',
+      };
+    },
+  };
+}
+
 export function registerDomainRoutes(
   app: Hono<AppEnv>,
   deps: RouteDependencies,
@@ -1193,6 +1231,8 @@ export function registerDomainRoutes(
     deps.deltaMutationRepository ?? createDefaultDeltaMutationRepository();
   const balanceAnchorsRepo =
     deps.balanceAnchorsRepository ?? createDefaultBalanceAnchorsRepository(getNow);
+  const transferReconciliationRepo =
+    deps.transferReconciliationRepository ?? createDefaultTransferReconciliationRepository();
   const apkRepo = deps.apk ?? createDefaultApkRepository();
 
   // ==========================================================================
@@ -2736,6 +2776,90 @@ export function registerDomainRoutes(
     }
 
     const outcome = await balanceAnchorsRepo.deleteAnchor(parsedParam.data.id);
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  // ==========================================================================
+  // 10. Hybrid Inter-Account Transfer Reconciliation (/api/transfers/*)
+  // ==========================================================================
+  app.post('/api/transfers/reconcile', async (c) => {
+    const rawBody = await c.req.text();
+    let parsedJson: unknown = {};
+    if (rawBody.trim().length > 0) {
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return errorResponse(c, 400, 'BAD_REQUEST', 'Corps JSON malformé.');
+      }
+    }
+
+    const parsedBody = ReconcileTransfersRequestSchema.safeParse(parsedJson);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de réconciliation des virements invalides.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const result = await transferReconciliationRepo.reconcileTransfers(
+      parsedBody.data,
+      deps.transferDecisionDispatcher,
+    );
+    return c.json(result, 200);
+  });
+
+  app.post('/api/transfers/resolve', async (c) => {
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = ResolveTransferPairBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Décision de réconciliation de virement invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await transferReconciliationRepo.resolveTransferPair(parsedBody.data);
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  app.post('/api/transfers/unmark', async (c) => {
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UnmarkTransferGroupBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Identifiant de groupe de transfert invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await transferReconciliationRepo.unmarkTransferGroup(
+      parsedBody.data.transfer_group_id,
+    );
     if (!outcome.ok) {
       return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
     }

@@ -28,12 +28,15 @@ import {
   IsoDateSchema,
   IsoDateTimeSchema,
   IsoMonthSchema,
+  ReconcileTransfersRequestSchema,
   RecurringStatusSchema,
   ResolveAiReviewBatchSchema,
+  ResolveTransferPairBodySchema,
   RuleIdSchema,
   RuleMatchModeSchema,
   SyncRevisionSchema,
   TransactionIdSchema,
+  UnmarkTransferGroupBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpsertBudgetConfigBodySchema,
   UpsertBudgetOverrideBodySchema,
@@ -72,16 +75,20 @@ import {
   type CumulativeBalancePoint,
   type Currency,
   type DeltaSyncResponse,
+  type DetectedTransferPair,
   type DriveSyncFileStatus,
   type ExpenseComparisonItem,
   type ForecastHorizon,
   type ForecastResponse,
   type FxRateMicro,
   type GenerateAiMonthlyBriefBody,
+  type ReconcileTransfersResponse,
   type RecurringCalendarResponse,
   type RecurringSeries,
   type RecurringStatus,
   type ResolveAiReviewDecision,
+  type ResolveTransferPairAction,
+  type ResolveTransferPairBody,
   type RuleId,
   type RuleMatchMode,
   type SyncRevision,
@@ -2237,4 +2244,59 @@ export interface BalanceAnchorsRepository {
   listAnchors(accountId?: string): Promise<BalanceAnchorsListResult>;
   upsertAnchor(input: UpsertBalanceAnchorBody): Promise<UpsertBalanceAnchorOutcome>;
   deleteAnchor(id: string): Promise<DeleteBalanceAnchorOutcome>;
+}
+
+// ============================================================================
+// 10. Hybrid Inter-Account Transfer Reconciliation Contracts
+// ============================================================================
+
+export {
+  ReconcileTransfersRequestSchema,
+  ResolveTransferPairBodySchema,
+  UnmarkTransferGroupBodySchema,
+};
+
+export interface TransferDecisionItem {
+  readonly pair_key: string;
+  readonly verdict: 'internal_transfer' | 'external_operation';
+  readonly confidence_bp: number;
+  readonly reason: string;
+  readonly model: string;
+}
+
+export type TransferDecisionDispatchResult =
+  | { readonly ok: true; readonly decisions: readonly TransferDecisionItem[] }
+  | { readonly ok: false; readonly message: string };
+
+export interface TransferDecisionDispatcher {
+  evaluatePairs(pairs: readonly DetectedTransferPair[]): Promise<TransferDecisionDispatchResult>;
+}
+
+export interface ResolveTransferPairResult {
+  readonly resolved_pair_key: string;
+  readonly action: ResolveTransferPairAction;
+  readonly transfer_group_id: string | null;
+  readonly latest_revision: SyncRevision;
+}
+
+export type ResolveTransferPairOutcome =
+  | { readonly ok: true; readonly data: ResolveTransferPairResult }
+  | { readonly ok: false; readonly reason: 'not_found'; readonly message: string };
+
+export interface UnmarkTransferGroupResult {
+  readonly unmarked_count: number;
+  readonly latest_revision: SyncRevision;
+}
+
+export type UnmarkTransferGroupOutcome =
+  | { readonly ok: true; readonly data: UnmarkTransferGroupResult }
+  | { readonly ok: false; readonly reason: 'not_found'; readonly message: string };
+
+export interface TransferReconciliationRepository {
+  reconcileTransfers(
+    options: { readonly use_ai: boolean },
+    dispatcher?: TransferDecisionDispatcher,
+  ): Promise<ReconcileTransfersResponse>;
+  resolveTransferPair(input: ResolveTransferPairBody): Promise<ResolveTransferPairOutcome>;
+  unmarkTransferGroup(transferGroupId: string): Promise<UnmarkTransferGroupOutcome>;
 }

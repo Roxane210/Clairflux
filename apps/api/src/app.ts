@@ -60,6 +60,12 @@ import {
   type CreateRecurringSeriesOutcome,
   type DeleteBalanceAnchorOutcome,
   type RecurringSeriesMutationResult,
+  type ResolveTransferPairOutcome,
+  type TransferDecisionDispatchResult,
+  type TransferDecisionDispatcher,
+  type TransferDecisionItem,
+  type TransferReconciliationRepository,
+  type UnmarkTransferGroupOutcome,
   type UpdateRecurringSeriesOutcome,
   type UpsertBalanceAnchorOutcome,
   type UpsertBudgetConfigOutcome,
@@ -169,6 +175,12 @@ export type {
   GenerateAiMonthlyBriefOutcome,
   GetAiMonthlyBriefResult,
   RecurringSeriesMutationResult,
+  ResolveTransferPairOutcome,
+  TransferDecisionDispatchResult,
+  TransferDecisionDispatcher,
+  TransferDecisionItem,
+  TransferReconciliationRepository,
+  UnmarkTransferGroupOutcome,
   UpdateRecurringSeriesOutcome,
   UpsertBalanceAnchorOutcome,
   UpsertBudgetConfigOutcome,
@@ -335,6 +347,8 @@ export interface AppDependencies {
   readonly aiMonthlyBriefDispatcher?: AiMonthlyBriefDispatcher | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
   readonly balanceAnchorsRepository?: BalanceAnchorsRepository | undefined;
+  readonly transferReconciliationRepository?: TransferReconciliationRepository | undefined;
+  readonly transferDecisionDispatcher?: TransferDecisionDispatcher | undefined;
 }
 
 // ============================================================================

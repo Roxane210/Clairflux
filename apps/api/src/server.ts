@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -16,6 +16,8 @@ import {
   BudgetScopeSchema,
   CLAIRFLUX_BUILD_VERSION,
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
+  INTERNAL_TRANSFER_SUBCATEGORY_ID,
+  TRANSFERS_ROOT_CATEGORY_ID,
   UNCATEGORIZED_CATEGORY_ID,
   addMonthsToBudgetMonth,
   computeBudgetPlanForMonth,
@@ -26,6 +28,7 @@ import {
   computeRecurringCalendarForMonth,
   computeTopMerchants,
   convertToEurCents,
+  detectCandidateTransferPairs,
   extractMerchantPatternForRule,
   getBankForDriveFolder,
   isProtectedSystemCategory,
@@ -60,6 +63,7 @@ import {
   type CategoryId,
   type Currency,
   type DeltaSyncResponse,
+  type DetectedTransferPair,
   type RecurringSeries,
   type RecurringStatus,
   type RuleId,
@@ -146,6 +150,9 @@ import {
   type SessionRepository,
   type TransactionDetail,
   type TransactionPatchInput,
+  type TransferDecisionDispatcher,
+  type TransferDecisionItem,
+  type TransferReconciliationRepository,
 } from './routes/contracts.js';
 
 const DEFAULT_USD_TO_EUR_MICRO = 924_500;
@@ -1055,6 +1062,82 @@ export function createHttpAiMonthlyBriefDispatcher(options: {
               : 'Impossible de contacter le sync-worker pour générer le bilan IA.',
         };
       }
+    },
+  };
+}
+
+const WorkerTransferDecisionsResponseSchema = z.object({
+  decisions: z.array(
+    z.object({
+      pair_key: z.string().min(1),
+      verdict: z.enum(['internal_transfer', 'external_operation']),
+      confidence_bp: z.number().int().min(0).max(10000),
+      reason: z.string().max(240),
+      model: z.string().max(80),
+    }),
+  ),
+});
+
+const WORKER_TRANSFER_DECISIONS_TIMEOUT_MS = 20_000;
+
+export function createHttpTransferDecisionDispatcher(options: {
+  readonly syncWorkerUrl: string;
+  readonly internalWorkerToken: string;
+  readonly fetchFn?: typeof fetch | undefined;
+}): TransferDecisionDispatcher {
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+
+  return {
+    async evaluatePairs(pairs: readonly DetectedTransferPair[]) {
+      if (pairs.length === 0) {
+        return { ok: true, decisions: [] };
+      }
+
+      const decisions: TransferDecisionItem[] = [];
+      for (let i = 0; i < pairs.length; i += 50) {
+        const chunk = pairs.slice(i, i + 50);
+        try {
+          const response = await fetchFn(
+            `${options.syncWorkerUrl}/internal/ai/transfer-decisions`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Internal-Token': options.internalWorkerToken,
+                'X-Internal-Worker-Token': options.internalWorkerToken,
+              },
+              body: JSON.stringify({ pairs: chunk }),
+              signal: AbortSignal.timeout(WORKER_TRANSFER_DECISIONS_TIMEOUT_MS),
+            },
+          );
+
+          if (!response.ok) {
+            return {
+              ok: false,
+              message: `Le sync-worker a répondu HTTP ${response.status} sur /internal/ai/transfer-decisions.`,
+            };
+          }
+
+          const parsed = WorkerTransferDecisionsResponseSchema.safeParse(await response.json());
+          if (!parsed.success) {
+            return {
+              ok: false,
+              message: 'Réponse JSON invalide reçue de /internal/ai/transfer-decisions.',
+            };
+          }
+          decisions.push(...parsed.data.decisions);
+        } catch (err) {
+          return {
+            ok: false,
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Impossible de contacter sync-worker pour analyser les virements ambigus.',
+          };
+        }
+      }
+
+      return { ok: true, decisions };
     },
   };
 }
@@ -2409,6 +2492,267 @@ export function createNeonAppDependencies(
           data: {
             deleted_anchor_id: id,
             latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+  };
+
+  const transferReconciliationRepository: TransferReconciliationRepository = {
+    async reconcileTransfers(options, dispatcher) {
+      const txRows = await clients.httpDb
+        .select({
+          tx: transactions,
+          bank: accounts.bank,
+        })
+        .from(transactions)
+        .innerJoin(accounts, eq(transactions.accountId, accounts.id))
+        .where(and(isNull(transactions.deletedAt), isNull(accounts.deletedAt)));
+
+      const candidates = detectCandidateTransferPairs(
+        txRows.map(({ tx, bank }) => ({
+          id: tx.id,
+          account_id: tx.accountId,
+          bank,
+          booking_date: tx.bookingDate,
+          raw_label: tx.rawLabel,
+          clean_label: tx.cleanLabel,
+          amount_cents: tx.amountCents,
+          currency: tx.currency,
+          amount_eur_cents: tx.amountEurCents,
+          is_internal_transfer: tx.isInternalTransfer,
+          is_manual_transfer_override: tx.isManualTransferOverride,
+          transfer_group_id: tx.transferGroupId,
+        })),
+      );
+
+      const autoPairs: DetectedTransferPair[] = [];
+      const ambiguousPairs: DetectedTransferPair[] = [];
+      for (const pair of candidates) {
+        if (pair.tier === 'auto_exact') {
+          autoPairs.push(pair);
+        } else {
+          ambiguousPairs.push(pair);
+        }
+      }
+
+      const aiDecisionsByKey = new Map<string, TransferDecisionItem>();
+      if (options.use_ai && dispatcher !== undefined && ambiguousPairs.length > 0) {
+        const aiResult = await dispatcher.evaluatePairs(ambiguousPairs);
+        if (aiResult.ok) {
+          for (const decision of aiResult.decisions) {
+            aiDecisionsByKey.set(decision.pair_key, decision);
+          }
+        }
+      }
+
+      const aiPromotedPairs: DetectedTransferPair[] = [];
+      const pendingReviewPairs: DetectedTransferPair[] = [];
+      for (const pair of ambiguousPairs) {
+        const decision = aiDecisionsByKey.get(pair.pair_key);
+        if (
+          decision !== undefined &&
+          decision.verdict === 'internal_transfer' &&
+          decision.confidence_bp >= 8500
+        ) {
+          aiPromotedPairs.push(pair);
+        } else {
+          pendingReviewPairs.push({
+            ...pair,
+            ai_confidence_bp: decision?.confidence_bp ?? null,
+            ai_reason: decision?.reason ?? null,
+            ai_model: decision?.model ?? null,
+          });
+        }
+      }
+
+      const allToCommit = [...autoPairs, ...aiPromotedPairs];
+      if (allToCommit.length === 0) {
+        return {
+          auto_reconciled_count: 0,
+          auto_reconciled_by_ai_count: 0,
+          pending_review_pairs: pendingReviewPairs,
+          latest_revision: await fetchLatestSyncRevision(clients),
+        };
+      }
+
+      const rowById = new Map(txRows.map(({ tx }) => [tx.id, tx]));
+      const now = new Date();
+      let latestRev = toSyncRevision(0);
+
+      await clients.poolDb.transaction(async (dbTx) => {
+        for (const pair of allToCommit) {
+          const debitRow = rowById.get(pair.debit_tx_id);
+          const creditRow = rowById.get(pair.credit_tx_id);
+          if (debitRow === undefined || creditRow === undefined) {
+            continue;
+          }
+          const groupId = randomUUID();
+          for (const row of [debitRow, creditRow]) {
+            const rev = await allocateNextRevision(dbTx);
+            latestRev = toSyncRevision(Math.max(latestRev, rev));
+            await dbTx
+              .update(transactions)
+              .set({
+                isInternalTransfer: true,
+                isManualTransferOverride: false,
+                transferGroupId: groupId,
+                ...(row.isManualCategory
+                  ? {}
+                  : {
+                      category: 'Transfert interne',
+                      categoryId: TRANSFERS_ROOT_CATEGORY_ID,
+                      subcategoryId: INTERNAL_TRANSFER_SUBCATEGORY_ID,
+                      categorySource: 'rule',
+                      aiReviewStatus: 'none',
+                    }),
+                revision: rev,
+                updatedAt: now,
+              })
+              .where(eq(transactions.id, row.id));
+          }
+        }
+      });
+
+      const effectiveLatest =
+        latestRev > 0 ? latestRev : await fetchLatestSyncRevision(clients);
+
+      return {
+        auto_reconciled_count: allToCommit.length,
+        auto_reconciled_by_ai_count: aiPromotedPairs.length,
+        pending_review_pairs: pendingReviewPairs,
+        latest_revision: effectiveLatest,
+      };
+    },
+
+    async resolveTransferPair(input) {
+      return clients.poolDb.transaction(async (dbTx) => {
+        const rows = await dbTx
+          .select()
+          .from(transactions)
+          .where(
+            and(
+              inArray(transactions.id, [input.debit_tx_id, input.credit_tx_id]),
+              isNull(transactions.deletedAt),
+            ),
+          );
+
+        if (rows.length < 2) {
+          return {
+            ok: false,
+            reason: 'not_found',
+            message: 'Une ou les deux opérations du virement sont introuvables.',
+          } as const;
+        }
+
+        const now = new Date();
+        const groupId = input.action === 'confirm_transfer' ? randomUUID() : null;
+        let latestRev = toSyncRevision(0);
+
+        for (const row of rows) {
+          const rev = await allocateNextRevision(dbTx);
+          latestRev = toSyncRevision(Math.max(latestRev, rev));
+
+          if (input.action === 'confirm_transfer') {
+            await dbTx
+              .update(transactions)
+              .set({
+                isInternalTransfer: true,
+                isManualTransferOverride: true,
+                transferGroupId: groupId,
+                ...(row.isManualCategory
+                  ? {}
+                  : {
+                      category: 'Transfert interne',
+                      categoryId: TRANSFERS_ROOT_CATEGORY_ID,
+                      subcategoryId: INTERNAL_TRANSFER_SUBCATEGORY_ID,
+                      categorySource: 'manual',
+                      aiReviewStatus: 'none',
+                    }),
+                revision: rev,
+                updatedAt: now,
+              })
+              .where(eq(transactions.id, row.id));
+          } else {
+            await dbTx
+              .update(transactions)
+              .set({
+                isInternalTransfer: false,
+                isManualTransferOverride: true,
+                transferGroupId: null,
+                revision: rev,
+                updatedAt: now,
+              })
+              .where(eq(transactions.id, row.id));
+          }
+        }
+
+        return {
+          ok: true,
+          data: {
+            resolved_pair_key: `${input.debit_tx_id}:${input.credit_tx_id}`,
+            action: input.action,
+            transfer_group_id: groupId,
+            latest_revision: latestRev,
+          },
+        } as const;
+      });
+    },
+
+    async unmarkTransferGroup(transferGroupId) {
+      return clients.poolDb.transaction(async (dbTx) => {
+        const rows = await dbTx
+          .select()
+          .from(transactions)
+          .where(
+            and(
+              eq(transactions.transferGroupId, transferGroupId),
+              isNull(transactions.deletedAt),
+            ),
+          );
+
+        if (rows.length === 0) {
+          return {
+            ok: false,
+            reason: 'not_found',
+            message: `Groupe de transfert introuvable : ${transferGroupId}.`,
+          } as const;
+        }
+
+        const now = new Date();
+        let latestRev = toSyncRevision(0);
+        for (const row of rows) {
+          const rev = await allocateNextRevision(dbTx);
+          latestRev = toSyncRevision(Math.max(latestRev, rev));
+          const resetTransferCat =
+            row.category === 'Transfert interne' ||
+            row.subcategoryId === INTERNAL_TRANSFER_SUBCATEGORY_ID;
+
+          await dbTx
+            .update(transactions)
+            .set({
+              isInternalTransfer: false,
+              isManualTransferOverride: true,
+              transferGroupId: null,
+              ...(resetTransferCat
+                ? {
+                    category: 'Non catégorisé',
+                    categoryId: UNCATEGORIZED_CATEGORY_ID,
+                    subcategoryId: null,
+                    categorySource: 'uncategorized',
+                  }
+                : {}),
+              revision: rev,
+              updatedAt: now,
+            })
+            .where(eq(transactions.id, row.id));
+        }
+
+        return {
+          ok: true,
+          data: {
+            unmarked_count: rows.length,
+            latest_revision: latestRev,
           },
         } as const;
       });
@@ -5771,6 +6115,10 @@ export function createNeonAppDependencies(
     syncWorkerUrl: env.SYNC_WORKER_URL,
     internalWorkerToken,
   });
+  const transferDecisionDispatcher = createHttpTransferDecisionDispatcher({
+    syncWorkerUrl: env.SYNC_WORKER_URL,
+    internalWorkerToken,
+  });
 
   return {
     sessionSecret: env.CLAIRFLUX_SESSION_SECRET,
@@ -5794,6 +6142,8 @@ export function createNeonAppDependencies(
     aiMonthlyBriefDispatcher,
     deltaMutationRepository,
     balanceAnchorsRepository,
+    transferReconciliationRepository,
+    transferDecisionDispatcher,
     apk: apkRepository,
   };
 }
