@@ -30,6 +30,7 @@ import {
   type CheckpointErrorCode,
   type CheckpointStatus,
   type Currency,
+  type DetectedTransferPair,
   type FxRateMicro,
   type FxSource,
   type RuleMatchMode,
@@ -86,6 +87,12 @@ import {
   type AiMonthlyBriefRequest,
   type GenerateWorkerMonthlyBriefResult,
 } from './ai-monthly-brief.js';
+import {
+  WorkerTransferDecisionRequestSchema,
+  evaluateTransferPairsWithGeminiDecisions,
+  type EvaluateTransferPairsWorkerResult,
+  type TransferPairDecisionItem,
+} from './ai-transfer-decisions.js';
 
 // ============================================================================
 // Constants & Canonical Error Types
@@ -3265,6 +3272,10 @@ export type {
   AiMonthlyBriefRequest,
   GenerateWorkerMonthlyBriefResult,
 } from './ai-monthly-brief.js';
+export type {
+  EvaluateTransferPairsWorkerResult,
+  TransferPairDecisionItem,
+} from './ai-transfer-decisions.js';
 
 const InternalRunRequestSchema = z
   .object({
@@ -3312,6 +3323,9 @@ export interface WorkerAppDependencies {
     | undefined;
   readonly generateMonthlyBrief?:
     | ((request: AiMonthlyBriefRequest) => Promise<GenerateWorkerMonthlyBriefResult>)
+    | undefined;
+  readonly evaluateTransferPairs?:
+    | ((pairs: readonly DetectedTransferPair[]) => Promise<EvaluateTransferPairsWorkerResult>)
     | undefined;
 }
 
@@ -3801,6 +3815,82 @@ export function createWorkerApp(deps: WorkerAppDependencies): Hono {
     );
   });
 
+  app.post('/internal/ai/transfer-decisions', async (c) => {
+    if (!isAuthorizedInternalRequest(c, deps.internalWorkerToken)) {
+      return c.json(
+        {
+          error: {
+            code: 'UNAUTHORIZED' as const,
+            message: 'Jeton interne sync-worker absent ou invalide.',
+          },
+        },
+        401,
+      );
+    }
+
+    const rawText = await c.req.text();
+    let parsedJson: unknown;
+    try {
+      parsedJson = rawText.trim().length > 0 ? JSON.parse(rawText) : null;
+    } catch {
+      return c.json(
+        {
+          error: {
+            code: 'BAD_REQUEST' as const,
+            message: 'Corps JSON malformé.',
+          },
+        },
+        400,
+      );
+    }
+
+    const validated = WorkerTransferDecisionRequestSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: {
+            code: 'VALIDATION_ERROR' as const,
+            message: 'Paires de virements à évaluer invalides.',
+            details: {
+              issues: validated.error.issues.map((issue) => ({
+                path: issue.path.join('.'),
+                message: issue.message,
+              })),
+            },
+          },
+        },
+        422,
+      );
+    }
+
+    if (deps.evaluateTransferPairs === undefined) {
+      return c.json(
+        {
+          error: {
+            code: 'AI_WORKER_UNAVAILABLE' as const,
+            message: 'L’évaluation IA des virements n’est pas activée sur ce sync-worker.',
+          },
+        },
+        502,
+      );
+    }
+
+    const result = await deps.evaluateTransferPairs(validated.data.pairs);
+    if (result.ok) {
+      return c.json({ decisions: result.decisions }, 200);
+    }
+
+    return c.json(
+      {
+        error: {
+          code: 'UPSTREAM_GEMINI_ERROR' as const,
+          message: result.message,
+        },
+      },
+      502,
+    );
+  });
+
   app.notFound((c) => {
     return c.json(
       {
@@ -3998,6 +4088,24 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
         return {
           ok: false,
           reason: 'upstream_error',
+          message,
+        };
+      }
+    },
+    async evaluateTransferPairs(pairs): Promise<EvaluateTransferPairsWorkerResult> {
+      try {
+        return await evaluateTransferPairsWithGeminiDecisions({
+          pairs,
+          apiKey: env.GEMINI_API_KEY,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Erreur interne lors de l’évaluation IA des virements.';
+        console.error('[sync-worker] Échec évaluation IA virements:', message);
+        return {
+          ok: false,
           message,
         };
       }
