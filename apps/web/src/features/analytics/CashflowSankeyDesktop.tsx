@@ -43,10 +43,10 @@ const COLOR_BY_KIND: Readonly<Record<SankeyNodeKind, string>> = {
   savings: '#15803d',
 };
 
-const SVG_WIDTH = 860;
-const SVG_HEIGHT = 360;
-const NODE_WIDTH = 16;
-const COLUMN_X = [16, 230, 470, 710] as const;
+const SVG_WIDTH = 1120;
+const SVG_HEIGHT = 500;
+const NODE_WIDTH = 18;
+const COLUMN_X = [20, 360, 720, 1082] as const;
 
 function buildSankeyGeometry(cashflow: CashflowAnalyticsResponse): {
   readonly nodes: readonly PositionedNode[];
@@ -68,9 +68,9 @@ function buildSankeyGeometry(cashflow: CashflowAnalyticsResponse): {
   }
 
   const positionedById = new Map<string, PositionedNode>();
-  const topPad = 24;
+  const topPad = 28;
   const usableHeight = SVG_HEIGHT - topPad * 2;
-  const gap = 12;
+  const gap = 14;
 
   for (let colIdx = 0; colIdx < columns.length; colIdx += 1) {
     const colNodes = columns[colIdx] ?? [];
@@ -89,7 +89,7 @@ function buildSankeyGeometry(cashflow: CashflowAnalyticsResponse): {
       const node = colNodes[i];
       if (!node) continue;
       const val = values[i] ?? 1;
-      const rawH = Math.max(14, Math.round(val * scale));
+      const rawH = Math.max(18, Math.round(val * scale));
       const placed: PositionedNode = { node, x, y: currentY, height: rawH, valueCents: val };
       positionedById.set(node.id, placed);
       currentY += rawH + gap;
@@ -170,7 +170,7 @@ export const CashflowSankeyDesktop = memo(function CashflowSankeyDesktop({
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
           role="img"
           aria-label="Diagramme Sankey des flux de trésorerie"
-          style={{ inlineSize: '100%', minInlineSize: '680px', blockSize: 'auto', display: 'block' }}
+          style={{ inlineSize: '100%', minInlineSize: '780px', blockSize: 'auto', display: 'block' }}
         >
           {geometry.ribbons.map((ribbon) => (
             <path key={ribbon.key} d={ribbon.path} fill={ribbon.color} fillOpacity={0.28}>
@@ -196,10 +196,10 @@ export const CashflowSankeyDesktop = memo(function CashflowSankeyDesktop({
                 </rect>
                 <text
                   x={textX}
-                  y={item.y + item.height / 2 + 4}
+                  y={item.y + item.height / 2 + 4.5}
                   textAnchor={textAnchor}
                   fill="#14171a"
-                  fontSize="11.5"
+                  fontSize="13"
                   fontWeight="600"
                 >
                   {item.node.label} · {formatMoney(toCents(item.valueCents), currency)}

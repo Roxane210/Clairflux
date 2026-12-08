@@ -361,6 +361,7 @@ describe('Lot 4 — Analytique Monarch, Sankey Desktop, Simulateur Offline & Ré
       createElement(CashflowSankeyDesktop, { cashflow }),
     );
     expect(sankeyHtml).toContain('Diagramme Sankey des flux de trésorerie');
+    expect(sankeyHtml).toContain('viewBox="0 0 1120 500"');
     expect(sankeyHtml).toContain('Équivalent tabulaire des flux Sankey');
 
     // Isolation stricte usd_only et bank:* dans le Radar et doesBriefMatchContext

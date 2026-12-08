@@ -259,12 +259,11 @@ export const OverviewAnalyticsPanel = memo(function OverviewAnalyticsPanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      <div className="cf-analytics-grid">
-        <section
-          className="cf-surface"
-          style={{ padding: '16px', display: 'grid', gap: '12px' }}
-          aria-labelledby="analytics-categories-heading"
-        >
+      <section
+        className="cf-surface"
+        style={{ padding: '16px', display: 'grid', gap: '12px' }}
+        aria-labelledby="analytics-categories-heading"
+      >
           <div
             style={{
               display: 'flex',
@@ -353,11 +352,11 @@ export const OverviewAnalyticsPanel = memo(function OverviewAnalyticsPanel({
           )}
         </section>
 
-        <section
-          className="cf-surface cf-cashflow-card"
-          style={{ padding: '16px', display: 'grid', gap: '12px' }}
-          aria-labelledby="analytics-cashflow-heading"
-        >
+      <section
+        className="cf-surface cf-cashflow-card"
+        style={{ padding: '16px', display: 'grid', gap: '12px' }}
+        aria-labelledby="analytics-cashflow-heading"
+      >
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'baseline', gap: '8px' }}>
             <h2 id="analytics-cashflow-heading" style={{ fontSize: '1rem' }}>
               Cash Flow &amp; Taux d&apos;épargne
@@ -405,7 +404,6 @@ export const OverviewAnalyticsPanel = memo(function OverviewAnalyticsPanel({
             </div>
           )}
         </section>
-      </div>
 
       <ForecastSimulatorSection
         scope={deferredScope}
