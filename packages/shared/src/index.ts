@@ -9,6 +9,10 @@ import {
   RecurringSeriesSchema,
 } from './analytics.js';
 import {
+  BalanceAnchorIdSchema,
+  BalanceAnchorSchema,
+} from './balance-anchors.js';
+import {
   BudgetConfigSchema,
   BudgetMonthlyOverrideSchema,
 } from './budgets.js';
@@ -21,6 +25,7 @@ import {
 
 export * from './ai.js';
 export * from './analytics.js';
+export * from './balance-anchors.js';
 export * from './budgets.js';
 export * from './categories.js';
 
@@ -448,6 +453,12 @@ export const DeltaSyncResponseSchema = z.object({
     .object({
       upserted: z.array(RecurringSeriesSchema),
       deleted_ids: z.array(RecurringSeriesIdSchema),
+    })
+    .optional(),
+  balance_anchors: z
+    .object({
+      upserted: z.array(BalanceAnchorSchema),
+      deleted_ids: z.array(BalanceAnchorIdSchema),
     })
     .optional(),
   latest_ai_brief: AiMonthlyBriefSchema.nullable().optional(),
