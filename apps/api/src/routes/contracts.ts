@@ -13,6 +13,7 @@ import {
   BudgetGroupSchema,
   BudgetMonthSchema,
   BudgetScopeSchema,
+  UpsertBalanceAnchorBodySchema,
   CategoryIdSchema,
   CategorySchema,
   CategorySourceSchema,
@@ -53,6 +54,7 @@ import {
   type ApiErrorCode,
   type ApiErrorEnvelope,
   type ArchiveStatus,
+  type BalanceAnchor,
   type Bank,
   type BudgetConfig,
   type BudgetGroup,
@@ -88,6 +90,7 @@ import {
   type TopMerchantsResponse,
   type TransactionId,
   type UpdateRecurringSeriesBody,
+  type UpsertBalanceAnchorBody,
   type UpsertBudgetConfigBody,
   type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
@@ -2184,4 +2187,54 @@ export interface AnalyticsMonarchRepository {
     input: GenerateAiMonthlyBriefBody,
     dispatcher: AiMonthlyBriefDispatcher,
   ): Promise<GenerateAiMonthlyBriefOutcome>;
+}
+
+export { UpsertBalanceAnchorBodySchema };
+
+export const BalanceAnchorsQuerySchema = z.object({
+  account_id: z.string().uuid().optional(),
+});
+
+export const BalanceAnchorIdParamSchema = z.object({
+  id: z.string().uuid(),
+});
+
+export interface BalanceAnchorsListResult {
+  readonly anchors: readonly BalanceAnchor[];
+  readonly latest_revision: SyncRevision;
+}
+
+export type UpsertBalanceAnchorOutcome =
+  | {
+      readonly ok: true;
+      readonly created: boolean;
+      readonly data: {
+        readonly anchor: BalanceAnchor;
+        readonly latest_revision: SyncRevision;
+      };
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'account_not_found';
+      readonly message: string;
+    };
+
+export type DeleteBalanceAnchorOutcome =
+  | {
+      readonly ok: true;
+      readonly data: {
+        readonly deleted_anchor_id: string;
+        readonly latest_revision: SyncRevision;
+      };
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'not_found';
+      readonly message: string;
+    };
+
+export interface BalanceAnchorsRepository {
+  listAnchors(accountId?: string): Promise<BalanceAnchorsListResult>;
+  upsertAnchor(input: UpsertBalanceAnchorBody): Promise<UpsertBalanceAnchorOutcome>;
+  deleteAnchor(id: string): Promise<DeleteBalanceAnchorOutcome>;
 }

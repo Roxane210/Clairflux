@@ -32,6 +32,7 @@ import {
   normalizeMerchantKey,
   parseAccountId,
   parseAiMonthlyBriefId,
+  parseBalanceAnchorId,
   parseCategoryId,
   parseDriveFileId,
   parseRecurringSeriesId,
@@ -49,6 +50,8 @@ import {
   type AiMonthlyBrief,
   type AiReviewItem,
   type AiRuleSuggestion,
+  type BalanceAnchor,
+  type BalanceAnchorId,
   type Bank,
   type BudgetConfig,
   type BudgetMonthlyOverride,
@@ -83,6 +86,7 @@ import { createApp, type AppDependencies } from './app.js';
 import { EnvValidationError, parseApiEnv, type ApiEnv } from './config/env.js';
 import { createNeonClients, type NeonClients } from './db/client.js';
 import {
+  ensureBalanceAnchorsSchema,
   ensureDriveArchivesSchema,
   ensureLot1CategoriesSchemaAndSeed,
   ensureLot2AiSchema,
@@ -90,6 +94,7 @@ import {
   ensureLot4AnalyticsRecurringSchema,
 } from './db/ensure-v2-schema.js';
 import {
+  accountBalanceAnchors,
   accounts,
   aiCategorizationRuns,
   aiMonthlyBriefs,
@@ -124,6 +129,7 @@ import {
   type AnalyticsTransactionInput,
   type ApkArtifactRepository,
   type ApkStatus,
+  type BalanceAnchorsRepository,
   type BudgetItem,
   type BudgetMonarchRepository,
   type CategoriesRepository,
@@ -198,6 +204,7 @@ async function fetchLatestSyncRevision(clients: NeonClients): Promise<SyncRevisi
       COALESCE((SELECT MAX(revision) FROM budget_monthly_overrides), 0),
       COALESCE((SELECT MAX(revision) FROM recurring_series), 0),
       COALESCE((SELECT MAX(revision) FROM ai_monthly_briefs), 0),
+      COALESCE((SELECT MAX(revision) FROM account_balance_anchors), 0),
       COALESCE((SELECT MAX(revision) FROM drive_files), 0),
       COALESCE((SELECT MAX(revision) FROM drive_sync_runs), 0)
     )::bigint AS max_rev`,
@@ -219,7 +226,8 @@ async function fetchLatestAnalyticsDataRevision(clients: NeonClients): Promise<S
       COALESCE((SELECT MAX(revision) FROM budget_limits), 0),
       COALESCE((SELECT MAX(revision) FROM budget_configs), 0),
       COALESCE((SELECT MAX(revision) FROM budget_monthly_overrides), 0),
-      COALESCE((SELECT MAX(revision) FROM recurring_series), 0)
+      COALESCE((SELECT MAX(revision) FROM recurring_series), 0),
+      COALESCE((SELECT MAX(revision) FROM account_balance_anchors), 0)
     )::bigint AS max_rev`,
   );
   const parsed = MaxRevRowSchema.safeParse(rows.rows[0]);
@@ -474,6 +482,29 @@ function mapAccountRow(row: typeof accounts.$inferSelect, usdRateMicro: number):
     current_balance_cents: nativeBalance,
     current_balance_eur_cents: eurBalance,
     balance_updated_at: row.balanceUpdatedAt !== null ? row.balanceUpdatedAt.toISOString() : null,
+    revision: toSyncRevision(row.revision),
+    updated_at: row.updatedAt.toISOString(),
+  };
+}
+
+function mapBalanceAnchorRow(
+  row: typeof accountBalanceAnchors.$inferSelect,
+  usdRateMicro: number,
+): BalanceAnchor {
+  const nativeBalance = toCents(row.balanceCents);
+  const eurBalance =
+    row.currency === 'EUR'
+      ? nativeBalance
+      : convertToEurCents(nativeBalance, toFxRateMicro(usdRateMicro));
+
+  return {
+    id: parseBalanceAnchorId(row.id),
+    account_id: row.accountId,
+    anchor_date: row.anchorDate,
+    balance_cents: nativeBalance,
+    balance_eur_cents: eurBalance,
+    currency: row.currency,
+    note: row.note ?? null,
     revision: toSyncRevision(row.revision),
     updated_at: row.updatedAt.toISOString(),
   };
@@ -2228,6 +2259,159 @@ export function createNeonAppDependencies(
         accounts: rows.map((row) => mapAccountRow(row, usdRateMicro)),
         latest_revision: latestRevision,
       };
+    },
+  };
+
+  const balanceAnchorsRepository: BalanceAnchorsRepository = {
+    async listAnchors(accountId) {
+      const conditions = [isNull(accountBalanceAnchors.deletedAt)];
+      if (accountId !== undefined) {
+        conditions.push(eq(accountBalanceAnchors.accountId, accountId));
+      }
+
+      const [rows, usdRateMicro, latestRevision] = await Promise.all([
+        clients.httpDb
+          .select()
+          .from(accountBalanceAnchors)
+          .where(and(...conditions))
+          .orderBy(desc(accountBalanceAnchors.anchorDate), asc(accountBalanceAnchors.accountId)),
+        fetchLatestUsdToEurMicro(clients),
+        fetchLatestSyncRevision(clients),
+      ]);
+
+      return {
+        anchors: rows.map((row) => mapBalanceAnchorRow(row, usdRateMicro)),
+        latest_revision: latestRevision,
+      };
+    },
+
+    async upsertAnchor(input) {
+      return clients.poolDb.transaction(async (tx) => {
+        const [accountRow] = await tx
+          .select()
+          .from(accounts)
+          .where(and(eq(accounts.id, input.account_id), isNull(accounts.deletedAt)))
+          .limit(1);
+
+        if (accountRow === undefined) {
+          return {
+            ok: false,
+            reason: 'account_not_found',
+            message: `Compte introuvable : ${input.account_id}.`,
+          } as const;
+        }
+
+        const usdRateMicro = await fetchLatestUsdToEurMicro(clients);
+        const rev = await allocateNextRevision(tx);
+        const now = new Date();
+        const normalizedNote =
+          input.note !== undefined && input.note !== null && input.note.trim().length > 0
+            ? input.note.trim()
+            : null;
+
+        const [existing] = await tx
+          .select()
+          .from(accountBalanceAnchors)
+          .where(
+            and(
+              eq(accountBalanceAnchors.accountId, input.account_id),
+              eq(accountBalanceAnchors.anchorDate, input.anchor_date),
+              isNull(accountBalanceAnchors.deletedAt),
+            ),
+          )
+          .limit(1);
+
+        if (existing !== undefined) {
+          const [updated] = await tx
+            .update(accountBalanceAnchors)
+            .set({
+              balanceCents: input.balance_cents,
+              currency: accountRow.currency,
+              note: normalizedNote,
+              revision: rev,
+              updatedAt: now,
+            })
+            .where(eq(accountBalanceAnchors.id, existing.id))
+            .returning();
+
+          if (updated === undefined) {
+            throw new Error('Failed to update account balance anchor');
+          }
+
+          return {
+            ok: true,
+            created: false,
+            data: {
+              anchor: mapBalanceAnchorRow(updated, usdRateMicro),
+              latest_revision: rev,
+            },
+          } as const;
+        }
+
+        const [inserted] = await tx
+          .insert(accountBalanceAnchors)
+          .values({
+            accountId: input.account_id,
+            anchorDate: input.anchor_date,
+            balanceCents: input.balance_cents,
+            currency: accountRow.currency,
+            note: normalizedNote,
+            revision: rev,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning();
+
+        if (inserted === undefined) {
+          throw new Error('Failed to insert account balance anchor');
+        }
+
+        return {
+          ok: true,
+          created: true,
+          data: {
+            anchor: mapBalanceAnchorRow(inserted, usdRateMicro),
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+
+    async deleteAnchor(id) {
+      return clients.poolDb.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(accountBalanceAnchors)
+          .where(and(eq(accountBalanceAnchors.id, id), isNull(accountBalanceAnchors.deletedAt)))
+          .limit(1);
+
+        if (existing === undefined) {
+          return {
+            ok: false,
+            reason: 'not_found',
+            message: `Solde réel de référence introuvable : ${id}.`,
+          } as const;
+        }
+
+        const rev = await allocateNextRevision(tx);
+        const now = new Date();
+        await tx
+          .update(accountBalanceAnchors)
+          .set({
+            deletedAt: now,
+            revision: rev,
+            updatedAt: now,
+          })
+          .where(eq(accountBalanceAnchors.id, id));
+
+        return {
+          ok: true,
+          data: {
+            deleted_anchor_id: id,
+            latest_revision: rev,
+          },
+        } as const;
+      });
     },
   };
 
@@ -5037,6 +5221,14 @@ export function createNeonAppDependencies(
             )
           : gt(recurringSeries.revision, effectiveSince);
 
+      const balanceAnchorFilter =
+        sinceDate !== null
+          ? or(
+              gt(accountBalanceAnchors.revision, effectiveSince),
+              gt(accountBalanceAnchors.updatedAt, sinceDate),
+            )
+          : gt(accountBalanceAnchors.revision, effectiveSince);
+
       const [
         accRows,
         txRows,
@@ -5046,6 +5238,7 @@ export function createNeonAppDependencies(
         budgetConfigRows,
         budgetOverrideRows,
         recurringSeriesRows,
+        balanceAnchorRows,
         latestAiBriefRows,
         allActiveCategoryNames,
         aiSuggestionRows,
@@ -5082,6 +5275,11 @@ export function createNeonAppDependencies(
           .from(recurringSeries)
           .where(recurringSeriesFilter)
           .orderBy(asc(recurringSeries.revision)),
+        clients.httpDb
+          .select()
+          .from(accountBalanceAnchors)
+          .where(balanceAnchorFilter)
+          .orderBy(asc(accountBalanceAnchors.revision)),
         clients.httpDb
           .select()
           .from(aiMonthlyBriefs)
@@ -5277,6 +5475,17 @@ export function createNeonAppDependencies(
         }
       }
 
+      const upsertedBalanceAnchors: BalanceAnchor[] = [];
+      const deletedBalanceAnchorIds: BalanceAnchorId[] = [];
+      for (const row of balanceAnchorRows) {
+        maxPageRev = Math.max(maxPageRev, row.revision);
+        if (row.deletedAt !== null) {
+          deletedBalanceAnchorIds.push(parseBalanceAnchorId(row.id));
+        } else {
+          upsertedBalanceAnchors.push(mapBalanceAnchorRow(row, usdRateMicro));
+        }
+      }
+
       const latestBriefRow = latestAiBriefRows[0];
       const latestAiBrief: AiMonthlyBrief | null =
         latestBriefRow !== undefined ? mapAiMonthlyBriefRow(latestBriefRow) : null;
@@ -5343,6 +5552,10 @@ export function createNeonAppDependencies(
         recurring_series: {
           upserted: upsertedRecurringSeries,
           deleted_ids: deletedRecurringSeriesIds,
+        },
+        balance_anchors: {
+          upserted: upsertedBalanceAnchors,
+          deleted_ids: deletedBalanceAnchorIds,
         },
         latest_ai_brief: latestAiBrief,
         drive_sync_status: {
@@ -5580,6 +5793,7 @@ export function createNeonAppDependencies(
     analyticsMonarchRepository,
     aiMonthlyBriefDispatcher,
     deltaMutationRepository,
+    balanceAnchorsRepository,
     apk: apkRepository,
   };
 }
@@ -5601,6 +5815,7 @@ export function startServer(
     await ensureLot3BudgetMonarchSchema(clients);
     await ensureLot4AnalyticsRecurringSchema(clients);
     await ensureDriveArchivesSchema(clients);
+    await ensureBalanceAnchorsSchema(clients);
     try {
       await clients.poolDb
         .update(syncMeta)

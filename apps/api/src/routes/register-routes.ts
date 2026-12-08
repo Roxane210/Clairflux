@@ -15,6 +15,7 @@ import {
   isProtectedSystemCategory,
   normalizeMerchantKey,
   parseAiMonthlyBriefId,
+  parseBalanceAnchorId,
   parseCategoryId,
   parseRecurringSeriesId,
   parseRuleId,
@@ -24,6 +25,7 @@ import {
   toSyncRevision,
   validateCategoryParentDepth,
   type AiMonthlyBrief,
+  type BalanceAnchor,
   type BudgetConfig,
   type BudgetMonthlyOverride,
   type BudgetScope,
@@ -50,6 +52,8 @@ import {
   AnalyticsOverviewQuerySchema,
   AnalyticsRecurringQuerySchema,
   ApkStatusSchema,
+  BalanceAnchorIdParamSchema,
+  BalanceAnchorsQuerySchema,
   BudgetCategoryIdParamSchema,
   BudgetOverrideParamsSchema,
   BudgetPlanQuerySchema,
@@ -78,6 +82,7 @@ import {
   UpdateCategoryBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpdateRuleBodySchema,
+  UpsertBalanceAnchorBodySchema,
   UpsertBudgetConfigBodySchema,
   UpsertBudgetOverrideBodySchema,
   computeAnalyticsOverview,
@@ -95,6 +100,7 @@ import {
   type AnalyticsRepository,
   type ApkArtifactRepository,
   type AppEnv,
+  type BalanceAnchorsRepository,
   type BudgetMonarchRepository,
   type BudgetsRepository,
   type CategoriesRepository,
@@ -124,6 +130,7 @@ export interface RouteDependencies {
   readonly analyticsMonarchRepository?: AnalyticsMonarchRepository | undefined;
   readonly aiMonthlyBriefDispatcher?: AiMonthlyBriefDispatcher | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
+  readonly balanceAnchorsRepository?: BalanceAnchorsRepository | undefined;
   readonly apk?: ApkArtifactRepository | undefined;
 }
 
@@ -1083,6 +1090,82 @@ function createDefaultAnalyticsMonarchRepository(getNow: () => Date): AnalyticsM
   };
 }
 
+function createDefaultBalanceAnchorsRepository(getNow: () => Date): BalanceAnchorsRepository {
+  const byId = new Map<string, BalanceAnchor & { deleted_at: string | null }>();
+  let rev = 0;
+  const nextRev = (): ReturnType<typeof toSyncRevision> => {
+    rev += 1;
+    return toSyncRevision(rev);
+  };
+
+  return {
+    async listAnchors(accountId) {
+      const active = [...byId.values()]
+        .filter(
+          (item) =>
+            item.deleted_at === null && (accountId === undefined || item.account_id === accountId),
+        )
+        .sort((left, right) => right.anchor_date.localeCompare(left.anchor_date));
+      return {
+        anchors: active.map(({ deleted_at: _deleted, ...anchor }) => anchor),
+        latest_revision: toSyncRevision(rev),
+      };
+    },
+    async upsertAnchor(input) {
+      const existing = [...byId.values()].find(
+        (item) =>
+          item.deleted_at === null &&
+          item.account_id === input.account_id &&
+          item.anchor_date === input.anchor_date,
+      );
+      const newRev = nextRev();
+      const nowIso = getNow().toISOString();
+      const id = existing?.id ?? parseBalanceAnchorId(randomUUID());
+      const saved: BalanceAnchor & { deleted_at: string | null } = {
+        id,
+        account_id: input.account_id,
+        anchor_date: input.anchor_date,
+        balance_cents: input.balance_cents,
+        balance_eur_cents: input.balance_cents,
+        currency: 'EUR',
+        note: input.note ?? null,
+        revision: newRev,
+        updated_at: nowIso,
+        deleted_at: null,
+      };
+      byId.set(id, saved);
+      const { deleted_at: _deleted, ...anchor } = saved;
+      return {
+        ok: true,
+        created: existing === undefined,
+        data: { anchor, latest_revision: newRev },
+      };
+    },
+    async deleteAnchor(id) {
+      const existing = byId.get(id);
+      if (existing === undefined || existing.deleted_at !== null) {
+        return {
+          ok: false,
+          reason: 'not_found',
+          message: 'Solde réel de référence introuvable.',
+        };
+      }
+      const newRev = nextRev();
+      const nowIso = getNow().toISOString();
+      byId.set(id, {
+        ...existing,
+        revision: newRev,
+        updated_at: nowIso,
+        deleted_at: nowIso,
+      });
+      return {
+        ok: true,
+        data: { deleted_anchor_id: id, latest_revision: newRev },
+      };
+    },
+  };
+}
+
 export function registerDomainRoutes(
   app: Hono<AppEnv>,
   deps: RouteDependencies,
@@ -1108,6 +1191,8 @@ export function registerDomainRoutes(
     deps.aiMonthlyBriefDispatcher ?? createDefaultAiMonthlyBriefDispatcher();
   const deltaMutationRepo =
     deps.deltaMutationRepository ?? createDefaultDeltaMutationRepository();
+  const balanceAnchorsRepo =
+    deps.balanceAnchorsRepository ?? createDefaultBalanceAnchorsRepository(getNow);
   const apkRepo = deps.apk ?? createDefaultApkRepository();
 
   // ==========================================================================
@@ -2587,6 +2672,72 @@ export function registerDomainRoutes(
     const outcome = await aiRepo.dismissRuleSuggestion(parsedParam.data.id);
     if (!outcome.ok) {
       return errorResponse(c, 404, 'AI_SUGGESTION_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  // ==========================================================================
+  // 9. Multi-Date Account Balance Anchors (/api/balance-anchors)
+  // ==========================================================================
+  app.get('/api/balance-anchors', async (c) => {
+    const parsedQuery = BalanceAnchorsQuerySchema.safeParse({
+      account_id: c.req.query('account_id'),
+    });
+    if (!parsedQuery.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Paramètres de filtrage des soldes de référence invalides.',
+        { details: formatZodIssues(parsedQuery.error) },
+      );
+    }
+
+    const result = await balanceAnchorsRepo.listAnchors(parsedQuery.data.account_id);
+    return c.json(result, 200);
+  });
+
+  app.post('/api/balance-anchors', async (c) => {
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UpsertBalanceAnchorBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Données de solde réel de référence invalides.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await balanceAnchorsRepo.upsertAnchor(parsedBody.data);
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, outcome.created ? 201 : 200);
+  });
+
+  app.delete('/api/balance-anchors/:id', async (c) => {
+    const parsedParam = BalanceAnchorIdParamSchema.safeParse({ id: c.req.param('id') });
+    if (!parsedParam.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Identifiant de solde de référence invalide.',
+        { details: formatZodIssues(parsedParam.error) },
+      );
+    }
+
+    const outcome = await balanceAnchorsRepo.deleteAnchor(parsedParam.data.id);
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
     }
 
     return c.json(outcome.data, 200);

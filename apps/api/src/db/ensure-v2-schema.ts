@@ -812,3 +812,38 @@ export async function ensureDriveArchivesSchema(clients: NeonClients): Promise<v
     }
   });
 }
+
+export const BALANCE_ANCHORS_DDL_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS account_balance_anchors (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  anchor_date date NOT NULL,
+  balance_cents bigint NOT NULL,
+  currency currency_enum NOT NULL,
+  note varchar(240),
+  revision bigint NOT NULL DEFAULT nextval('sync_revision_seq'),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz
+);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_balance_anchors_account_date
+  ON account_balance_anchors (account_id, anchor_date)
+  WHERE deleted_at IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_balance_anchors_account_date
+  ON account_balance_anchors (account_id, anchor_date DESC)
+  WHERE deleted_at IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_balance_anchors_revision
+  ON account_balance_anchors (revision);`,
+];
+
+/**
+ * Applies the Lot 2 balance anchors DDL objects (`account_balance_anchors` and
+ * targeted indexes) idempotently and non-destructively at API startup.
+ */
+export async function ensureBalanceAnchorsSchema(clients: NeonClients): Promise<void> {
+  await clients.poolDb.transaction(async (tx) => {
+    for (const statement of BALANCE_ANCHORS_DDL_STATEMENTS) {
+      await tx.execute(sql.raw(statement));
+    }
+  });
+}

@@ -842,6 +842,37 @@ export const aiMonthlyBriefs = pgTable(
   ],
 );
 
+export const accountBalanceAnchors = pgTable(
+  'account_balance_anchors',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    anchorDate: date('anchor_date', { mode: 'string' }).notNull(),
+    balanceCents: bigint('balance_cents', { mode: 'number' }).notNull(),
+    currency: currencyEnum('currency').notNull(),
+    note: varchar('note', { length: 240 }),
+    revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })
+      .notNull()
+      .defaultNow(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
+  },
+  (t) => [
+    uniqueIndex('uq_balance_anchors_account_date')
+      .on(t.accountId, t.anchorDate)
+      .where(sql`deleted_at IS NULL`),
+    index('idx_balance_anchors_account_date')
+      .on(t.accountId, t.anchorDate.desc())
+      .where(sql`deleted_at IS NULL`),
+    index('idx_balance_anchors_revision').on(t.revision),
+  ],
+);
+
 // ============================================================================
 // Drizzle Relations
 // ============================================================================
@@ -849,6 +880,14 @@ export const aiMonthlyBriefs = pgTable(
 export const accountsRelations = relations(accounts, ({ many }) => ({
   transactions: many(transactions),
   categorizationRules: many(categorizationRules),
+  balanceAnchors: many(accountBalanceAnchors),
+}));
+
+export const accountBalanceAnchorsRelations = relations(accountBalanceAnchors, ({ one }) => ({
+  account: one(accounts, {
+    fields: [accountBalanceAnchors.accountId],
+    references: [accounts.id],
+  }),
 }));
 
 export const driveSyncRunsRelations = relations(driveSyncRuns, ({ many }) => ({
@@ -1060,6 +1099,9 @@ export type NewRecurringSeriesRow = typeof recurringSeries.$inferInsert;
 export type AiMonthlyBriefRow = typeof aiMonthlyBriefs.$inferSelect;
 export type NewAiMonthlyBriefRow = typeof aiMonthlyBriefs.$inferInsert;
 
+export type AccountBalanceAnchorRow = typeof accountBalanceAnchors.$inferSelect;
+export type NewAccountBalanceAnchorRow = typeof accountBalanceAnchors.$inferInsert;
+
 export const schema = {
   syncRevisionSeq,
   bankEnum,
@@ -1097,7 +1139,9 @@ export const schema = {
   budgetMonthlyOverrides,
   recurringSeries,
   aiMonthlyBriefs,
+  accountBalanceAnchors,
   accountsRelations,
+  accountBalanceAnchorsRelations,
   driveSyncRunsRelations,
   driveFilesRelations,
   pdfIngestionCheckpointsRelations,

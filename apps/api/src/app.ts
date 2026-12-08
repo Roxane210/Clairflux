@@ -39,6 +39,8 @@ import {
   type AnalyticsOverviewResponse,
   type AnalyticsRepository,
   type AppEnv,
+  type BalanceAnchorsListResult,
+  type BalanceAnchorsRepository,
   type BudgetConfigDeleteResult,
   type BudgetConfigMutationResult,
   type BudgetDeleteResult,
@@ -56,8 +58,10 @@ import {
   type GenerateAiMonthlyBriefOutcome,
   type GetAiMonthlyBriefResult,
   type CreateRecurringSeriesOutcome,
+  type DeleteBalanceAnchorOutcome,
   type RecurringSeriesMutationResult,
   type UpdateRecurringSeriesOutcome,
+  type UpsertBalanceAnchorOutcome,
   type UpsertBudgetConfigOutcome,
   type UpsertBudgetOverrideOutcome,
   type CategoriesListResult,
@@ -144,6 +148,8 @@ export type {
   AnalyticsOverviewResponse,
   AnalyticsRepository,
   AppEnv,
+  BalanceAnchorsListResult,
+  BalanceAnchorsRepository,
   BudgetConfigDeleteResult,
   BudgetConfigMutationResult,
   BudgetDeleteResult,
@@ -156,6 +162,7 @@ export type {
   BudgetsListResult,
   BudgetsRepository,
   CreateRecurringSeriesOutcome,
+  DeleteBalanceAnchorOutcome,
   DeleteBudgetConfigOutcome,
   DeleteRecurringSeriesOutcome,
   DeleteRecurringSeriesResult,
@@ -163,6 +170,7 @@ export type {
   GetAiMonthlyBriefResult,
   RecurringSeriesMutationResult,
   UpdateRecurringSeriesOutcome,
+  UpsertBalanceAnchorOutcome,
   UpsertBudgetConfigOutcome,
   UpsertBudgetOverrideOutcome,
   CategoriesListResult,
@@ -326,6 +334,7 @@ export interface AppDependencies {
   readonly analyticsMonarchRepository?: AnalyticsMonarchRepository | undefined;
   readonly aiMonthlyBriefDispatcher?: AiMonthlyBriefDispatcher | undefined;
   readonly deltaMutationRepository?: DeltaMutationRepository | undefined;
+  readonly balanceAnchorsRepository?: BalanceAnchorsRepository | undefined;
 }
 
 // ============================================================================
