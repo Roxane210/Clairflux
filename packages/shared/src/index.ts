@@ -26,6 +26,7 @@ import {
 export * from './ai.js';
 export * from './analytics.js';
 export * from './balance-anchors.js';
+export * from './budget-table.js';
 export * from './budgets.js';
 export * from './categories.js';
 export * from './transfers.js';
