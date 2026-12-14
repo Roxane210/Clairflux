@@ -57,6 +57,7 @@ import {
   BudgetCategoryIdParamSchema,
   BudgetOverrideParamsSchema,
   BudgetPlanQuerySchema,
+  BulkUpsertBudgetConfigsBodySchema,
   CategoriesQuerySchema,
   CategoryIdParamSchema,
   CreateCategoryBodySchema,
@@ -734,6 +735,66 @@ function createDefaultBudgetMonarchRepository(getNow: () => Date): BudgetMonarch
         data: {
           config: saved,
           subcaps_exceed_parent_warning: subcapsExceedParentWarning,
+          latest_revision: newRev,
+        },
+      };
+    },
+
+    async bulkUpsertConfigs(input) {
+      const deduped = new Map<string, (typeof input.items)[number]>();
+      for (const item of input.items) {
+        if (!categoriesById.has(parseCategoryId(item.category_id))) {
+          return {
+            ok: false,
+            reason: 'category_not_found',
+            message: `Catégorie introuvable (${item.category_id}).`,
+          };
+        }
+        deduped.set(item.category_id, item);
+      }
+
+      const newRev = nextRev();
+      const nowIso = getNow().toISOString();
+      const configs: BudgetConfig[] = [];
+      const deletedCategoryIds: string[] = [];
+
+      for (const item of deduped.values()) {
+        if (item.monthly_limit_cents === 0) {
+          if (configsByCategoryId.delete(item.category_id)) {
+            for (const [key, ov] of overridesByKey.entries()) {
+              if (ov.category_id === item.category_id) {
+                overridesByKey.delete(key);
+              }
+            }
+          }
+          deletedCategoryIds.push(item.category_id);
+          continue;
+        }
+
+        const existing = configsByCategoryId.get(item.category_id);
+        const saved: BudgetConfig = {
+          id: existing?.id ?? randomUUID(),
+          category_id: item.category_id,
+          monthly_limit_cents: item.monthly_limit_cents,
+          currency: input.currency,
+          rollover_enabled: item.rollover_enabled,
+          rollover_start_month: item.rollover_enabled ? (item.rollover_start_month ?? null) : null,
+          rollover_cap_cents: item.rollover_cap_cents ?? null,
+          is_active: item.is_active,
+          revision: newRev,
+          created_at: existing?.created_at ?? nowIso,
+          updated_at: nowIso,
+          deleted_at: null,
+        };
+        configsByCategoryId.set(item.category_id, saved);
+        configs.push(saved);
+      }
+
+      return {
+        ok: true,
+        data: {
+          configs,
+          deleted_category_ids: deletedCategoryIds,
           latest_revision: newRev,
         },
       };
@@ -1859,6 +1920,34 @@ export function registerDomainRoutes(
       year: targetYear,
     });
     return c.json(result, 200);
+  });
+
+  app.put('/api/budgets/configs/bulk', async (c) => {
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = BulkUpsertBudgetConfigsBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      const isSemanticValidation = parsedBody.error.issues.some(
+        (issue) => issue.code === 'custom' || issue.path.includes('rollover_start_month'),
+      );
+      return errorResponse(
+        c,
+        isSemanticValidation ? 422 : 400,
+        isSemanticValidation ? 'VALIDATION_ERROR' : 'BAD_REQUEST',
+        'Configuration budgétaire groupée invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await budgetMonarchRepo.bulkUpsertConfigs(parsedBody.data);
+    if (!outcome.ok) {
+      return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
   });
 
   app.put('/api/budgets/configs/:categoryId', async (c) => {

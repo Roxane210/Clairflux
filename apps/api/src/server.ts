@@ -5260,9 +5260,14 @@ export function createNeonAppDependencies(
           throw new Error('Failed to upsert budget config');
         }
 
-        // Expand mirror into v1 budget_limits for active EUR root categories
+        const isExpenseMirrorGroup =
+          cat.budgetGroup === 'fixed' ||
+          cat.budgetGroup === 'variable' ||
+          cat.budgetGroup === 'non_monthly';
+
+        // Expand mirror into v1 budget_limits for active EUR expense root categories
         if (cat.parentId === null) {
-          if (input.is_active && input.currency === 'EUR') {
+          if (isExpenseMirrorGroup && input.is_active && input.currency === 'EUR') {
             await tx
               .insert(budgetLimits)
               .values({
@@ -5329,6 +5334,156 @@ export function createNeonAppDependencies(
           data: {
             config: mapBudgetConfigRow(savedRow),
             subcaps_exceed_parent_warning: subcapsExceedParentWarning,
+            latest_revision: rev,
+          },
+        } as const;
+      });
+    },
+
+    async bulkUpsertConfigs(input) {
+      return clients.poolDb.transaction(async (tx) => {
+        const deduped = new Map<string, (typeof input.items)[number]>();
+        for (const item of input.items) {
+          deduped.set(item.category_id, item);
+        }
+        const uniqueCategoryIds = [...deduped.keys()];
+
+        const catRows = await tx
+          .select()
+          .from(categories)
+          .where(and(inArray(categories.id, uniqueCategoryIds), isNull(categories.deletedAt)));
+        const catById = new Map(catRows.map((row) => [row.id, row]));
+
+        for (const catId of uniqueCategoryIds) {
+          if (!catById.has(catId)) {
+            return {
+              ok: false,
+              reason: 'category_not_found',
+              message: `Catégorie introuvable (${catId}).`,
+            } as const;
+          }
+        }
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+        const existingRows = await tx
+          .select()
+          .from(budgetConfigs)
+          .where(and(inArray(budgetConfigs.categoryId, uniqueCategoryIds), isNull(budgetConfigs.deletedAt)));
+        const existingByCatId = new Map(existingRows.map((row) => [row.categoryId, row]));
+
+        const savedConfigs: BudgetConfig[] = [];
+        const deletedCategoryIds: string[] = [];
+
+        for (const item of deduped.values()) {
+          const cat = catById.get(item.category_id);
+          if (cat === undefined) continue;
+          const existing = existingByCatId.get(item.category_id);
+
+          if (item.monthly_limit_cents === 0) {
+            if (existing !== undefined) {
+              await tx
+                .update(budgetConfigs)
+                .set({ deletedAt: now, updatedAt: now, revision: rev })
+                .where(eq(budgetConfigs.id, existing.id));
+              await tx
+                .update(budgetMonthlyOverrides)
+                .set({ deletedAt: now, updatedAt: now, revision: rev })
+                .where(
+                  and(
+                    eq(budgetMonthlyOverrides.budgetConfigId, existing.id),
+                    isNull(budgetMonthlyOverrides.deletedAt),
+                  ),
+                );
+            }
+            if (cat.parentId === null) {
+              await tx.delete(budgetLimits).where(eq(budgetLimits.category, cat.name));
+            }
+            deletedCategoryIds.push(item.category_id);
+            continue;
+          }
+
+          const rolloverStartMonth = item.rollover_enabled
+            ? (item.rollover_start_month ?? null)
+            : null;
+          const rolloverCapCents = item.rollover_cap_cents ?? null;
+
+          let savedRow: typeof budgetConfigs.$inferSelect | undefined;
+          if (existing !== undefined) {
+            const [updated] = await tx
+              .update(budgetConfigs)
+              .set({
+                monthlyLimitCents: item.monthly_limit_cents,
+                currency: input.currency,
+                rolloverEnabled: item.rollover_enabled,
+                rolloverStartMonth,
+                rolloverCapCents,
+                isActive: item.is_active,
+                revision: rev,
+                updatedAt: now,
+              })
+              .where(eq(budgetConfigs.id, existing.id))
+              .returning();
+            savedRow = updated;
+          } else {
+            const [inserted] = await tx
+              .insert(budgetConfigs)
+              .values({
+                categoryId: item.category_id,
+                monthlyLimitCents: item.monthly_limit_cents,
+                currency: input.currency,
+                rolloverEnabled: item.rollover_enabled,
+                rolloverStartMonth,
+                rolloverCapCents,
+                isActive: item.is_active,
+                revision: rev,
+                updatedAt: now,
+              })
+              .returning();
+            savedRow = inserted;
+          }
+
+          if (savedRow === undefined) {
+            throw new Error('Failed to bulk upsert budget config');
+          }
+
+          const isExpenseMirrorGroup =
+            cat.budgetGroup === 'fixed' ||
+            cat.budgetGroup === 'variable' ||
+            cat.budgetGroup === 'non_monthly';
+          if (cat.parentId === null) {
+            if (isExpenseMirrorGroup && item.is_active && input.currency === 'EUR') {
+              await tx
+                .insert(budgetLimits)
+                .values({
+                  category: cat.name,
+                  limitCents: item.monthly_limit_cents,
+                  currency: 'EUR',
+                  revision: rev,
+                  updatedAt: now,
+                })
+                .onConflictDoUpdate({
+                  target: budgetLimits.category,
+                  set: {
+                    limitCents: item.monthly_limit_cents,
+                    currency: 'EUR',
+                    revision: rev,
+                    updatedAt: now,
+                  },
+                });
+            } else {
+              await tx.delete(budgetLimits).where(eq(budgetLimits.category, cat.name));
+            }
+          }
+
+          savedConfigs.push(mapBudgetConfigRow(savedRow));
+        }
+
+        return {
+          ok: true,
+          data: {
+            configs: savedConfigs,
+            deleted_category_ids: deletedCategoryIds,
             latest_revision: rev,
           },
         } as const;

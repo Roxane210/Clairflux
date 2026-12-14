@@ -13,6 +13,7 @@ import {
   BudgetGroupSchema,
   BudgetMonthSchema,
   BudgetScopeSchema,
+  BulkUpsertBudgetConfigsBodySchema,
   UpsertBalanceAnchorBodySchema,
   CategoryIdSchema,
   CategorySchema,
@@ -65,6 +66,7 @@ import {
   type BudgetPlanResponse,
   type BudgetScope,
   type BudgetYearPlan,
+  type BulkUpsertBudgetConfigsBody,
   type CashflowAnalyticsResponse,
   type Category,
   type CategoryAnalyticsResponse,
@@ -1908,7 +1910,11 @@ export const BudgetPlanQuerySchema = z.object({
   year: z.string().regex(/^\d{4}$/, 'Le paramètre year doit être une année YYYY.').optional(),
 });
 
-export { UpsertBudgetConfigBodySchema, UpsertBudgetOverrideBodySchema };
+export {
+  BulkUpsertBudgetConfigsBodySchema,
+  UpsertBudgetConfigBodySchema,
+  UpsertBudgetOverrideBodySchema,
+};
 
 export const BudgetCategoryIdParamSchema = z.object({
   categoryId: z.string().uuid(),
@@ -1928,6 +1934,20 @@ export interface BudgetConfigMutationResult {
 export type UpsertBudgetConfigOutcome =
   | { readonly ok: true; readonly data: BudgetConfigMutationResult }
   | { readonly ok: false; readonly reason: 'category_not_found'; readonly message: string };
+
+export interface BulkBudgetConfigsMutationResult {
+  readonly configs: readonly BudgetConfig[];
+  readonly deleted_category_ids: readonly string[];
+  readonly latest_revision: SyncRevision;
+}
+
+export type BulkUpsertBudgetConfigsOutcome =
+  | { readonly ok: true; readonly data: BulkBudgetConfigsMutationResult }
+  | {
+      readonly ok: false;
+      readonly reason: 'category_not_found';
+      readonly message: string;
+    };
 
 export interface BudgetConfigDeleteResult {
   readonly deleted_category_id: string;
@@ -1964,6 +1984,7 @@ export interface BudgetMonarchRepository {
     categoryId: string,
     input: UpsertBudgetConfigBody,
   ): Promise<UpsertBudgetConfigOutcome>;
+  bulkUpsertConfigs(input: BulkUpsertBudgetConfigsBody): Promise<BulkUpsertBudgetConfigsOutcome>;
   deleteConfig(categoryId: string): Promise<DeleteBudgetConfigOutcome>;
   upsertOverride(
     categoryId: string,

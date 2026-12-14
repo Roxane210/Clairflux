@@ -305,6 +305,66 @@ function createMonarchBudgetHarness(options?: {
       };
     },
 
+    async bulkUpsertConfigs(input) {
+      for (const item of input.items) {
+        if (!categoriesById.has(parseCategoryId(item.category_id))) {
+          return {
+            ok: false,
+            reason: 'category_not_found',
+            message: `Catégorie introuvable (${item.category_id}).`,
+          };
+        }
+      }
+
+      const newRev = nextRev();
+      const nowIso = FIXED_NOW.toISOString();
+      const configs: BudgetConfig[] = [];
+      const deletedCategoryIds: string[] = [];
+
+      for (const item of input.items) {
+        const cat = categoriesById.get(parseCategoryId(item.category_id));
+        if (cat === undefined) continue;
+        if (item.monthly_limit_cents === 0) {
+          const existing = configsMap.get(item.category_id);
+          if (existing !== undefined) {
+            configsMap.delete(item.category_id);
+            deletedConfigIds.push(existing.id);
+          }
+          if (cat.parent_id === null) {
+            v1BudgetLimits.delete(cat.name);
+          }
+          deletedCategoryIds.push(item.category_id);
+          continue;
+        }
+        const existing = configsMap.get(item.category_id);
+        const saved: BudgetConfig = {
+          id: existing?.id ?? randomUUID(),
+          category_id: item.category_id,
+          monthly_limit_cents: item.monthly_limit_cents,
+          currency: input.currency,
+          rollover_enabled: item.rollover_enabled,
+          rollover_start_month: item.rollover_enabled ? (item.rollover_start_month ?? null) : null,
+          rollover_cap_cents: item.rollover_cap_cents ?? null,
+          is_active: item.is_active,
+          revision: newRev,
+          created_at: existing?.created_at ?? nowIso,
+          updated_at: nowIso,
+          deleted_at: null,
+        };
+        configsMap.set(item.category_id, saved);
+        configs.push(saved);
+      }
+
+      return {
+        ok: true,
+        data: {
+          configs,
+          deleted_category_ids: deletedCategoryIds,
+          latest_revision: newRev,
+        },
+      };
+    },
+
     async deleteConfig(categoryId) {
       const existing = configsMap.get(categoryId);
       if (existing === undefined) {
@@ -831,5 +891,72 @@ describe('ClairFlux API — Lot 3 Budget Monarch, Rollover & Overrides (/api/bud
     const voyagesUsd = usdOnlyPlan.items.find((i) => i.category_id === CAT_VOYAGES_ID);
     expect(voyagesUsd?.currency).toBe('USD');
     expect(voyagesUsd?.spent_cents).toBe(10000);
+  });
+
+  it('PUT /api/budgets/configs/bulk enregistre et supprime en lot (revenus + dépenses) de façon atomique', async () => {
+    const CAT_REVENUS_ID = 'c1000000-0000-4000-8000-000000000001';
+    const { app } = createMonarchBudgetHarness();
+    const token = createToken();
+
+    const bulkRes = await app.request('/api/budgets/configs/bulk', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currency: 'EUR',
+        items: [
+          { category_id: CAT_REVENUS_ID, monthly_limit_cents: 350000, rollover_enabled: false },
+          { category_id: CAT_ALIM_ID, monthly_limit_cents: 55000, rollover_enabled: false },
+        ],
+      }),
+    });
+    expect(bulkRes.status).toBe(200);
+    const bulkBody = (await bulkRes.json()) as {
+      configs: BudgetConfig[];
+      deleted_category_ids: string[];
+      latest_revision: number;
+    };
+    expect(bulkBody.configs).toHaveLength(2);
+    expect(bulkBody.deleted_category_ids).toHaveLength(0);
+    expect(
+      bulkBody.configs.find((cfg) => cfg.category_id === CAT_REVENUS_ID)?.monthly_limit_cents,
+    ).toBe(350000);
+
+    // Remise à zéro d'une catégorie via monthly_limit_cents = 0
+    const zeroRes = await app.request('/api/budgets/configs/bulk', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currency: 'EUR',
+        items: [{ category_id: CAT_ALIM_ID, monthly_limit_cents: 0 }],
+      }),
+    });
+    expect(zeroRes.status).toBe(200);
+    const zeroBody = (await zeroRes.json()) as { deleted_category_ids: string[] };
+    expect(zeroBody.deleted_category_ids).toEqual([CAT_ALIM_ID]);
+
+    const deltaRes = await app.request('/api/sync/delta?since=0&limit=500', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(deltaRes.status).toBe(200);
+    const deltaBody = (await deltaRes.json()) as {
+      budget_configs?: { upserted: BudgetConfig[] };
+    };
+    expect(deltaBody.budget_configs?.upserted.some((cfg) => cfg.category_id === CAT_ALIM_ID)).toBe(
+      false,
+    );
+    expect(
+      deltaBody.budget_configs?.upserted.some((cfg) => cfg.category_id === CAT_REVENUS_ID),
+    ).toBe(true);
+
+    // Catégorie inexistante -> 404 sans toucher aux configs existantes
+    const invalidRes = await app.request('/api/budgets/configs/bulk', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currency: 'EUR',
+        items: [{ category_id: UNKNOWN_CAT_ID, monthly_limit_cents: 10000 }],
+      }),
+    });
+    expect(invalidRes.status).toBe(404);
   });
 });
