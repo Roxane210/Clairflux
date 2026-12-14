@@ -18,6 +18,11 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 - **Détection & appariement 1-à-1 hybride (`packages/shared`, `apps/sync-worker`, `apps/api`)** : détection des virements sortants/entrants entre vos comptes BoursoBank et Revolut avec marquage automatique des paires exactes ou validées à `>= 85 %` par `gemini-decision-1` (`/internal/ai/transfer-decisions`, masquage des IBAN).
 - **Confirmation 1 clic & annulation réversible (`apps/web`)** : nouvel encart **Virements entre vos comptes** dans **`Transactions > À réviser (IA)`** permettant de confirmer ou d'écarter les cas ambigus (EUR/USD, décalages, frais) en 1 clic et d'annuler à tout moment un transfert réconcilié pour assainir vos revenus et dépenses partout (Synthèse, Cash Flow, Budget).
 
+### Lot 4 : Tableau budgétaire statistique & ajustable (`+` / `−`, curseur ou chiffre)
+- **Moteur multi-périodes & constructeur statistique (`packages/shared`)** : calcul unifié sur période **Mois**, **Année (12 mois)** ou **Personnalisée** (`Du … au …`) incluant les **revenus (`+`)** et les **dépenses (`−`)**, avec construction automatique depuis les statistiques historiques (3, 6, 12 mois ou tout l'historique) et exclusion stricte des virements inter-comptes réconciliés.
+- **Sauvegarde groupée atomique (`apps/api`, `apps/web`)** : nouvelle route transactionnelle `PUT /api/budgets/configs/bulk` (avec remise à zéro possible par catégorie à `0 €` et isolation des revenus hors miroir v1) connectée au store hors-ligne (`applyBudgetConfigsBatch`).
+- **Tableau complet par catégorie et sous-catégorie (`apps/web`)** : affichage simultané de la statistique historique, du budget alloué modifiable en direct par **curseur (`slider`)** ou **saisie chiffrée (`+`/`−`)**, du réel et du dépassement/écart, plus ligne totale dynamique **Épargne prévue**.
+
 ---
 
 ## [1.2.0] - 2026-12-05 — Catégorisation IA via Gemini Decisions API (`gemini-decision-1`)

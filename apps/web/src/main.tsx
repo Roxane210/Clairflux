@@ -382,9 +382,11 @@ function ClairFluxApp(): ReactElement {
               bankFilter={bankFilter}
               currencyMode={currencyMode}
               isOnline={isOnline}
+              pendingTransferPairCount={store.pendingTransferPairs.length}
               activeSubTab={activeBudgetSubTab}
               onChangeSubTab={setActiveBudgetSubTab}
               onUpsertBudgetConfig={store.upsertBudgetConfig}
+              onApplyBudgetBatch={store.applyBudgetConfigsBatch}
               onDeleteBudgetConfig={store.deleteBudgetConfig}
               onUpsertBudgetOverride={store.upsertBudgetOverride}
               onCreateRecurringSeries={store.createRecurringSeries}

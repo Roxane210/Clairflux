@@ -363,4 +363,90 @@ describe('Lot 3 — Onglet Budget Monarch, Rollover, Vue Année & 4 Onglets', ()
     expect(yearHtml).toContain('Total annuel');
     expect(yearHtml).toContain('Dépassé');
   });
+
+  it('rend le tableau Lot 4 par catégorie/sous-catégorie avec périodes Mois/Année/Custom, constructeur statistique, sliders +/- et rappel virements', () => {
+    const baseTx = INITIAL_SEED_DATASET.transactions[3];
+    if (!baseTx) throw new Error('Seed transaction missing');
+
+    const CAT_INCOME_ID = 'c1000000-0000-4000-8000-000000000001';
+    const txs: readonly Transaction[] = [
+      {
+        ...baseTx,
+        id: '33333333-3333-4333-8333-333333333601' as Transaction['id'],
+        booking_date: '2026-11-02',
+        amount_cents: toCents(340000),
+        amount_eur_cents: toCents(340000),
+        category_id: CAT_INCOME_ID as Transaction['category_id'],
+        subcategory_id: null,
+        is_internal_transfer: false,
+      },
+      {
+        ...baseTx,
+        id: '33333333-3333-4333-8333-333333333602' as Transaction['id'],
+        booking_date: '2026-11-08',
+        amount_cents: toCents(-52000),
+        amount_eur_cents: toCents(-52000),
+        category_id: ROOT_ALIM_ID as Transaction['category_id'],
+        subcategory_id: SUB_COURSES_ID as Transaction['subcategory_id'],
+        is_internal_transfer: false,
+      },
+      {
+        ...baseTx,
+        id: '33333333-3333-4333-8333-333333333603' as Transaction['id'],
+        booking_date: '2026-11-12',
+        amount_cents: toCents(80000),
+        amount_eur_cents: toCents(80000),
+        category_id: CAT_INCOME_ID as Transaction['category_id'],
+        subcategory_id: null,
+        is_internal_transfer: true,
+      },
+    ];
+
+    const customHtml = renderToStaticMarkup(
+      createElement(BudgetSection, {
+        accounts: INITIAL_SEED_DATASET.accounts,
+        transactions: txs,
+        categories: DEFAULT_FRENCH_CATEGORY_PACK,
+        budgetConfigs: [
+          makeBudgetConfig({
+            id: 'b1000000-0000-4000-8000-000000000010',
+            category_id: CAT_INCOME_ID,
+            monthly_limit_cents: 340000,
+            rollover_enabled: false,
+            rollover_start_month: null,
+          }),
+          makeBudgetConfig({
+            id: 'b1000000-0000-4000-8000-000000000011',
+            category_id: ROOT_ALIM_ID,
+            monthly_limit_cents: 45000,
+            rollover_enabled: false,
+            rollover_start_month: null,
+          }),
+        ],
+        budgetMonthlyOverrides: [],
+        bankFilter: 'all',
+        currencyMode: 'eur_consolidated',
+        isOnline: true,
+        pendingTransferPairCount: 2,
+        initialViewMode: 'custom',
+        onUpsertBudgetConfig: async () => ({ ok: true, message: 'OK' }),
+        onApplyBudgetBatch: async () => ({ ok: true, message: 'Batch OK' }),
+        onDeleteBudgetConfig: async () => ({ ok: true, message: 'OK' }),
+        onUpsertBudgetOverride: async () => ({ ok: true, message: 'OK' }),
+      }),
+    );
+
+    expect(customHtml).toContain('Personnalisée');
+    expect(customHtml).toContain('type="date"');
+    expect(customHtml).toContain('Statistiques historiques');
+    expect(customHtml).toContain('Construire depuis l’historique');
+    expect(customHtml).toContain('1 virement(s) inter-comptes exclus');
+    expect(customHtml).toContain('2 paire(s) de virements possibles attendent votre confirmation');
+    expect(customHtml).toContain('Catégorie / Sous-catégorie');
+    expect(customHtml).toContain('Budget alloué (curseur ou +/-)');
+    expect(customHtml).toContain('type="range"');
+    expect(customHtml).toContain('inputMode="decimal"');
+    expect(customHtml).toContain('Dépassement / Écart');
+    expect(customHtml).toContain('Épargne prévue (Revenus + − Dépenses −)');
+  });
 });

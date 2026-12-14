@@ -107,14 +107,22 @@ L'onglet **Budget** est organisé en deux vues complémentaires en haut de l'éc
   2. **Dépenses variables** : courses, restaurants, transports, loisirs.
   3. **Dépenses non-mensuelles** : vacances, impôts, entretien du véhicule ou imprévus.
 
-### Naviguer entre Vue Mois et Vue Année (12 mois)
-- **Vue Mois** : utilisez les flèches **`< Mois YYYY >`** pour consulter le mois en cours, les mois passés ou préparer le mois suivant. Chaque catégorie affiche une jauge lisible (*Maîtrisé < 80 %*, *Vigilance >= 80 %*, *Dépassement >= 100 %*) ainsi que le montant réellement dépensé et le reste disponible.
-- **Vue Année (12 mois)** : basculez sur la vue annuelle pour voir d'un coup d'œil vos 12 mois dans un tableau annuel à défilement horizontal local (la colonne de vos catégories reste figée à gauche sans jamais faire déborder la page, aussi bien sur ordinateur que sur Pixel 8 Portrait & Paysage), repérer facilement les mois atypiques et comparer le total annuel prévu au réel.
+### Naviguer entre Mois, Année et Période personnalisée
+- **Mois** : utilisez les flèches **`< Mois YYYY >`** pour piloter un mois précis et gérer ses ajustements ponctuels ou son report (`Rollover`).
+- **Année (12 mois)** : affichez votre budget annuel ajustable dans le tableau principal, puis consultez juste en dessous la matrice des 12 mois à défilement horizontal.
+- **Personnalisée** : sélectionnez **Personnalisée** puis indiquez vos dates **Du** et **au** pour comparer vos enveloppes proratisées et vos réalisations sur n'importe quelle fenêtre (trimestre, semestre, vacances).
 
-### Configurer une enveloppe ou un sous-plafond (zéro double-comptage)
-1. Cliquez sur le bouton de configuration d'une catégorie pour définir son **plafond mensuel par défaut** (en EUR).
-2. Si besoin, dépliez une catégorie pour poser un **sous-plafond** sur une **sous-catégorie** précise (par exemple, un plafond global de `600 €` pour *Alimentation* et un sous-plafond de `150 €` pour *Restaurants & Cafés*).
-3. **Zéro double-comptage** : ClairFlux ne compte jamais deux fois une dépense dans votre budget total. Le sous-plafond sert de repère détaillé à l'intérieur de l'enveloppe parente (et vous avertit si la somme de vos sous-plafonds dépasse l'enveloppe parente).
+### Construire votre budget depuis l'historique & ajuster chaque ligne (`+` / `−`)
+1. Choisissez votre fenêtre d'historique (**3, 6, 12 derniers mois** ou **Tout l'historique**). ClairFlux exclut automatiquement vos virements internes réconciliés entre BoursoBank et Revolut afin de calculer au plus juste vos **revenus (`+`)** et vos **dépenses (`−`)**. Si des paires de virements restent ambiguës, un rappel vous invite à les valider dans **Transactions → À réviser (IA)**.
+2. Cliquez sur **Construire depuis l'historique** pour pré-remplir en une fois toutes les catégories et sous-catégories pertinentes.
+3. Ajustez chaque ligne directement dans le tableau, au choix via :
+   - le **curseur** (`slider`),
+   - la **saisie chiffrée** (en **positif `+`** pour les revenus ou en **négatif `−`** pour les dépenses — saisir `0` supprime l'enveloppe).
+4. La ligne de total **Épargne prévue (Revenus + − Dépenses −)** et chaque colonne **Dépassement / Écart** se recalculent en direct. Cliquez enfin sur **Enregistrer le budget** (avec connexion Internet active).
+
+### Configurer une enveloppe, un sous-plafond ou le Rollover (zéro double-comptage)
+1. Cliquez sur **Options** sur une ligne budgétée pour activer ou régler son **Rollover** (report du reste non dépensé) ou supprimer l'enveloppe.
+2. Si besoin, attribuez aussi un montant sur une **sous-catégorie** (ex. *Courses & Supermarché* sous *Alimentation*) : si le parent est également budgété, la sous-catégorie devient un **Sous-plafond interne** sans jamais créer de double-comptage dans l'épargne totale.
 
 ### Activer le report de solde (Rollover) et faire un ajustement ponctuel
 - **À quoi sert le Rollover ?** Sur un poste irrégulier (comme *Voyages & Vacances* ou *Entretien & Imprévus*), si vous mettez `150 €` de côté chaque mois et ne dépensez rien en octobre ni en novembre, l'argent non dépensé s'ajoute automatiquement à votre disponible des mois suivants (avec un plafond maximum de cagnotte si vous souhaitez le limiter). À l'inverse, un dépassement se reporte pour rester réaliste.
