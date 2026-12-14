@@ -139,6 +139,16 @@ describe('Lot 3 — Onglet Budget Monarch, Rollover, Vue Année & 4 Onglets', ()
       const url = new URL(input, 'https://api.clairflux.local');
       calls.push({ method: init?.method ?? 'GET', path: url.pathname });
 
+      if (init?.method === 'PUT' && url.pathname === '/api/budgets/configs/bulk') {
+        return new Response(
+          JSON.stringify({
+            configs: [config],
+            deleted_category_ids: [ROOT_LOGEMENT_ID],
+            latest_revision: 1605,
+          }),
+          { status: 200 },
+        );
+      }
       if (init?.method === 'PUT' && url.pathname.startsWith('/api/budgets/configs/')) {
         return new Response(
           JSON.stringify({ config, subcaps_exceed_parent_warning: false, latest_revision: 1601 }),
@@ -205,6 +215,12 @@ describe('Lot 3 — Onglet Budget Monarch, Rollover, Vue Année & 4 Onglets', ()
         note: 'Test',
       }),
     ).toEqual({ ok: false, message: BUDGET_OFFLINE_MESSAGE });
+    expect(
+      await controller.applyBudgetConfigsBatch({
+        currency: 'EUR',
+        items: [{ category_id: ROOT_ALIM_ID, monthly_limit_cents: 50000, rollover_enabled: false, is_active: true }],
+      }),
+    ).toEqual({ ok: false, message: BUDGET_OFFLINE_MESSAGE });
     expect(calls).toHaveLength(0);
 
     await controller.setOnline(true);
@@ -230,6 +246,17 @@ describe('Lot 3 — Onglet Budget Monarch, Rollover, Vue Année & 4 Onglets', ()
     const delResult = await controller.deleteBudgetConfig(ROOT_ALIM_ID);
     expect(delResult.ok).toBe(true);
     expect(controller.getState().dataset.budgetConfigs).toHaveLength(0);
+
+    const batchResult = await controller.applyBudgetConfigsBatch({
+      currency: 'EUR',
+      items: [
+        { category_id: ROOT_ALIM_ID, monthly_limit_cents: 50000, rollover_enabled: false, is_active: true },
+        { category_id: ROOT_LOGEMENT_ID, monthly_limit_cents: 0, rollover_enabled: false, is_active: true },
+      ],
+    });
+    expect(batchResult.ok).toBe(true);
+    expect(controller.getState().dataset.budgetConfigs).toHaveLength(1);
+    expect(controller.getState().dataset.budgetConfigs?.[0]?.category_id).toBe(ROOT_ALIM_ID);
   });
 
   it('rend BudgetSection avec Rollover, sous-plafond sans double-comptage, 3 groupes Monarch et garde hors-ligne', () => {

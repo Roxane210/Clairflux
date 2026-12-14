@@ -24,6 +24,7 @@ import {
   type BudgetGroup,
   type BudgetMonth,
   type BudgetMonthlyOverride,
+  type BulkUpsertBudgetConfigsBody,
   type CategorizationRule,
   type Category,
   type CategoryId,
@@ -205,6 +206,9 @@ export interface OfflineStoreApi {
     categoryId: string,
     payload: UpsertBudgetConfigBody,
   ) => Promise<BudgetActionResult>;
+  readonly applyBudgetConfigsBatch: (
+    payload: BulkUpsertBudgetConfigsBody,
+  ) => Promise<BudgetActionResult>;
   readonly deleteBudgetConfig: (categoryId: string) => Promise<BudgetActionResult>;
   readonly upsertBudgetOverride: (
     categoryId: string,
@@ -290,6 +294,7 @@ export interface OfflineController {
     categoryId: string,
     payload: UpsertBudgetConfigBody,
   ): Promise<BudgetActionResult>;
+  applyBudgetConfigsBatch(payload: BulkUpsertBudgetConfigsBody): Promise<BudgetActionResult>;
   deleteBudgetConfig(categoryId: string): Promise<BudgetActionResult>;
   upsertBudgetOverride(
     categoryId: string,
@@ -1136,6 +1141,63 @@ export function createOfflineController(
         ? 'Budget enregistré (attention : la somme des sous-plafonds dépasse le plafond parent).'
         : 'Budget enregistré.';
       return finalizeCategoryDataset(nextDataset, message);
+    }
+
+    async function applyBudgetConfigsBatch(
+      payload: BulkUpsertBudgetConfigsBody,
+    ): Promise<BudgetActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/budgets/configs/bulk',
+        'PUT',
+        { ...payload },
+        'Impossible d’enregistrer les budgets',
+        BUDGET_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+
+      const deletedCategoryIds = new Set<string>();
+      const upsertedConfigs: BudgetConfig[] = [];
+      if (typeof apiOutcome.json === 'object' && apiOutcome.json !== null) {
+        const rawDeleted = Reflect.get(apiOutcome.json, 'deleted_category_ids');
+        if (Array.isArray(rawDeleted)) {
+          for (const id of rawDeleted) {
+            if (typeof id === 'string') deletedCategoryIds.add(id);
+          }
+        }
+        const rawConfigs = Reflect.get(apiOutcome.json, 'configs');
+        if (Array.isArray(rawConfigs)) {
+          for (const rawCfg of rawConfigs) {
+            const parsed = BudgetConfigSchema.safeParse(rawCfg);
+            if (parsed.success) {
+              upsertedConfigs.push(parsed.data);
+            }
+          }
+        }
+      }
+
+      const upsertedByCatId = new Map(upsertedConfigs.map((cfg) => [cfg.category_id, cfg]));
+      const nextConfigs: readonly BudgetConfig[] = [
+        ...(state.dataset.budgetConfigs ?? []).filter(
+          (cfg) => !deletedCategoryIds.has(cfg.category_id) && !upsertedByCatId.has(cfg.category_id),
+        ),
+        ...upsertedConfigs,
+      ];
+      const nextOverrides: readonly BudgetMonthlyOverride[] = (
+        state.dataset.budgetMonthlyOverrides ?? []
+      ).filter((ov) => !deletedCategoryIds.has(ov.category_id));
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        budgetConfigs: nextConfigs,
+        budgetMonthlyOverrides: nextOverrides,
+        syncedAt: nowProvider(),
+      };
+      return finalizeCategoryDataset(
+        nextDataset,
+        `Budget mis à jour (${upsertedConfigs.length} ligne(s) enregistrée(s)).`,
+      );
     }
 
     async function deleteBudgetConfig(categoryId: string): Promise<BudgetActionResult> {
@@ -1996,6 +2058,7 @@ export function createOfflineController(
     acceptAiRuleSuggestion,
     dismissAiRuleSuggestion,
     upsertBudgetConfig,
+    applyBudgetConfigsBatch,
     deleteBudgetConfig,
     upsertBudgetOverride,
     createRecurringSeries,
@@ -2157,6 +2220,10 @@ export function useOfflineStore(
       controller.upsertBudgetConfig(categoryId, payload),
     [controller],
   );
+  const applyBudgetConfigsBatch = useCallback(
+    (payload: BulkUpsertBudgetConfigsBody) => controller.applyBudgetConfigsBatch(payload),
+    [controller],
+  );
   const deleteBudgetConfig = useCallback(
     (categoryId: string) => controller.deleteBudgetConfig(categoryId),
     [controller],
@@ -2236,6 +2303,7 @@ export function useOfflineStore(
     acceptAiRuleSuggestion,
     dismissAiRuleSuggestion,
     upsertBudgetConfig,
+    applyBudgetConfigsBatch,
     deleteBudgetConfig,
     upsertBudgetOverride,
     createRecurringSeries,
