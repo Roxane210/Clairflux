@@ -4,7 +4,7 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
-## [Unreleased]
+## [1.3.0] - 2026-12-14 — Provenance bancaire, Ancres de solde, Virements IA & Budget statistique
 
 ### Lot 1 : Provenance bancaire & Cash Flow agrandi
 - **Banque d'origine dans Transactions et la Boîte de révision IA (`packages/shared`, `apps/api`, `apps/web`)** : affichage visuel systématique de la banque (**BoursoBank** / **Revolut**) sur chaque opération du grand livre (desktop & mobile) et sur chaque carte de la boîte de révision IA (avec nom du compte associé).
