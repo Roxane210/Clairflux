@@ -52,6 +52,7 @@ import {
   mergeBatchExtractions,
   normalizeLabel,
   parseWorkerEnv,
+  resolveStatementAccountsPlan,
   runIngestionPipeline,
   type ActiveRuleRecord,
   type CheckpointBatchRecord,
@@ -2795,5 +2796,295 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
     expect(reloadRes.status).toBe(200);
     expect(await reloadRes.json()).toEqual({ ok: true });
     expect(reloadSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Lot 1 v1.4.0 — Approbation compte avant création, alias & resume-commit', () => {
+  it('résout les alias existants, met en attente les comptes inconnus (même à 0 compte) et ne ressuscite jamais rejected (B4)', () => {
+    const targetAccId = '11111111-1111-4111-8111-111111111111';
+    const statement: GeminiStatementExtraction = {
+      statement_period_start: '2026-11-01',
+      statement_period_end: '2026-11-30',
+      accounts: [
+        {
+          detected_name: 'Revolut Aliasé',
+          external_ref_masked: 'OLD-REV-REF',
+          account_type: 'courant',
+          currency: 'EUR',
+          closing_balance_cents: toCents(100000),
+        },
+        {
+          detected_name: 'Compte Inconnu',
+          external_ref_masked: 'NEW-REV-REF',
+          account_type: 'epargne',
+          currency: 'EUR',
+          closing_balance_cents: toCents(50000),
+        },
+        {
+          detected_name: 'Compte Rejeté',
+          external_ref_masked: 'REJ-REV-REF',
+          account_type: 'coffre',
+          currency: 'EUR',
+          closing_balance_cents: toCents(10000),
+        },
+      ],
+      transactions: [
+        {
+          account_ref_masked: 'NEW-REV-REF',
+          currency: 'EUR',
+          booking_date: '2026-11-05',
+          value_date: null,
+          raw_label: 'DEPOT 1',
+          clean_label: 'Dépôt 1',
+          amount_cents: toCents(10000),
+          statement_fx_rate_micro: null,
+        },
+        {
+          account_ref_masked: 'NEW-REV-REF',
+          currency: 'EUR',
+          booking_date: '2026-11-06',
+          value_date: null,
+          raw_label: 'CB BOULANGERIE',
+          clean_label: 'Boulangerie',
+          amount_cents: toCents(-450),
+          statement_fx_rate_micro: null,
+        },
+        {
+          account_ref_masked: 'NEW-REV-REF',
+          currency: 'EUR',
+          booking_date: '2026-11-07',
+          value_date: null,
+          raw_label: 'CB METRO',
+          clean_label: 'Métro',
+          amount_cents: toCents(-215),
+          statement_fx_rate_micro: null,
+        },
+        {
+          account_ref_masked: 'NEW-REV-REF',
+          currency: 'EUR',
+          booking_date: '2026-11-08',
+          value_date: null,
+          raw_label: 'CB CAFE',
+          clean_label: 'Café',
+          amount_cents: toCents(-320),
+          statement_fx_rate_micro: null,
+        },
+      ],
+    };
+
+    const plan1 = resolveStatementAccountsPlan({
+      bank: 'revolut',
+      statement,
+      activeAccounts: [],
+      aliases: [
+        {
+          bank: 'revolut',
+          externalRefMasked: 'OLD-REV-REF',
+          currency: 'EUR',
+          targetAccountId: targetAccId,
+          targetAccountType: 'courant',
+        },
+      ],
+      existingApprovals: [
+        {
+          bank: 'revolut',
+          externalRefMasked: 'REJ-REV-REF',
+          currency: 'EUR',
+          status: 'rejected',
+        },
+      ],
+    });
+
+    expect(plan1.resolvedAccountByKey.get('OLD-REV-REF|EUR')?.id).toBe(targetAccId);
+    expect(plan1.rejectedAccountKeys).toEqual(['REJ-REV-REF|EUR']);
+    expect(plan1.pendingCount).toBe(1);
+    expect(plan1.missingAccountsToQueue).toHaveLength(1);
+    expect(plan1.missingAccountsToQueue[0]?.transactionCount).toBe(4);
+    expect(plan1.missingAccountsToQueue[0]?.sampleTransactions).toHaveLength(3);
+    expect(plan1.allAccountsRejected).toBe(false);
+
+    // If ONLY rejected accounts exist on statement -> allAccountsRejected = true
+    const allRejectedPlan = resolveStatementAccountsPlan({
+      bank: 'revolut',
+      statement: {
+        ...statement,
+        accounts: [statement.accounts[2]!],
+      },
+      activeAccounts: [],
+      aliases: [],
+      existingApprovals: [
+        {
+          bank: 'revolut',
+          externalRefMasked: 'REJ-REV-REF',
+          currency: 'EUR',
+          status: 'rejected',
+        },
+      ],
+    });
+    expect(allRejectedPlan.allAccountsRejected).toBe(true);
+    expect(allRejectedPlan.pendingCount).toBe(0);
+
+    // If approved_new target account was soft-deleted, re-queue instead of stalling with no pending card
+    const softDeletedTargetPlan = resolveStatementAccountsPlan({
+      bank: 'revolut',
+      statement: {
+        ...statement,
+        accounts: [statement.accounts[1]!],
+      },
+      activeAccounts: [],
+      aliases: [],
+      existingApprovals: [
+        {
+          bank: 'revolut',
+          externalRefMasked: 'NEW-REV-REF',
+          currency: 'EUR',
+          status: 'approved_new',
+        },
+      ],
+    });
+    expect(softDeletedTargetPlan.pendingCount).toBe(1);
+    expect(softDeletedTargetPlan.missingAccountsToQueue).toHaveLength(1);
+  });
+
+  it('suspend un PDF avec compte inconnu sans archiver ni relancer Gemini au scan suivant, et protège POST /internal/checkpoints/:id/resume-commit', async () => {
+    const store = new InMemoryNeonCheckpointStore();
+    const fxRateService = createFxRateService({ store });
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+    const file: DiscoveredDrivePdf = {
+      driveFileId: parseDriveFileId('drive-pause-1'),
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.boursobank,
+      bank: 'boursobank',
+      fileName: 'Bourso_Unknown_2026_12.pdf',
+      md5Checksum: createHash('md5').update('pause-1').digest('hex'),
+      fileSizeBytes: pdfBytes.byteLength,
+      driveModifiedTime: new Date('2026-12-15T12:00:00.000Z'),
+    };
+
+    const archiveSpy = vi.fn(async (input: { readonly fileName: string }) => ({
+      archivesFolderId: 'arch-b',
+      archivedFileName: input.fileName,
+    }));
+    const driveClient: GoogleDriveClient = {
+      listFolderPdfFiles: vi.fn(async () => []),
+      discoverAllAllowedPdfs: vi.fn(async () => [file]),
+      downloadPdfFile: vi.fn(async () => pdfBytes),
+      archivePdfFile: archiveSpy,
+    };
+
+    const geminiSpy = vi.fn(async () => ({
+      ok: true as const,
+      rawJsonText: JSON.stringify({
+        statement_period_start: '2026-12-01',
+        statement_period_end: '2026-12-15',
+        accounts: [
+          {
+            detected_name: 'Nouveau Livret',
+            external_ref_masked: '****9999',
+            account_type: 'epargne',
+            currency: 'EUR',
+            closing_balance_cents: 80000,
+          },
+        ],
+        transactions: [],
+      }),
+    }));
+
+    let approved = false;
+    const pausedStore: CheckpointStore = {
+      ensureRun: (runId) => store.ensureRun(runId),
+      finalizeRun: (input) => store.finalizeRun(input),
+      findCommittedDuplicateByMd5: (input) => store.findCommittedDuplicateByMd5(input),
+      upsertDriveFileAndLoadCheckpoint: (input) => store.upsertDriveFileAndLoadCheckpoint(input),
+      markFileSkipped: (input) => store.markFileSkipped(input),
+      markFileArchived: (input) => store.markFileArchived(input),
+      markFileArchiveFailed: (input) => store.markFileArchiveFailed(input),
+      markFileExtracting: (input) => store.markFileExtracting(input),
+      savePartialBatch: (input) => store.savePartialBatch(input),
+      markFileParsed: (input) => store.markFileParsed(input),
+      markFileFailed: (input) => store.markFileFailed(input),
+      getExactRate: (rateDate, baseCurrency, quoteCurrency) =>
+        store.getExactRate(rateDate, baseCurrency, quoteCurrency),
+      getNearestPriorRate: (rateDate, baseCurrency, quoteCurrency, maxLookbackDays) =>
+        store.getNearestPriorRate(rateDate, baseCurrency, quoteCurrency, maxLookbackDays),
+      saveRate: (rate) => store.saveRate(rate),
+      commitParsedStatement: (input) => store.commitParsedStatement(input),
+      prepareOrPauseAccounts: async () => {
+        if (!approved) {
+          return { kind: 'awaiting_approval', pendingCount: 1 };
+        }
+        return {
+          kind: 'ready',
+          resolvedAccountByKey: new Map(),
+          rejectedAccountKeys: [],
+        };
+      },
+    };
+
+    const extractSpy = vi.fn(async () => [
+      { pageNumber: 1, rawText: '15/12/2026 NOUVEAU LIVRET 800,00 EUR' },
+    ]);
+
+    // Run 1: Gemini extracts once, then pauses before creating account or archiving
+    const run1 = await runIngestionPipeline({
+      driveClient,
+      geminiClient: { generateStructuredStatement: geminiSpy },
+      checkpointStore: pausedStore,
+      fxRateService,
+      extractPdfPages: extractSpy,
+    });
+    expect(run1.status).toBe('completed');
+    expect(run1.filesFailed).toBe(0);
+    expect(run1.filesCommitted).toBe(0);
+    expect(geminiSpy).toHaveBeenCalledTimes(1);
+    expect(archiveSpy).not.toHaveBeenCalled();
+
+    // Run 2 (still unapproved): complete_statement already parsed -> 0 Gemini calls!
+    const run2 = await runIngestionPipeline({
+      driveClient,
+      geminiClient: { generateStructuredStatement: geminiSpy },
+      checkpointStore: pausedStore,
+      fxRateService,
+      extractPdfPages: extractSpy,
+    });
+    expect(run2.status).toBe('completed');
+    expect(geminiSpy).toHaveBeenCalledTimes(1);
+    expect(archiveSpy).not.toHaveBeenCalled();
+
+    // Test internal resume-commit HTTP route
+    const token = 'worker-internal-secret-token-minimum-32-chars';
+    const resumeSpy = vi.fn(async () => ({ kind: 'skipped' as const }));
+    const app = createWorkerApp({
+      internalWorkerToken: token,
+      triggerSync: async () => ({
+        ok: true as const,
+        runId: randomUUID(),
+        acceptedAt: '2026-12-15T12:00:00.000Z',
+      }),
+      resumeCheckpointCommit: resumeSpy,
+    });
+
+    const cpId = randomUUID();
+    const unauth = await app.request(`/internal/checkpoints/${cpId}/resume-commit`, {
+      method: 'POST',
+    });
+    expect(unauth.status).toBe(401);
+
+    const badId = await app.request('/internal/checkpoints/not-a-uuid/resume-commit', {
+      method: 'POST',
+      headers: { 'X-Internal-Worker-Token': token },
+    });
+    expect(badId.status).toBe(400);
+
+    const okRes = await app.request(`/internal/checkpoints/${cpId}/resume-commit`, {
+      method: 'POST',
+      headers: { 'X-Internal-Worker-Token': token },
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      ok: true,
+      status: 'skipped',
+      inserted_tx_count: 0,
+    });
+    expect(resumeSpy).toHaveBeenCalledWith(cpId);
   });
 });

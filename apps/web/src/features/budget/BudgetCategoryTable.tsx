@@ -22,6 +22,7 @@ export interface BudgetCategoryTableProps {
   readonly onToggleRolloverPopover?: ((item: BudgetPlanItem) => void) | undefined;
   readonly rolloverPopoverId: string;
   readonly openRolloverConfigId: string | null;
+  readonly onSelectCategoryForTransactions?: ((row: BudgetTableRow) => void) | undefined;
 }
 
 const SECTION_ORDER: readonly BudgetGroup[] = [
@@ -271,6 +272,7 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
   onToggleRolloverPopover,
   rolloverPopoverId,
   openRolloverConfigId,
+  onSelectCategoryForTransactions,
 }: BudgetCategoryTableProps): ReactElement {
   const { summary, rows } = snapshot;
   const currency = summary.display_currency;
@@ -362,6 +364,7 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
                 draftMonthlyLimits={draftMonthlyLimits}
                 onChangeMonthlyLimit={onChangeMonthlyLimit}
                 renderRowTools={renderRowTools}
+                onSelectCategoryForTransactions={onSelectCategoryForTransactions}
               />
             ))}
             <tr className="cf-budget-total-row">
@@ -405,9 +408,20 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
                   >
                     <div className="cf-budget-head">
                       <div>
-                        <span style={{ fontWeight: row.level === 0 ? 700 : 600 }}>
-                          {row.level === 1 ? `↳ ${row.category_name}` : row.category_name}
-                        </span>
+                        {onSelectCategoryForTransactions !== undefined ? (
+                          <button
+                            type="button"
+                            className="cf-link-btn"
+                            style={{ fontWeight: row.level === 0 ? 700 : 600 }}
+                            onClick={() => onSelectCategoryForTransactions(row)}
+                          >
+                            {row.level === 1 ? `↳ ${row.category_name}` : row.category_name}
+                          </button>
+                        ) : (
+                          <span style={{ fontWeight: row.level === 0 ? 700 : 600 }}>
+                            {row.level === 1 ? `↳ ${row.category_name}` : row.category_name}
+                          </span>
+                        )}
                         {row.is_subcap_under_budgeted_parent ? (
                           <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
                             Sous-plafond interne
@@ -483,6 +497,7 @@ function FragmentGroupDesktop({
   draftMonthlyLimits,
   onChangeMonthlyLimit,
   renderRowTools,
+  onSelectCategoryForTransactions,
 }: {
   readonly label: string;
   readonly items: readonly BudgetTableRow[];
@@ -492,6 +507,7 @@ function FragmentGroupDesktop({
   readonly draftMonthlyLimits: ReadonlyMap<string, number>;
   readonly onChangeMonthlyLimit: (categoryId: string, nextMonthlyLimitCents: number) => void;
   readonly renderRowTools: (row: BudgetTableRow) => ReactElement | null;
+  readonly onSelectCategoryForTransactions?: ((row: BudgetTableRow) => void) | undefined;
 }): ReactElement {
   return (
     <>
@@ -507,7 +523,19 @@ function FragmentGroupDesktop({
           >
             <td>
               <div style={{ fontWeight: row.level === 0 ? 700 : 500 }}>
-                {row.level === 1 ? `↳ ${row.category_name}` : row.category_name}
+                {onSelectCategoryForTransactions !== undefined ? (
+                  <button
+                    type="button"
+                    className="cf-link-btn"
+                    onClick={() => onSelectCategoryForTransactions(row)}
+                  >
+                    {row.level === 1 ? `↳ ${row.category_name}` : row.category_name}
+                  </button>
+                ) : row.level === 1 ? (
+                  `↳ ${row.category_name}`
+                ) : (
+                  row.category_name
+                )}
               </div>
               {row.is_subcap_under_budgeted_parent ? (
                 <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>

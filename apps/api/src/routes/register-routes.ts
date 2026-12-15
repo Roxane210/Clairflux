@@ -69,8 +69,10 @@ import {
   EXCLUSIVE_DRIVE_FOLDERS,
   GenerateAiMonthlyBriefBodySchema,
   GetBudgetsQuerySchema,
+  MergeAccountsBodySchema,
   MergeCategoryBodySchema,
   PatchTransactionBodySchema,
+  PendingAccountApprovalIdParamSchema,
   PostSyncDeltaBodySchema,
   PutBudgetBodySchema,
   ReapplyRulesBodySchema,
@@ -78,11 +80,13 @@ import {
   RecurringSeriesIdParamSchema,
   ReorderRulesBodySchema,
   ResolveAiReviewBatchSchema,
+  ResolvePendingAccountApprovalBodySchema,
   ResolveTransferPairBodySchema,
   RuleIdParamSchema,
   TransactionIdParamSchema,
   TransactionsQuerySchema,
   UnmarkTransferGroupBodySchema,
+  UpdateBudgetSettingsBodySchema,
   UpdateCategoryBodySchema,
   UpdateGeminiKeyBodySchema,
   UpdateRecurringSeriesBodySchema,
@@ -857,6 +861,22 @@ function createDefaultBudgetMonarchRepository(getNow: () => Date): BudgetMonarch
         },
       };
     },
+    async getBudgetSettings() {
+      return {
+        monthly_savings_goal_cents: null,
+        revision: toSyncRevision(rev),
+        updated_at: getNow().toISOString(),
+      };
+    },
+    async updateBudgetSettings(input) {
+      const next = nextRev();
+      return {
+        monthly_savings_goal_cents:
+          input.monthly_savings_goal_cents !== null ? toCents(input.monthly_savings_goal_cents) : null,
+        revision: next,
+        updated_at: getNow().toISOString(),
+      };
+    },
   };
 }
 
@@ -1344,6 +1364,128 @@ export function registerDomainRoutes(
 
     const result = await deps.accountsRepository.consolidateRevolutAccounts();
     return c.json(result, 200);
+  });
+
+  // ==========================================================================
+  // POST /api/accounts/merge
+  // ==========================================================================
+  app.post('/api/accounts/merge', async (c) => {
+    if (deps.accountsRepository.mergeAccounts === undefined) {
+      return errorResponse(
+        c,
+        500,
+        'INTERNAL_ERROR',
+        'La fusion manuelle des comptes n’est pas activée sur cette instance.',
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = MergeAccountsBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        422,
+        'VALIDATION_ERROR',
+        'Paramètres de fusion de comptes invalides.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await deps.accountsRepository.mergeAccounts(parsedBody.data);
+    if (!outcome.ok) {
+      return errorResponse(
+        c,
+        outcome.reason === 'not_found' ? 404 : 422,
+        outcome.reason === 'not_found' ? 'RESOURCE_NOT_FOUND' : 'VALIDATION_ERROR',
+        outcome.message,
+      );
+    }
+
+    return c.json(outcome.data, 200);
+  });
+
+  // ==========================================================================
+  // GET /api/accounts/pending-approvals & POST /api/accounts/pending-approvals/:id/resolve
+  // ==========================================================================
+  app.get('/api/accounts/pending-approvals', async (c) => {
+    if (deps.accountsRepository.listPendingApprovals === undefined) {
+      return c.json(
+        {
+          approvals: [],
+          latest_revision: toSyncRevision(0),
+        },
+        200,
+      );
+    }
+
+    const result = await deps.accountsRepository.listPendingApprovals();
+    return c.json(result, 200);
+  });
+
+  app.post('/api/accounts/pending-approvals/:id/resolve', async (c) => {
+    if (deps.accountsRepository.resolvePendingApproval === undefined) {
+      return errorResponse(
+        c,
+        500,
+        'INTERNAL_ERROR',
+        'La validation des comptes en attente n’est pas activée sur cette instance.',
+      );
+    }
+
+    const parsedParam = PendingAccountApprovalIdParamSchema.safeParse({
+      id: c.req.param('id'),
+    });
+    if (!parsedParam.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Identifiant de demande de compte invalide.',
+        { details: formatZodIssues(parsedParam.error) },
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = ResolvePendingAccountApprovalBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        422,
+        'VALIDATION_ERROR',
+        'Décision de validation de compte invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await deps.accountsRepository.resolvePendingApproval(
+      parsedParam.data.id,
+      parsedBody.data,
+    );
+    if (!outcome.ok) {
+      const status =
+        outcome.reason === 'not_found'
+          ? 404
+          : outcome.reason === 'conflict'
+            ? 409
+            : 422;
+      const code =
+        outcome.reason === 'not_found'
+          ? 'RESOURCE_NOT_FOUND'
+          : outcome.reason === 'conflict'
+            ? 'BAD_REQUEST'
+            : 'VALIDATION_ERROR';
+      return errorResponse(c, status, code, outcome.message);
+    }
+
+    return c.json(outcome.data, 200);
   });
 
   // ==========================================================================
@@ -2161,6 +2303,55 @@ export function registerDomainRoutes(
     }
 
     return c.json(outcome.data, 200);
+  });
+
+  // ==========================================================================
+  // 3.5 Budget Settings: GET & PUT /api/budgets/settings
+  // ==========================================================================
+  app.get('/api/budgets/settings', async (c) => {
+    if (budgetMonarchRepo.getBudgetSettings === undefined) {
+      return c.json(
+        {
+          monthly_savings_goal_cents: null,
+          revision: toSyncRevision(0),
+          updated_at: getNow().toISOString(),
+        },
+        200,
+      );
+    }
+
+    const settings = await budgetMonarchRepo.getBudgetSettings();
+    return c.json(settings, 200);
+  });
+
+  app.put('/api/budgets/settings', async (c) => {
+    if (budgetMonarchRepo.updateBudgetSettings === undefined) {
+      return errorResponse(
+        c,
+        500,
+        'INTERNAL_ERROR',
+        'La gestion des préférences budgétaires n’est pas activée sur cette instance.',
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UpdateBudgetSettingsBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        422,
+        'VALIDATION_ERROR',
+        'Paramètres d’objectif d’épargne invalides.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const saved = await budgetMonarchRepo.updateBudgetSettings(parsedBody.data);
+    return c.json(saved, 200);
   });
 
   // ==========================================================================

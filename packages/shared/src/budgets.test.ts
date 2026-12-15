@@ -6,12 +6,18 @@ import {
   BudgetMonthlyOverrideSchema,
   CLAIRFLUX_BUILD_VERSION,
   DeltaSyncResponseSchema,
+  MergeAccountsBodySchema,
+  ResolvePendingAccountApprovalBodySchema,
   UpsertBudgetConfigBodySchema,
   UpsertBudgetOverrideBodySchema,
   addMonthsToBudgetMonth,
+  buildBudgetAlertsForMonth,
   compareBudgetMonths,
   computeBudgetPlanForMonth,
   computeBudgetYearPlan,
+  computeMonthProgressPercent,
+  computeSavingsGoalProrataCents,
+  diffCalendarDaysInclusive,
   enumerateBudgetMonths,
   type BudgetAccountScopeInput,
   type BudgetCategoryInput,
@@ -718,5 +724,121 @@ describe('computeBudgetYearPlan — 12-month matrix', () => {
     expect(row.annual_budgeted_cents).toBe(120000);
     expect(row.annual_spent_cents).toBe(15000);
     expect(row.annual_available_cents).toBe(105000);
+  });
+});
+
+describe('Lot 1 v1.4.0 — prorata épargne, rythme du mois, alertes & schémas gouvernance', () => {
+  it('calcule les jours inclusifs et le prorata exact en centimes sans flottant', () => {
+    expect(diffCalendarDaysInclusive('2026-11-01', '2026-11-30')).toBe(30);
+    expect(diffCalendarDaysInclusive('2026-11-15', '2026-11-15')).toBe(1);
+    expect(diffCalendarDaysInclusive('2026-11-20', '2026-11-10')).toBe(1);
+
+    expect(computeSavingsGoalProrataCents(60000, '2026-11-01', '2026-11-30')).toEqual({
+      daysInclusive: 30,
+      proratedCents: 60000,
+    });
+    expect(computeSavingsGoalProrataCents(60000, '2026-11-01', '2026-11-15')).toEqual({
+      daysInclusive: 15,
+      proratedCents: 30000,
+    });
+    expect(computeSavingsGoalProrataCents(50000, '2026-12-01', '2026-12-01')).toEqual({
+      daysInclusive: 1,
+      proratedCents: Math.round(50000 / 30),
+    });
+  });
+
+  it('calcule computeMonthProgressPercent de manière déterministe selon referenceDate', () => {
+    expect(computeMonthProgressPercent(new Date(Date.UTC(2026, 1, 1)))).toBe(4);
+    expect(computeMonthProgressPercent(new Date(Date.UTC(2026, 1, 14)))).toBe(50);
+    expect(computeMonthProgressPercent(new Date(Date.UTC(2024, 1, 29)))).toBe(100);
+    expect(computeMonthProgressPercent(new Date(Date.UTC(2026, 11, 15)))).toBe(48);
+  });
+
+  it('construit buildBudgetAlertsForMonth trié par sévérité avec exceptions et rythme du mois', () => {
+    const plan = computeBudgetPlanForMonth({
+      month: '2026-12',
+      categories: SAMPLE_CATEGORIES,
+      configs: [
+        makeConfig({
+          id: 'b1000000-0000-4000-8000-000000000050',
+          category_id: CAT_HOUSING,
+          monthly_limit_cents: 100000,
+        }),
+        makeConfig({
+          id: 'b1000000-0000-4000-8000-000000000051',
+          category_id: CAT_ALIM,
+          monthly_limit_cents: 40000,
+        }),
+        makeConfig({
+          id: 'b1000000-0000-4000-8000-000000000052',
+          category_id: SUB_COURSES,
+          monthly_limit_cents: 25000,
+        }),
+      ],
+      overrides: [
+        makeOverride({
+          id: 'b2000000-0000-4000-8000-000000000051',
+          budget_config_id: 'b1000000-0000-4000-8000-000000000051',
+          category_id: CAT_ALIM,
+          budget_month: '2026-12',
+          override_limit_cents: 30000,
+        }),
+      ],
+      transactions: [
+        makeTx({ id: 'a1', booking_date: '2026-12-03', amount_eur_cents: -100000, category_id: CAT_HOUSING }),
+        makeTx({ id: 'a2', booking_date: '2026-12-10', amount_eur_cents: -26000, category_id: SUB_COURSES }),
+      ],
+    });
+
+    const summary = buildBudgetAlertsForMonth({
+      monthPlan: plan,
+      referenceDate: new Date(Date.UTC(2026, 11, 15)),
+    });
+
+    expect(summary.month_progress_percent).toBe(48);
+    expect(summary.alerts).toHaveLength(2);
+    expect(summary.alerts[0]?.category_id).toBe(CAT_HOUSING);
+    expect(summary.alerts[0]?.alert_status).toBe('exceeded');
+    expect(summary.alerts[1]?.category_id).toBe(CAT_ALIM);
+    expect(summary.alerts[1]?.limit_cents).toBe(30000);
+    expect(summary.alerts[1]?.alert_status).toBe('warning');
+  });
+
+  it('valide MergeAccountsBodySchema et ResolvePendingAccountApprovalBodySchema', () => {
+    const targetId = '11111111-1111-4111-8111-111111111111';
+    const srcId = '22222222-2222-4222-8222-222222222222';
+
+    expect(
+      MergeAccountsBodySchema.safeParse({
+        target_account_id: targetId,
+        source_account_ids: [srcId],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      MergeAccountsBodySchema.safeParse({
+        target_account_id: targetId,
+        source_account_ids: [targetId],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ResolvePendingAccountApprovalBodySchema.safeParse({
+        action: 'merge_existing',
+        target_account_id: targetId,
+      }).success,
+    ).toBe(true);
+    expect(
+      ResolvePendingAccountApprovalBodySchema.safeParse({
+        action: 'create_new',
+        nickname: 'Revolut Epargne',
+        account_type: 'epargne',
+      }).success,
+    ).toBe(true);
+    expect(
+      ResolvePendingAccountApprovalBodySchema.safeParse({
+        action: 'reject',
+      }).success,
+    ).toBe(true);
   });
 });

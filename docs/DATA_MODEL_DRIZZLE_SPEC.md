@@ -889,4 +889,21 @@ Lors de l'ingestion d'un relevé PDF (`commitParsedStatement`) ou d'une passe de
    - Met à jour `transactions.recurring_series_id = S.id` ;
    - Enrichit la ligne `S` existante **sur place** (`last_seen_date = tx.booking_date`, `next_expected_date` avancé selon `S.cadence` et `S.billing_day`, `previous_amount_cents` / `price_change_pct_bp` calculés si le montant évolue, `status = 'confirmed'`, `revision = nextval('sync_revision_seq')`) sans créer de seconde ligne dans `recurring_series`.
 
+---
+
+## Partie III — Extension v1.4.0 (Lot 1) : Gouvernance des Comptes, Alias Permanents & Objectif d'Épargne
+
+### 9. Nouveaux États & Tables (`apps/api/src/db/schema.ts`, `ensure-v2-schema.ts`)
+
+1. **Extension `checkpoint_status_enum`** : ajout idempotent hors transaction de `'awaiting_account_approval'` (`ALTER TYPE checkpoint_status_enum ADD VALUE IF NOT EXISTS 'awaiting_account_approval'`).
+2. **`account_aliases`** : associe de façon permanente une empreinte `(bank, external_ref_masked, currency)` à `target_account_id REFERENCES accounts(id) ON DELETE CASCADE` (index unique sur `(bank, external_ref_masked, currency)`), ré-enracinée automatiquement lors d'une fusion en cascade (`target -> new_target`).
+3. **`pending_account_approvals`** : met en attente tout compte inconnu détecté dans `pdf_ingestion_checkpoints` (`bank`, `external_ref_masked`, `currency`, `detected_name`, `account_type`, `closing_balance_cents`, `statement_period_start/end`, `drive_file_record_id`, `checkpoint_id`, `transaction_count`, `sample_transactions_json`, `status IN ('pending', 'approved_new', 'merged_existing', 'rejected')`, `resolved_account_id`, `revision`, `created_at`, `resolved_at`), avec index partiel d'unicité `idx_pending_approvals_identity ... WHERE status = 'pending'` et suivi `revision` Delta Sync v2.
+4. **`budget_settings`** : singleton applicatif (`id INTEGER PRIMARY KEY CHECK (id = 1)`) stockant `monthly_savings_goal_cents BIGINT` (`NULL` ou `>= 0`), `revision`, `updated_at`.
+
+### 10. Invariants de Fusion & Reprise Atomique (`merge-accounts.ts`, `gemini-pipeline.ts`)
+
+- **Fusion restreinte `même banque + même devise`** : deux passes sur `dedup_hash` (passe 1 préfixe les lignes soft-deletées via `sha256('DELETED|' || id)` et libère les actives ; passe 2 recalcule `sha256("${targetAccountId}|${currency}|${bookingDate}|${amountCents}|${normalizeLabel(rawLabel)}|${occurrenceIndex}")`), dissolution des `transfer_group_id` devenus internes à `target_account_id` tout en gardant `is_internal_transfer = true`, et incrément `revision` sur cible + comptes sources soft-deletés.
+- **Anti-résurrection & Concurrence** : `SELECT ... FOR UPDATE` sur `pdf_ingestion_checkpoints` à la fois dans `POST /api/accounts/pending-approvals/:id/resolve` et dans le worker (`resume-commit` / scan Drive) ; aucune ligne `'rejected'` n'est ré-ouverte au scan suivant, et un PDF dont tous les comptes sont `'rejected'` passe en `'skipped'`.
+
+
 

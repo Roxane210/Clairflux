@@ -149,6 +149,7 @@ export const CheckpointStatusSchema = z.enum([
   'skipped',
   'extracting',
   'parsed',
+  'awaiting_account_approval',
   'committing',
   'committed',
   'failed',
@@ -214,7 +215,7 @@ export const AllowedDriveFolderIdSchema = z.enum([
 
 export const EUR_FX_RATE_MICRO: FxRateMicro = toFxRateMicro(1_000_000);
 export const CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0' as const;
-export const CLAIRFLUX_BUILD_VERSION = '1.3.1' as const;
+export const CLAIRFLUX_BUILD_VERSION = '1.4.0' as const;
 
 export function isAllowedDriveFolderId(
   folderId: string,
@@ -464,6 +465,48 @@ export const DeltaSyncResponseSchema = z.object({
     })
     .optional(),
   latest_ai_brief: AiMonthlyBriefSchema.nullable().optional(),
+  budget_settings: z
+    .object({
+      monthly_savings_goal_cents: CentsSchema.nullable(),
+      revision: SyncRevisionSchema,
+      updated_at: IsoDateTimeSchema,
+    })
+    .nullable()
+    .optional(),
+  pending_account_approvals: z
+    .array(
+      z.object({
+        id: z.string().uuid(),
+        bank: BankSchema,
+        external_ref_masked: z.string().trim().min(1).max(64),
+        currency: CurrencySchema,
+        detected_name: z.string().trim().min(1).max(120),
+        account_type: AccountTypeSchema,
+        closing_balance_cents: CentsSchema,
+        statement_period_start: IsoDateSchema.nullable(),
+        statement_period_end: IsoDateSchema.nullable(),
+        drive_file_record_id: z.string().uuid(),
+        drive_file_name: z.string().trim().min(1).max(255),
+        checkpoint_id: z.string().uuid(),
+        transaction_count: z.number().int().nonnegative(),
+        sample_transactions: z
+          .array(
+            z.object({
+              booking_date: IsoDateSchema,
+              clean_label: z.string().trim().min(1).max(160),
+              amount_cents: CentsSchema,
+              currency: CurrencySchema,
+            }),
+          )
+          .max(3),
+        status: z.enum(['pending', 'approved_new', 'merged_existing', 'rejected']),
+        resolved_account_id: AccountIdSchema.nullable(),
+        revision: SyncRevisionSchema,
+        created_at: IsoDateTimeSchema,
+        resolved_at: IsoDateTimeSchema.nullable(),
+      }),
+    )
+    .optional(),
   drive_sync_status: DriveSyncStatusSchema,
   aggregates_snapshot: AggregatesSnapshotSchema.nullable(),
 });
@@ -522,6 +565,162 @@ export const ConsolidateRevolutResultSchema = z.object({
   latest_revision: SyncRevisionSchema,
 });
 export type ConsolidateRevolutResult = z.infer<typeof ConsolidateRevolutResultSchema>;
+
+// ============================================================================
+// Lot 1 (v1.4.0): Account Governance, Manual Merge & Budget Settings
+// ============================================================================
+
+export const AccountBalanceMergeModeSchema = z.enum(['latest_statement', 'sum_balances']);
+export type AccountBalanceMergeMode = z.infer<typeof AccountBalanceMergeModeSchema>;
+
+export const MergeAccountsBodySchema = z
+  .object({
+    target_account_id: AccountIdSchema,
+    source_account_ids: z.array(AccountIdSchema).min(1).max(50),
+    balance_mode: AccountBalanceMergeModeSchema.default('latest_statement'),
+    target_nickname: z.string().trim().min(1).max(80).optional(),
+    dry_run: z.boolean().default(false),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const seen = new Set<string>();
+    for (let idx = 0; idx < value.source_account_ids.length; idx += 1) {
+      const srcId = value.source_account_ids[idx];
+      if (srcId === undefined) continue;
+      if (srcId === value.target_account_id) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['source_account_ids', idx],
+          message: 'Le compte cible ne peut pas figurer dans les comptes sources à fusionner.',
+        });
+      }
+      if (seen.has(srcId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['source_account_ids', idx],
+          message: 'Doublon détecté dans source_account_ids.',
+        });
+      }
+      seen.add(srcId);
+    }
+  });
+export type MergeAccountsBody = z.infer<typeof MergeAccountsBodySchema>;
+
+export const MergeAccountsResultSchema = z.object({
+  dry_run: z.boolean(),
+  target_account: AccountSchema,
+  merged_accounts_count: z.number().int().nonnegative(),
+  reassigned_transactions_count: z.number().int().nonnegative(),
+  deduplicated_transactions_count: z.number().int().nonnegative(),
+  reassigned_anchors_count: z.number().int().nonnegative(),
+  created_aliases_count: z.number().int().nonnegative(),
+  latest_revision: SyncRevisionSchema,
+});
+export type MergeAccountsResult = z.infer<typeof MergeAccountsResultSchema>;
+
+export const PendingAccountApprovalStatusSchema = z.enum([
+  'pending',
+  'approved_new',
+  'merged_existing',
+  'rejected',
+]);
+export type PendingAccountApprovalStatus = z.infer<
+  typeof PendingAccountApprovalStatusSchema
+>;
+
+export const PendingAccountSampleTxSchema = z.object({
+  booking_date: IsoDateSchema,
+  clean_label: z.string().trim().min(1).max(160),
+  amount_cents: CentsSchema,
+  currency: CurrencySchema,
+});
+export type PendingAccountSampleTx = z.infer<typeof PendingAccountSampleTxSchema>;
+
+export const PendingAccountApprovalSchema = z.object({
+  id: z.string().uuid(),
+  bank: BankSchema,
+  external_ref_masked: z.string().trim().min(1).max(64),
+  currency: CurrencySchema,
+  detected_name: z.string().trim().min(1).max(120),
+  account_type: AccountTypeSchema,
+  closing_balance_cents: CentsSchema,
+  statement_period_start: IsoDateSchema.nullable(),
+  statement_period_end: IsoDateSchema.nullable(),
+  drive_file_record_id: z.string().uuid(),
+  drive_file_name: z.string().trim().min(1).max(255),
+  checkpoint_id: z.string().uuid(),
+  transaction_count: z.number().int().nonnegative(),
+  sample_transactions: z.array(PendingAccountSampleTxSchema).max(3),
+  status: PendingAccountApprovalStatusSchema,
+  resolved_account_id: AccountIdSchema.nullable(),
+  revision: SyncRevisionSchema,
+  created_at: IsoDateTimeSchema,
+  resolved_at: IsoDateTimeSchema.nullable(),
+});
+export type PendingAccountApproval = z.infer<typeof PendingAccountApprovalSchema>;
+
+export const PendingAccountApprovalsListResponseSchema = z.object({
+  approvals: z.array(PendingAccountApprovalSchema),
+  latest_revision: SyncRevisionSchema,
+});
+export type PendingAccountApprovalsListResponse = z.infer<
+  typeof PendingAccountApprovalsListResponseSchema
+>;
+
+export const ResolvePendingAccountApprovalBodySchema = z.discriminatedUnion('action', [
+  z
+    .object({
+      action: z.literal('merge_existing'),
+      target_account_id: AccountIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('create_new'),
+      nickname: z.string().trim().min(1).max(80),
+      account_type: AccountTypeSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('reject'),
+    })
+    .strict(),
+]);
+export type ResolvePendingAccountApprovalBody = z.infer<
+  typeof ResolvePendingAccountApprovalBodySchema
+>;
+
+export const ResolvePendingAccountApprovalResultSchema = z.object({
+  approval: PendingAccountApprovalSchema,
+  resolved_approvals_count: z.number().int().min(1),
+  created_account: AccountSchema.nullable(),
+  resumed_checkpoints_count: z.number().int().nonnegative(),
+  worker_resume_pending: z.boolean(),
+  latest_revision: SyncRevisionSchema,
+});
+export type ResolvePendingAccountApprovalResult = z.infer<
+  typeof ResolvePendingAccountApprovalResultSchema
+>;
+
+export const BudgetSettingsSchema = z.object({
+  monthly_savings_goal_cents: CentsSchema.nullable(),
+  revision: SyncRevisionSchema,
+  updated_at: IsoDateTimeSchema,
+});
+export type BudgetSettings = z.infer<typeof BudgetSettingsSchema>;
+
+export const UpdateBudgetSettingsBodySchema = z
+  .object({
+    monthly_savings_goal_cents: z
+      .number()
+      .int()
+      .min(0)
+      .max(Number.MAX_SAFE_INTEGER)
+      .nullable(),
+  })
+  .strict();
+export type UpdateBudgetSettingsBody = z.infer<typeof UpdateBudgetSettingsBodySchema>;
 
 // ============================================================================
 // Pure Monetary Arithmetic & Exhaustiveness Helpers

@@ -5,6 +5,7 @@ import {
   computeBudgetPlanForMonth,
   computeBudgetTable,
   computeBudgetYearPlan,
+  computeSavingsGoalProrataCents,
   formatMoney,
   toCents,
   type Account,
@@ -17,6 +18,8 @@ import {
   type BudgetPeriodMode,
   type BudgetPlanItem,
   type BudgetScope,
+  type BudgetSettings,
+  type BudgetTableRow,
   type BudgetYearRow,
   type BulkUpsertBudgetConfigsBody,
   type Category,
@@ -24,6 +27,7 @@ import {
   type Currency,
   type RecurringSeries,
   type Transaction,
+  type UpdateBudgetSettingsBody,
   type UpdateRecurringSeriesBody,
   type UpsertBudgetConfigBody,
   type UpsertBudgetOverrideBody,
@@ -39,9 +43,14 @@ import {
   useMemo,
   useRef,
   useState,
+  type FormEvent,
   type ReactElement,
 } from 'react';
-import type { BudgetActionResult, RecurringActionResult } from '../../offline/useOfflineStore';
+import type {
+  BudgetActionResult,
+  BudgetSettingsActionResult,
+  RecurringActionResult,
+} from '../../offline/useOfflineStore';
 import type { BudgetSubTab, CurrencyViewMode, DashboardBankFilter } from '../dashboard/types';
 import { BudgetCategoryTable } from './BudgetCategoryTable';
 import { BudgetConfigDialog, type BudgetConfigDialogRequest } from './BudgetConfigDialog';
@@ -49,12 +58,22 @@ import { BudgetOverrideDialog, type BudgetOverrideDialogRequest } from './Budget
 
 const RecurringCalendarTab = lazy(() => import('./RecurringCalendarTab'));
 
+export interface BudgetCrossNavigationRequest {
+  readonly categoryId: string;
+  readonly categoryName: string;
+  readonly categoryNames: readonly string[];
+  readonly dateFrom: string;
+  readonly dateTo: string;
+  readonly sourceTab: 'budget' | 'overview';
+}
+
 export interface BudgetSectionProps {
   readonly accounts: readonly Account[];
   readonly transactions: readonly Transaction[];
   readonly categories?: readonly Category[] | undefined;
   readonly budgetConfigs?: readonly BudgetConfig[] | undefined;
   readonly budgetMonthlyOverrides?: readonly BudgetMonthlyOverride[] | undefined;
+  readonly budgetSettings?: BudgetSettings | null | undefined;
   readonly recurringSeries?: readonly RecurringSeries[] | undefined;
   readonly bankFilter: DashboardBankFilter;
   readonly currencyMode: CurrencyViewMode;
@@ -76,6 +95,12 @@ export interface BudgetSectionProps {
     month: BudgetMonth,
     payload: UpsertBudgetOverrideBody,
   ) => Promise<BudgetActionResult>;
+  readonly onUpdateBudgetSettings?:
+    | ((payload: UpdateBudgetSettingsBody) => Promise<BudgetSettingsActionResult>)
+    | undefined;
+  readonly onNavigateToTransactions?:
+    | ((request: BudgetCrossNavigationRequest) => void)
+    | undefined;
   readonly onCreateRecurringSeries?:
     | ((payload: CreateRecurringSeriesBody) => Promise<RecurringActionResult>)
     | undefined;
@@ -99,6 +124,51 @@ const MONTH_SHORT_LABELS = [
   'Nov.',
   'Déc.',
 ] as const;
+
+export const MONTH_FULL_LABELS = [
+  'Janvier',
+  'Février',
+  'Mars',
+  'Avril',
+  'Mai',
+  'Juin',
+  'Juillet',
+  'Août',
+  'Septembre',
+  'Octobre',
+  'Novembre',
+  'Décembre',
+] as const;
+
+export function formatYearCellAriaLabel(
+  categoryName: string,
+  monthIndex: number,
+  year: string,
+): string {
+  const monthLabel = MONTH_FULL_LABELS[monthIndex] ?? String(monthIndex + 1);
+  return `${categoryName} — ${monthLabel} ${year} : modifier l'exception mensuelle`;
+}
+
+export function resolveCategorySubtreeNames(
+  categoryId: string,
+  fallbackName: string,
+  categories: readonly Category[],
+): readonly string[] {
+  const target = categories.find((cat) => cat.id === categoryId);
+  const names = new Set<string>();
+  if (target !== undefined) {
+    names.add(target.name);
+    for (const child of categories) {
+      if (child.parent_id === target.id) {
+        names.add(child.name);
+      }
+    }
+  }
+  if (names.size === 0 && fallbackName.trim().length > 0) {
+    names.add(fallbackName.trim());
+  }
+  return [...names];
+}
 
 const PILLAR_LABELS: Readonly<Record<BudgetMonarchGroup, string>> = {
   fixed: 'Charges fixes',
@@ -245,6 +315,7 @@ export const BudgetSection = memo(function BudgetSection({
   categories,
   budgetConfigs = [],
   budgetMonthlyOverrides = [],
+  budgetSettings = null,
   recurringSeries = [],
   bankFilter,
   currencyMode,
@@ -257,6 +328,8 @@ export const BudgetSection = memo(function BudgetSection({
   onApplyBudgetBatch,
   onDeleteBudgetConfig,
   onUpsertBudgetOverride,
+  onUpdateBudgetSettings,
+  onNavigateToTransactions,
   onCreateRecurringSeries,
   onUpdateRecurringSeries,
   onDeleteRecurringSeries,
@@ -302,6 +375,21 @@ export const BudgetSection = memo(function BudgetSection({
   const historySelectId = useId();
   const customStartId = useId();
   const customEndId = useId();
+  const savingsGoalInputId = useId();
+
+  const savedGoalCents = budgetSettings?.monthly_savings_goal_cents ?? null;
+  const [goalInputText, setGoalInputText] = useState<string>(() =>
+    savedGoalCents !== null ? (savedGoalCents / 100).toFixed(2) : '',
+  );
+  const [savingGoal, setSavingGoal] = useState(false);
+  const [goalFeedback, setGoalFeedback] = useState<{
+    readonly ok: boolean;
+    readonly message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setGoalInputText(savedGoalCents !== null ? (savedGoalCents / 100).toFixed(2) : '');
+  }, [savedGoalCents]);
 
   const deferredMonth = useDeferredValue(selectedMonth);
   const deferredPeriodMode = useDeferredValue(periodMode);
@@ -625,6 +713,114 @@ export const BudgetSection = memo(function BudgetSection({
     [deferredMonth],
   );
 
+  const handleOpenYearCellOverride = useCallback(
+    (row: BudgetYearRow, targetMonth: BudgetMonth): void => {
+      const targetPlan = computeBudgetPlanForMonth({
+        month: targetMonth,
+        scope: deferredBudgetScope,
+        categories: effectiveCategories,
+        configs: effectiveConfigs,
+        overrides: budgetMonthlyOverrides,
+        transactions,
+        accounts,
+      });
+      const matchingItem =
+        targetPlan.items.find((item) => item.budget_config_id === row.budget_config_id) ??
+        targetPlan.items.find((item) => item.category_id === row.category_id);
+      if (matchingItem !== undefined) {
+        setOverrideRequest({ item: matchingItem, month: targetMonth });
+      }
+    },
+    [
+      accounts,
+      budgetMonthlyOverrides,
+      deferredBudgetScope,
+      effectiveCategories,
+      effectiveConfigs,
+      transactions,
+    ],
+  );
+
+  const handleSelectRowForTransactions = useCallback(
+    (row: Pick<BudgetTableRow | BudgetYearRow, 'category_id' | 'category_name'>): void => {
+      if (onNavigateToTransactions === undefined) {
+        return;
+      }
+      const dateFrom =
+        deferredPeriodMode === 'year'
+          ? `${selectedYear}-01-01`
+          : tableSnapshot.summary.period.startDate;
+      const dateTo =
+        deferredPeriodMode === 'year'
+          ? `${selectedYear}-12-31`
+          : tableSnapshot.summary.period.endDate;
+      onNavigateToTransactions({
+        categoryId: row.category_id,
+        categoryName: row.category_name,
+        categoryNames: resolveCategorySubtreeNames(
+          row.category_id,
+          row.category_name,
+          effectiveCategories,
+        ),
+        dateFrom,
+        dateTo,
+        sourceTab: 'budget',
+      });
+    },
+    [
+      deferredPeriodMode,
+      effectiveCategories,
+      onNavigateToTransactions,
+      selectedYear,
+      tableSnapshot.summary.period.startDate,
+      tableSnapshot.summary.period.endDate,
+    ],
+  );
+
+  const handleSaveSavingsGoal = useCallback(
+    async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+      event.preventDefault();
+      if (onUpdateBudgetSettings === undefined || !isOnline || savingGoal) {
+        return;
+      }
+      const normalized = goalInputText.trim().replace(',', '.');
+      let nextGoalCents: number | null = null;
+      if (normalized.length > 0) {
+        const parsedAmount = Number(normalized);
+        if (!Number.isFinite(parsedAmount) || parsedAmount < 0 || parsedAmount > 9_999_999) {
+          setGoalFeedback({
+            ok: false,
+            message: 'Saisissez un montant positif valide en euros (ex. 500 ou 650.00).',
+          });
+          return;
+        }
+        nextGoalCents = Math.round(parsedAmount * 100);
+      }
+      setSavingGoal(true);
+      setGoalFeedback(null);
+      const outcome = await onUpdateBudgetSettings({
+        monthly_savings_goal_cents: nextGoalCents,
+      });
+      setSavingGoal(false);
+      setGoalFeedback({ ok: outcome.ok, message: outcome.message });
+    },
+    [goalInputText, isOnline, onUpdateBudgetSettings, savingGoal],
+  );
+
+  const handleClearSavingsGoal = useCallback(async (): Promise<void> => {
+    if (onUpdateBudgetSettings === undefined || !isOnline || savingGoal) {
+      return;
+    }
+    setSavingGoal(true);
+    setGoalFeedback(null);
+    const outcome = await onUpdateBudgetSettings({ monthly_savings_goal_cents: null });
+    setSavingGoal(false);
+    if (outcome.ok) {
+      setGoalInputText('');
+    }
+    setGoalFeedback({ ok: outcome.ok, message: outcome.message });
+  }, [isOnline, onUpdateBudgetSettings, savingGoal]);
+
   const handleToggleRolloverPopover = useCallback(
     (item: BudgetPlanItem): void => {
       const isOpen = openRolloverConfigId === item.budget_config_id;
@@ -927,23 +1123,198 @@ export const BudgetSection = memo(function BudgetSection({
               style={{
                 padding: '14px 16px',
                 borderBlockEnd: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexWrap: 'wrap',
-                justifyContent: 'space-between',
-                alignItems: 'baseline',
-                gap: '8px 16px',
+                display: 'grid',
+                gap: '10px',
               }}
             >
-              <span style={{ fontWeight: 600 }}>Revenus − Dépenses = Reste à épargner</span>
-              <span className="tabular-amount" style={{ fontSize: '0.875rem' }}>
-                Prévu : {formatSignedMoney(tableSnapshot.summary.planned_net_savings_cents, currency)} ·
-                Réel :{' '}
-                <strong>
-                  {formatSignedMoney(tableSnapshot.summary.actual_net_savings_cents, currency)}
-                </strong>{' '}
-                ({formatSignedMoney(tableSnapshot.summary.total_income_actual_cents, currency)} −{' '}
-                {formatMoney(toCents(totalExpensesAbsCents), currency)})
-              </span>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  justifyContent: 'space-between',
+                  alignItems: 'baseline',
+                  gap: '8px 16px',
+                }}
+              >
+                <span style={{ fontWeight: 600 }}>Revenus − Dépenses = Reste à épargner</span>
+                <span className="tabular-amount" style={{ fontSize: '0.875rem' }}>
+                  Prévu : {formatSignedMoney(tableSnapshot.summary.planned_net_savings_cents, currency)}{' '}
+                  · Réel :{' '}
+                  <strong>
+                    {formatSignedMoney(tableSnapshot.summary.actual_net_savings_cents, currency)}
+                  </strong>{' '}
+                  ({formatSignedMoney(tableSnapshot.summary.total_income_actual_cents, currency)} −{' '}
+                  {formatMoney(toCents(totalExpensesAbsCents), currency)})
+                </span>
+              </div>
+
+              {savedGoalCents !== null ? (
+                <div
+                  className="tabular-amount"
+                  style={{
+                    fontSize: '0.8125rem',
+                    color: 'var(--text-secondary)',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: '6px 14px',
+                    alignItems: 'center',
+                  }}
+                >
+                  {currency !== 'EUR' ? (
+                    <span>
+                      Objectif d’épargne mensuel :{' '}
+                      <strong style={{ color: 'var(--text-primary)' }}>
+                        {formatMoney(toCents(savedGoalCents), 'EUR')}
+                      </strong>{' '}
+                      (suivi comparatif calculé en vue EUR consolidée uniquement)
+                    </span>
+                  ) : deferredPeriodMode === 'month' ? (
+                    (() => {
+                      const gap = tableSnapshot.summary.actual_net_savings_cents - savedGoalCents;
+                      return (
+                        <>
+                          <span>
+                            Objectif d’épargne mensuel :{' '}
+                            <strong style={{ color: 'var(--text-primary)' }}>
+                              {formatMoney(toCents(savedGoalCents), 'EUR')}
+                            </strong>
+                          </span>
+                          <span
+                            style={{
+                              fontWeight: 600,
+                              color: gap >= 0 ? 'var(--accent)' : 'var(--warning)',
+                            }}
+                          >
+                            {gap >= 0
+                              ? `Objectif atteint (+${formatMoney(toCents(gap), 'EUR')})`
+                              : `Manque ${formatMoney(toCents(Math.abs(gap)), 'EUR')}`}
+                          </span>
+                        </>
+                      );
+                    })()
+                  ) : deferredPeriodMode === 'year' ? (
+                    (() => {
+                      const annualGoal = savedGoalCents * 12;
+                      const gap = tableSnapshot.summary.actual_net_savings_cents - annualGoal;
+                      return (
+                        <>
+                          <span>
+                            Objectif annuel (×12) :{' '}
+                            <strong style={{ color: 'var(--text-primary)' }}>
+                              {formatMoney(toCents(annualGoal), 'EUR')}
+                            </strong>{' '}
+                            ({formatMoney(toCents(savedGoalCents), 'EUR')} / mois)
+                          </span>
+                          <span
+                            style={{
+                              fontWeight: 600,
+                              color: gap >= 0 ? 'var(--accent)' : 'var(--warning)',
+                            }}
+                          >
+                            {gap >= 0
+                              ? `Objectif annuel atteint (+${formatMoney(toCents(gap), 'EUR')})`
+                              : `Manque ${formatMoney(toCents(Math.abs(gap)), 'EUR')}`}
+                          </span>
+                        </>
+                      );
+                    })()
+                  ) : (
+                    (() => {
+                      const { daysInclusive, proratedCents } = computeSavingsGoalProrataCents(
+                        savedGoalCents,
+                        tableSnapshot.summary.period.startDate,
+                        tableSnapshot.summary.period.endDate,
+                      );
+                      const gap = tableSnapshot.summary.actual_net_savings_cents - proratedCents;
+                      return (
+                        <>
+                          <span>
+                            Objectif mensuel de référence :{' '}
+                            <strong style={{ color: 'var(--text-primary)' }}>
+                              {formatMoney(toCents(savedGoalCents), 'EUR')}
+                            </strong>
+                          </span>
+                          <span>
+                            À titre indicatif (prorata sur {daysInclusive} jours) :{' '}
+                            <strong>{formatMoney(toCents(proratedCents), 'EUR')}</strong> ·{' '}
+                            <span
+                              style={{
+                                fontWeight: 600,
+                                color: gap >= 0 ? 'var(--accent)' : 'var(--warning)',
+                              }}
+                            >
+                              {gap >= 0
+                                ? `+${formatMoney(toCents(gap), 'EUR')}`
+                                : `−${formatMoney(toCents(Math.abs(gap)), 'EUR')}`}
+                            </span>
+                          </span>
+                        </>
+                      );
+                    })()
+                  )}
+                </div>
+              ) : null}
+
+              {onUpdateBudgetSettings !== undefined ? (
+                <form
+                  onSubmit={(event) => void handleSaveSavingsGoal(event)}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: '8px',
+                  }}
+                >
+                  <label htmlFor={savingsGoalInputId} style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
+                    Objectif d’épargne mensuel (€) :
+                  </label>
+                  <input
+                    id={savingsGoalInputId}
+                    type="text"
+                    inputMode="decimal"
+                    className="cf-field-input tabular-amount"
+                    style={{ inlineSize: '124px' }}
+                    placeholder="Ex. 500"
+                    value={goalInputText}
+                    disabled={!isOnline || savingGoal}
+                    onChange={(event) => setGoalInputText(event.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="cf-btn"
+                    disabled={!isOnline || savingGoal}
+                  >
+                    {savingGoal ? 'Enregistrement…' : 'Enregistrer'}
+                  </button>
+                  {savedGoalCents !== null ? (
+                    <button
+                      type="button"
+                      className="cf-btn"
+                      disabled={!isOnline || savingGoal}
+                      onClick={() => void handleClearSavingsGoal()}
+                    >
+                      Effacer
+                    </button>
+                  ) : null}
+                  {!isOnline ? (
+                    <span style={{ fontSize: '0.78rem', color: 'var(--warning)', fontWeight: 600 }}>
+                      Connexion requise pour modifier l’objectif
+                    </span>
+                  ) : null}
+                  {goalFeedback ? (
+                    <span
+                      role={goalFeedback.ok ? 'status' : 'alert'}
+                      style={{
+                        fontSize: '0.8rem',
+                        fontWeight: 600,
+                        color: goalFeedback.ok ? 'var(--accent)' : 'var(--danger)',
+                      }}
+                    >
+                      {goalFeedback.message}
+                    </span>
+                  ) : null}
+                </form>
+              ) : null}
             </div>
 
             <div className="cf-budget-pillars-container">
@@ -1009,18 +1380,27 @@ export const BudgetSection = memo(function BudgetSection({
               }
               rolloverPopoverId={rolloverPopoverId}
               openRolloverConfigId={openRolloverConfigId}
+              onSelectCategoryForTransactions={
+                onNavigateToTransactions !== undefined
+                  ? handleSelectRowForTransactions
+                  : undefined
+              }
             />
           </section>
 
           {yearPlan !== null && yearPlan.rows.length > 0 ? (
-            <section className="cf-surface" aria-label={`Matrice budgétaire ${selectedYear}`}>
+            <section
+              className="cf-surface cf-budget-year-container"
+              aria-label={`Matrice budgétaire ${selectedYear}`}
+            >
               <div style={{ padding: '16px', borderBlockEnd: '1px solid var(--border-subtle)' }}>
                 <h3 style={{ fontSize: '1rem' }}>Vue Année {selectedYear} (12 mois)</h3>
                 <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-                  Touchez un mois pour ouvrir son détail mensuel.
+                  Cliquez sur une cellule mensuelle pour éditer directement son exception ou sur une
+                  catégorie pour voir ses opérations.
                 </p>
               </div>
-              <div className="cf-budget-year-wrap">
+              <div className="cf-budget-year-wrap cf-budget-year-desktop">
                 <table className="cf-table cf-budget-year-table">
                   <thead>
                     <tr>
@@ -1053,6 +1433,9 @@ export const BudgetSection = memo(function BudgetSection({
                   <tbody>
                     {yearPlan.rows.map((row) => {
                       const annualStatus = computeAnnualAlertStatus(row);
+                      const rowLabel = row.is_subcap_under_budgeted_parent
+                        ? `↳ ${row.category_name}`
+                        : row.category_name;
                       return (
                         <tr key={row.budget_config_id}>
                           <td
@@ -1060,35 +1443,55 @@ export const BudgetSection = memo(function BudgetSection({
                               fontWeight: row.is_subcap_under_budgeted_parent ? 400 : 600,
                             }}
                           >
-                            {row.is_subcap_under_budgeted_parent
-                              ? `↳ ${row.category_name}`
-                              : row.category_name}
-                          </td>
-                          {row.months.map((cell) => (
-                            <td key={cell.month} className="tabular-amount">
-                              <div>{formatMoney(toCents(cell.spent_cents), currency)}</div>
-                              <div
-                                style={{
-                                  fontSize: '0.75rem',
-                                  color:
-                                    cell.available_cents < 0
-                                      ? 'var(--danger)'
-                                      : 'var(--text-secondary)',
-                                }}
+                            {onNavigateToTransactions !== undefined ? (
+                              <button
+                                type="button"
+                                className="cf-link-btn"
+                                onClick={() => handleSelectRowForTransactions(row)}
                               >
-                                / {formatMoney(toCents(cell.effective_limit_cents), currency)}
-                              </div>
-                              {cell.alert_status === 'warning' ||
-                              cell.alert_status === 'exceeded' ? (
+                                {rowLabel}
+                              </button>
+                            ) : (
+                              rowLabel
+                            )}
+                          </td>
+                          {row.months.map((cell, monthIdx) => (
+                            <td key={cell.month} className="tabular-amount">
+                              <button
+                                type="button"
+                                className="cf-budget-year-cell-btn tabular-amount"
+                                disabled={!isOnline}
+                                aria-label={formatYearCellAriaLabel(
+                                  row.category_name,
+                                  monthIdx,
+                                  selectedYear,
+                                )}
+                                onClick={() => handleOpenYearCellOverride(row, cell.month)}
+                              >
+                                <div>{formatMoney(toCents(cell.spent_cents), currency)}</div>
                                 <div
-                                  className="cf-budget-status"
-                                  data-level={cell.alert_status}
-                                  style={{ fontSize: '0.7rem', justifyContent: 'flex-end' }}
+                                  style={{
+                                    fontSize: '0.75rem',
+                                    color:
+                                      cell.available_cents < 0
+                                        ? 'var(--danger)'
+                                        : 'var(--text-secondary)',
+                                  }}
                                 >
-                                  <GaugeIcon status={cell.alert_status} />
-                                  <span>{ALERT_STATUS_LABELS[cell.alert_status]}</span>
+                                  / {formatMoney(toCents(cell.effective_limit_cents), currency)}
                                 </div>
-                              ) : null}
+                                {cell.alert_status === 'warning' ||
+                                cell.alert_status === 'exceeded' ? (
+                                  <div
+                                    className="cf-budget-status"
+                                    data-level={cell.alert_status}
+                                    style={{ fontSize: '0.7rem', justifyContent: 'flex-end' }}
+                                  >
+                                    <GaugeIcon status={cell.alert_status} />
+                                    <span>{ALERT_STATUS_LABELS[cell.alert_status]}</span>
+                                  </div>
+                                ) : null}
+                              </button>
                             </td>
                           ))}
                           <td className="tabular-amount" style={{ fontWeight: 700 }}>
@@ -1120,6 +1523,88 @@ export const BudgetSection = memo(function BudgetSection({
                     })}
                   </tbody>
                 </table>
+              </div>
+
+              <div className="cf-budget-year-mobile">
+                {yearPlan.rows.map((row) => {
+                  const annualStatus = computeAnnualAlertStatus(row);
+                  const rowLabel = row.is_subcap_under_budgeted_parent
+                    ? `↳ ${row.category_name}`
+                    : row.category_name;
+                  return (
+                    <details key={`mobile-${row.budget_config_id}`} className="cf-cat-group-details">
+                      <summary className="cf-cat-group-summary">
+                        <span style={{ overflowWrap: 'anywhere' }}>{rowLabel}</span>
+                        <span
+                          className="tabular-amount"
+                          style={{
+                            fontSize: '0.8125rem',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                          }}
+                        >
+                          <span>
+                            {formatMoney(toCents(row.annual_spent_cents), currency)} /{' '}
+                            {formatMoney(toCents(row.annual_budgeted_cents), currency)}
+                          </span>
+                          {annualStatus === 'warning' || annualStatus === 'exceeded' ? (
+                            <span className="cf-budget-status" data-level={annualStatus}>
+                              <GaugeIcon status={annualStatus} />
+                            </span>
+                          ) : null}
+                        </span>
+                      </summary>
+
+                      <div className="cf-budget-year-mobile-grid">
+                        {row.months.map((cell, monthIdx) => (
+                          <button
+                            key={`mobile-cell-${row.budget_config_id}-${cell.month}`}
+                            type="button"
+                            className="cf-budget-year-mobile-btn tabular-amount"
+                            disabled={!isOnline}
+                            aria-label={formatYearCellAriaLabel(
+                              row.category_name,
+                              monthIdx,
+                              selectedYear,
+                            )}
+                            onClick={() => handleOpenYearCellOverride(row, cell.month)}
+                          >
+                            <span style={{ fontWeight: 700, fontSize: '0.78rem' }}>
+                              {MONTH_SHORT_LABELS[monthIdx] ?? cell.month}
+                            </span>
+                            <span style={{ fontSize: '0.78rem' }}>
+                              {formatMoney(toCents(cell.spent_cents), currency)}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: '0.72rem',
+                                color:
+                                  cell.available_cents < 0
+                                    ? 'var(--danger)'
+                                    : 'var(--text-secondary)',
+                              }}
+                            >
+                              / {formatMoney(toCents(cell.effective_limit_cents), currency)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+
+                      {onNavigateToTransactions !== undefined ? (
+                        <div style={{ padding: '0 16px 14px' }}>
+                          <button
+                            type="button"
+                            className="cf-btn"
+                            onClick={() => handleSelectRowForTransactions(row)}
+                          >
+                            Voir les opérations ({selectedYear})
+                          </button>
+                        </div>
+                      ) : null}
+                    </details>
+                  );
+                })}
               </div>
             </section>
           ) : null}

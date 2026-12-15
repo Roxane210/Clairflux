@@ -33,6 +33,7 @@ import {
   type Currency,
   type DetectedTransferPair,
   type FxRateMicro,
+  type PendingAccountSampleTx,
   type FxSource,
   type RuleMatchMode,
   type SyncRunStatus,
@@ -1966,6 +1967,7 @@ const checkpointStatusEnum = pgEnum('checkpoint_status_enum', [
   'skipped',
   'extracting',
   'parsed',
+  'awaiting_account_approval',
   'committing',
   'committed',
   'failed',
@@ -2122,6 +2124,40 @@ export const appSecretsTable = pgTable('app_secrets', {
   updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
 });
 
+export const accountAliasesTable = pgTable('account_aliases', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  bank: bankEnum('bank').notNull(),
+  externalRefMasked: varchar('external_ref_masked', { length: 64 }).notNull(),
+  currency: currencyEnum('currency').notNull(),
+  targetAccountId: uuid('target_account_id').notNull(),
+  detectedNameSample: varchar('detected_name_sample', { length: 120 }),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
+export const pendingAccountApprovalsTable = pgTable('pending_account_approvals', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  bank: bankEnum('bank').notNull(),
+  externalRefMasked: varchar('external_ref_masked', { length: 64 }).notNull(),
+  currency: currencyEnum('currency').notNull(),
+  detectedName: varchar('detected_name', { length: 120 }).notNull(),
+  accountType: accountTypeEnum('account_type').notNull(),
+  closingBalanceCents: bigint('closing_balance_cents', { mode: 'number' }).notNull().default(0),
+  statementPeriodStart: date('statement_period_start', { mode: 'string' }),
+  statementPeriodEnd: date('statement_period_end', { mode: 'string' }),
+  driveFileRecordId: uuid('drive_file_record_id').notNull(),
+  checkpointId: uuid('checkpoint_id').notNull(),
+  transactionCount: integer('transaction_count').notNull().default(0),
+  sampleTransactionsJson: jsonb('sample_transactions_json')
+    .$type<readonly PendingAccountSampleTx[]>()
+    .notNull()
+    .default([]),
+  status: varchar('status', { length: 24 }).notNull().default('pending'),
+  resolvedAccountId: uuid('resolved_account_id'),
+  revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true, mode: 'date' }),
+});
+
 const workerSchema = {
   accounts: accountsTable,
   fxRates: fxRatesTable,
@@ -2131,7 +2167,176 @@ const workerSchema = {
   categorizationRules: categorizationRulesTable,
   transactions: transactionsTable,
   appSecrets: appSecretsTable,
+  accountAliases: accountAliasesTable,
+  pendingAccountApprovals: pendingAccountApprovalsTable,
 } as const;
+
+export interface ResolvedAccountRef {
+  readonly id: string;
+  readonly accountType: AccountType;
+}
+
+export type StatementAccountPrepareOutcome =
+  | {
+      readonly kind: 'ready';
+      readonly resolvedAccountByKey: ReadonlyMap<string, ResolvedAccountRef>;
+      readonly rejectedAccountKeys: readonly string[];
+    }
+  | {
+      readonly kind: 'awaiting_approval';
+      readonly pendingCount: number;
+    }
+  | {
+      readonly kind: 'all_rejected_skip';
+    };
+
+export type ResumeCheckpointOutcome =
+  | {
+      readonly kind: 'committed';
+      readonly driveFileRecordId: string;
+      readonly driveFileId: string;
+      readonly driveFolderId: string;
+      readonly bank: Bank;
+      readonly fileName: string;
+      readonly md5Checksum: string;
+      readonly insertedTxCount: number;
+    }
+  | { readonly kind: 'skipped' }
+  | { readonly kind: 'awaiting_approval' }
+  | { readonly kind: 'already_finalized' }
+  | { readonly kind: 'not_found' };
+
+export interface PendingAccountQueueCandidate {
+  readonly account: GeminiStatementExtraction['accounts'][number];
+  readonly transactionCount: number;
+  readonly sampleTransactions: readonly PendingAccountSampleTx[];
+}
+
+export interface StatementAccountsResolutionPlan {
+  readonly resolvedAccountByKey: ReadonlyMap<string, ResolvedAccountRef>;
+  readonly rejectedAccountKeys: readonly string[];
+  readonly missingAccountsToQueue: readonly PendingAccountQueueCandidate[];
+  readonly pendingCount: number;
+  readonly allAccountsRejected: boolean;
+}
+
+/**
+ * Pure resolution planner checking active accounts, permanent aliases, and existing checkpoint
+ * approvals. Ensures a `'rejected'` approval is never resurrected to `'pending'` (`B4`).
+ */
+export function resolveStatementAccountsPlan(input: {
+  readonly bank: Bank;
+  readonly statement: GeminiStatementExtraction;
+  readonly activeAccounts: readonly {
+    readonly id: string;
+    readonly bank: Bank;
+    readonly externalRefMasked: string;
+    readonly currency: Currency;
+    readonly accountType: AccountType;
+  }[];
+  readonly aliases: readonly {
+    readonly bank: Bank;
+    readonly externalRefMasked: string;
+    readonly currency: Currency;
+    readonly targetAccountId: string;
+    readonly targetAccountType: AccountType;
+  }[];
+  readonly existingApprovals: readonly {
+    readonly bank: Bank;
+    readonly externalRefMasked: string;
+    readonly currency: Currency;
+    readonly status: string;
+  }[];
+}): StatementAccountsResolutionPlan {
+  const activeByKey = new Map<string, ResolvedAccountRef>();
+  for (const acc of input.activeAccounts) {
+    if (acc.bank !== input.bank) continue;
+    activeByKey.set(`${acc.externalRefMasked}|${acc.currency}`, {
+      id: acc.id,
+      accountType: acc.accountType,
+    });
+  }
+
+  const aliasByKey = new Map<string, ResolvedAccountRef>();
+  for (const alias of input.aliases) {
+    if (alias.bank !== input.bank) continue;
+    aliasByKey.set(`${alias.externalRefMasked}|${alias.currency}`, {
+      id: alias.targetAccountId,
+      accountType: alias.targetAccountType,
+    });
+  }
+
+  const approvalStatusByKey = new Map<string, string>();
+  for (const approval of input.existingApprovals) {
+    if (approval.bank !== input.bank) continue;
+    approvalStatusByKey.set(
+      `${approval.externalRefMasked}|${approval.currency}`,
+      approval.status,
+    );
+  }
+
+  const resolvedAccountByKey = new Map<string, ResolvedAccountRef>();
+  const rejectedAccountKeys: string[] = [];
+  const missingAccountsToQueue: PendingAccountQueueCandidate[] = [];
+  let pendingCount = 0;
+
+  for (const acct of input.statement.accounts) {
+    const key = `${acct.external_ref_masked}|${acct.currency}`;
+    const existingStatus = approvalStatusByKey.get(key);
+
+    if (existingStatus === 'rejected') {
+      rejectedAccountKeys.push(key);
+      continue;
+    }
+
+    const directMatch = activeByKey.get(key);
+    if (directMatch !== undefined) {
+      resolvedAccountByKey.set(key, directMatch);
+      continue;
+    }
+
+    const aliasMatch = aliasByKey.get(key);
+    if (aliasMatch !== undefined) {
+      resolvedAccountByKey.set(key, aliasMatch);
+      continue;
+    }
+
+    pendingCount += 1;
+    if (existingStatus !== 'pending') {
+      const matchingTxs = input.statement.transactions.filter(
+        (tx) =>
+          tx.account_ref_masked === acct.external_ref_masked && tx.currency === acct.currency,
+      );
+      const sampleTransactions: PendingAccountSampleTx[] = matchingTxs
+        .slice(0, 3)
+        .map((tx) => ({
+          booking_date: tx.booking_date,
+          clean_label: tx.clean_label.slice(0, 160),
+          amount_cents: toCents(tx.amount_cents),
+          currency: tx.currency,
+        }));
+      missingAccountsToQueue.push({
+        account: acct,
+        transactionCount: matchingTxs.length,
+        sampleTransactions,
+      });
+    }
+  }
+
+  const allAccountsRejected =
+    input.statement.accounts.length > 0 &&
+    pendingCount === 0 &&
+    resolvedAccountByKey.size === 0 &&
+    rejectedAccountKeys.length === input.statement.accounts.length;
+
+  return {
+    resolvedAccountByKey,
+    rejectedAccountKeys,
+    missingAccountsToQueue,
+    pendingCount,
+    allAccountsRejected,
+  };
+}
 
 export interface CheckpointStateRecord {
   readonly checkpointId: string;
@@ -2151,6 +2356,7 @@ export interface FileCommitOutcome {
   readonly insertedTxCount: number;
   readonly dedupSkippedTxCount: number;
   readonly matchedTransferPairsCount: number;
+  readonly alreadyFinalized?: boolean | undefined;
 }
 
 export interface ResolvedTransactionFx {
@@ -2224,12 +2430,25 @@ export interface CheckpointStore extends FxRateStore {
     readonly errorCode: CheckpointErrorCode;
     readonly errorMessage: string;
   }): Promise<void>;
+  prepareOrPauseAccounts?(input: {
+    readonly checkpointId: string;
+    readonly driveFileRecordId: string;
+    readonly runId: string;
+    readonly bank: Bank;
+    readonly statement: GeminiStatementExtraction;
+  }): Promise<StatementAccountPrepareOutcome>;
+  resumeCheckpointAfterApproval?(input: {
+    readonly checkpointId: string;
+    readonly fxRateService: FxRateService;
+  }): Promise<ResumeCheckpointOutcome>;
   commitParsedStatement(input: {
     readonly checkpointId: string;
     readonly driveFileRecordId: string;
     readonly bank: Bank;
     readonly statement: GeminiStatementExtraction;
     readonly fxByTxIndex: ReadonlyMap<number, ResolvedTransactionFx>;
+    readonly resolvedAccountByKey?: ReadonlyMap<string, ResolvedAccountRef> | undefined;
+    readonly rejectedAccountKeys?: readonly string[] | undefined;
   }): Promise<FileCommitOutcome>;
 }
 
@@ -2754,26 +2973,319 @@ export class NeonCheckpointStore implements CheckpointStore {
       .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId));
   }
 
+  public async prepareOrPauseAccounts(input: {
+    readonly checkpointId: string;
+    readonly driveFileRecordId: string;
+    readonly runId: string;
+    readonly bank: Bank;
+    readonly statement: GeminiStatementExtraction;
+  }): Promise<StatementAccountPrepareOutcome> {
+    return this.poolDb.transaction(async (tx) => {
+      await tx
+        .select({ id: pdfIngestionCheckpointsTable.id })
+        .from(pdfIngestionCheckpointsTable)
+        .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId))
+        .for('update');
+
+      const [activeAccountRows, aliasRows, existingApprovalRows] = await Promise.all([
+        tx
+          .select({
+            id: accountsTable.id,
+            bank: accountsTable.bank,
+            externalRefMasked: accountsTable.externalRefMasked,
+            currency: accountsTable.currency,
+            accountType: accountsTable.accountType,
+          })
+          .from(accountsTable)
+          .where(and(eq(accountsTable.bank, input.bank), isNull(accountsTable.deletedAt))),
+        tx
+          .select({
+            bank: accountAliasesTable.bank,
+            externalRefMasked: accountAliasesTable.externalRefMasked,
+            currency: accountAliasesTable.currency,
+            targetAccountId: accountAliasesTable.targetAccountId,
+            targetAccountType: accountsTable.accountType,
+          })
+          .from(accountAliasesTable)
+          .innerJoin(accountsTable, eq(accountAliasesTable.targetAccountId, accountsTable.id))
+          .where(and(eq(accountAliasesTable.bank, input.bank), isNull(accountsTable.deletedAt))),
+        tx
+          .select({
+            bank: pendingAccountApprovalsTable.bank,
+            externalRefMasked: pendingAccountApprovalsTable.externalRefMasked,
+            currency: pendingAccountApprovalsTable.currency,
+            status: pendingAccountApprovalsTable.status,
+          })
+          .from(pendingAccountApprovalsTable)
+          .where(eq(pendingAccountApprovalsTable.checkpointId, input.checkpointId)),
+      ]);
+
+      const plan = resolveStatementAccountsPlan({
+        bank: input.bank,
+        statement: input.statement,
+        activeAccounts: activeAccountRows.map((a) => ({
+          id: a.id,
+          bank: a.bank,
+          externalRefMasked: a.externalRefMasked,
+          currency: a.currency,
+          accountType: AccountTypeSchema.parse(a.accountType),
+        })),
+        aliases: aliasRows.map((al) => ({
+          bank: al.bank,
+          externalRefMasked: al.externalRefMasked,
+          currency: al.currency,
+          targetAccountId: al.targetAccountId,
+          targetAccountType: AccountTypeSchema.parse(al.targetAccountType),
+        })),
+        existingApprovals: existingApprovalRows,
+      });
+
+      const now = new Date();
+      for (const missing of plan.missingAccountsToQueue) {
+        await tx
+          .insert(pendingAccountApprovalsTable)
+          .values({
+            bank: input.bank,
+            externalRefMasked: missing.account.external_ref_masked,
+            currency: missing.account.currency,
+            detectedName: missing.account.detected_name.slice(0, 120),
+            accountType: missing.account.account_type,
+            closingBalanceCents: missing.account.closing_balance_cents,
+            statementPeriodStart: input.statement.statement_period_start,
+            statementPeriodEnd: input.statement.statement_period_end,
+            driveFileRecordId: input.driveFileRecordId,
+            checkpointId: input.checkpointId,
+            transactionCount: missing.transactionCount,
+            sampleTransactionsJson: missing.sampleTransactions,
+            status: 'pending',
+            revision: sql`nextval('sync_revision_seq')`,
+            createdAt: now,
+          })
+          .onConflictDoUpdate({
+            target: [
+              pendingAccountApprovalsTable.checkpointId,
+              pendingAccountApprovalsTable.bank,
+              pendingAccountApprovalsTable.externalRefMasked,
+              pendingAccountApprovalsTable.currency,
+            ],
+            set: {
+              detectedName: missing.account.detected_name.slice(0, 120),
+              accountType: missing.account.account_type,
+              closingBalanceCents: missing.account.closing_balance_cents,
+              statementPeriodStart: input.statement.statement_period_start,
+              statementPeriodEnd: input.statement.statement_period_end,
+              transactionCount: missing.transactionCount,
+              sampleTransactionsJson: missing.sampleTransactions,
+              status: 'pending',
+              resolvedAccountId: null,
+              resolvedAt: null,
+              revision: sql`nextval('sync_revision_seq')`,
+              createdAt: now,
+            },
+            setWhere: sql`${pendingAccountApprovalsTable.status} IN ('approved_new', 'merged_existing')`,
+          });
+      }
+
+      if (plan.pendingCount > 0) {
+        await tx
+          .update(pdfIngestionCheckpointsTable)
+          .set({
+            status: 'awaiting_account_approval',
+            lastRunId: input.runId,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: now,
+          })
+          .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId));
+
+        await tx
+          .update(driveFilesTable)
+          .set({
+            revision: sql`nextval('sync_revision_seq')`,
+            updatedAt: now,
+          })
+          .where(eq(driveFilesTable.id, input.driveFileRecordId));
+
+        return { kind: 'awaiting_approval', pendingCount: plan.pendingCount };
+      }
+
+      if (plan.allAccountsRejected) {
+        await tx
+          .update(pdfIngestionCheckpointsTable)
+          .set({
+            status: 'skipped',
+            lastRunId: input.runId,
+            parsedPayloadJson: null,
+            errorCode: null,
+            errorMessage: null,
+            updatedAt: now,
+          })
+          .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId));
+
+        await tx
+          .update(driveFilesTable)
+          .set({
+            revision: sql`nextval('sync_revision_seq')`,
+            updatedAt: now,
+          })
+          .where(eq(driveFilesTable.id, input.driveFileRecordId));
+
+        return { kind: 'all_rejected_skip' };
+      }
+
+      return {
+        kind: 'ready',
+        resolvedAccountByKey: plan.resolvedAccountByKey,
+        rejectedAccountKeys: plan.rejectedAccountKeys,
+      };
+    });
+  }
+
+  public async resumeCheckpointAfterApproval(input: {
+    readonly checkpointId: string;
+    readonly fxRateService: FxRateService;
+  }): Promise<ResumeCheckpointOutcome> {
+    const preflight = await this.poolDb.transaction(async (tx) => {
+      const rows = await tx
+        .select({
+          checkpoint: pdfIngestionCheckpointsTable,
+          file: driveFilesTable,
+        })
+        .from(pdfIngestionCheckpointsTable)
+        .innerJoin(driveFilesTable, eq(pdfIngestionCheckpointsTable.driveFileRecordId, driveFilesTable.id))
+        .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId))
+        .for('update');
+
+      const found = rows[0];
+      if (found === undefined) {
+        return { kind: 'not_found' as const };
+      }
+      if (found.checkpoint.status === 'committed' || found.checkpoint.status === 'skipped') {
+        return { kind: 'already_finalized' as const };
+      }
+      const envelope = parseEnvelopeSafely(found.checkpoint.parsedPayloadJson);
+      if (envelope?.kind !== 'complete_statement') {
+        return { kind: 'already_finalized' as const };
+      }
+
+      return {
+        kind: 'loaded' as const,
+        checkpoint: found.checkpoint,
+        file: found.file,
+        statement: envelope.statement,
+      };
+    });
+
+    if (preflight.kind !== 'loaded') {
+      return preflight;
+    }
+
+    const prep = await this.prepareOrPauseAccounts({
+      checkpointId: preflight.checkpoint.id,
+      driveFileRecordId: preflight.file.id,
+      runId: preflight.checkpoint.lastRunId,
+      bank: preflight.file.bank,
+      statement: preflight.statement,
+    });
+
+    if (prep.kind === 'awaiting_approval') {
+      return { kind: 'awaiting_approval' };
+    }
+    if (prep.kind === 'all_rejected_skip') {
+      return { kind: 'skipped' };
+    }
+
+    const fxByTxIndex = await resolveTransactionsFx(preflight.statement, input.fxRateService);
+    const commitOutcome = await this.commitParsedStatement({
+      checkpointId: preflight.checkpoint.id,
+      driveFileRecordId: preflight.file.id,
+      bank: preflight.file.bank,
+      statement: preflight.statement,
+      fxByTxIndex,
+      resolvedAccountByKey: prep.resolvedAccountByKey,
+      rejectedAccountKeys: prep.rejectedAccountKeys,
+    });
+
+    if (commitOutcome.alreadyFinalized === true) {
+      return { kind: 'already_finalized' };
+    }
+
+    return {
+      kind: 'committed',
+      driveFileRecordId: preflight.file.id,
+      driveFileId: preflight.file.driveFileId,
+      driveFolderId: preflight.file.driveFolderId,
+      bank: preflight.file.bank,
+      fileName: preflight.file.fileName,
+      md5Checksum: preflight.file.md5Checksum,
+      insertedTxCount: commitOutcome.insertedTxCount,
+    };
+  }
+
   public async commitParsedStatement(input: {
     readonly checkpointId: string;
     readonly driveFileRecordId: string;
     readonly bank: Bank;
     readonly statement: GeminiStatementExtraction;
     readonly fxByTxIndex: ReadonlyMap<number, ResolvedTransactionFx>;
+    readonly resolvedAccountByKey?: ReadonlyMap<string, ResolvedAccountRef> | undefined;
+    readonly rejectedAccountKeys?: readonly string[] | undefined;
   }): Promise<FileCommitOutcome> {
     return this.poolDb.transaction(async (tx) => {
       const now = new Date();
+      const [lockedCheckpoint] = await tx
+        .select({ status: pdfIngestionCheckpointsTable.status })
+        .from(pdfIngestionCheckpointsTable)
+        .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId))
+        .for('update');
+
+      if (lockedCheckpoint?.status === 'committed' || lockedCheckpoint?.status === 'skipped') {
+        return {
+          detectedAccountsCount: 0,
+          insertedTxCount: 0,
+          dedupSkippedTxCount: 0,
+          matchedTransferPairsCount: 0,
+          alreadyFinalized: true,
+        };
+      }
+
       await tx
         .update(pdfIngestionCheckpointsTable)
         .set({ status: 'committing', updatedAt: now })
         .where(eq(pdfIngestionCheckpointsTable.id, input.checkpointId));
 
+      const rejectedSet = new Set(input.rejectedAccountKeys ?? []);
       const accountMap = new Map<
         string,
         { readonly id: string; readonly accountType: AccountType }
       >();
 
       for (const acct of input.statement.accounts) {
+        const key = `${acct.external_ref_masked}|${acct.currency}`;
+        if (rejectedSet.has(key)) {
+          continue;
+        }
+
+        const preResolved = input.resolvedAccountByKey?.get(key);
+        if (preResolved !== undefined) {
+          await tx
+            .update(accountsTable)
+            .set({
+              currentBalanceCents: sql`CASE WHEN ${input.statement.statement_period_end} >= COALESCE(${accountsTable.lastStatementClosingDate}, '1900-01-01') THEN ${acct.closing_balance_cents} ELSE ${accountsTable.currentBalanceCents} END`,
+              balanceUpdatedAt: sql`CASE WHEN ${input.statement.statement_period_end} >= COALESCE(${accountsTable.lastStatementClosingDate}, '1900-01-01') THEN ${now} ELSE ${accountsTable.balanceUpdatedAt} END`,
+              lastStatementClosingDate: sql`CASE WHEN ${input.statement.statement_period_end} >= COALESCE(${accountsTable.lastStatementClosingDate}, '1900-01-01') THEN ${input.statement.statement_period_end} ELSE ${accountsTable.lastStatementClosingDate} END`,
+              revision: sql`nextval('sync_revision_seq')`,
+              updatedAt: now,
+            })
+            .where(eq(accountsTable.id, preResolved.id));
+
+          accountMap.set(key, {
+            id: preResolved.id,
+            accountType: preResolved.accountType,
+          });
+          continue;
+        }
+
         const defaultNickname = `${acct.detected_name.slice(0, 60)}`.trim();
         const upsertedAccounts = await tx
           .insert(accountsTable)
@@ -2813,13 +3325,10 @@ export class NeonCheckpointStore implements CheckpointStore {
         if (savedAccount === undefined) {
           throw new Error(`Échec upsert du compte ${acct.external_ref_masked}.`);
         }
-        accountMap.set(
-          `${acct.external_ref_masked}|${acct.currency}`,
-          {
-            id: savedAccount.id,
-            accountType: AccountTypeSchema.parse(savedAccount.accountType),
-          },
-        );
+        accountMap.set(key, {
+          id: savedAccount.id,
+          accountType: AccountTypeSchema.parse(savedAccount.accountType),
+        });
       }
 
       const rawRules = await tx
@@ -2863,9 +3372,11 @@ export class NeonCheckpointStore implements CheckpointStore {
         if (entry === undefined) {
           continue;
         }
-        const resolvedAccount = accountMap.get(
-          `${entry.account_ref_masked}|${entry.currency}`,
-        );
+        const txAcctKey = `${entry.account_ref_masked}|${entry.currency}`;
+        if (rejectedSet.has(txAcctKey)) {
+          continue;
+        }
+        const resolvedAccount = accountMap.get(txAcctKey);
         if (resolvedAccount === undefined) {
           throw new PipelineStepError(
             'GEMINI_SCHEMA_INVALID',
@@ -3256,6 +3767,21 @@ export async function runIngestionPipeline(
           file,
         });
 
+      if (checkpoint.status === 'skipped' && checkpoint.parsedPayload?.kind !== 'complete_statement') {
+        filesSkippedUnchanged += 1;
+        console.info(`[sync-worker] Fichier précédemment ignoré conservé intact: [${file.bank}] ${file.fileName}`);
+        fileResults.push({
+          driveFileId: file.driveFileId,
+          fileName: file.fileName,
+          status: 'skipped',
+          insertedTxCount: 0,
+          dedupSkippedTxCount: 0,
+          errorCode: null,
+          errorMessage: null,
+        });
+        continue;
+      }
+
       if (checkpoint.status === 'committed') {
         await deps.checkpointStore.markFileSkipped({
           checkpointId: checkpoint.checkpointId,
@@ -3391,6 +3917,49 @@ export async function runIngestionPipeline(
           });
         }
 
+        let resolvedAccountByKey: ReadonlyMap<string, ResolvedAccountRef> | undefined;
+        let rejectedAccountKeys: readonly string[] | undefined;
+
+        if (deps.checkpointStore.prepareOrPauseAccounts !== undefined) {
+          const prep = await deps.checkpointStore.prepareOrPauseAccounts({
+            checkpointId: checkpoint.checkpointId,
+            driveFileRecordId: checkpoint.driveFileRecordId,
+            runId,
+            bank: file.bank,
+            statement: statementToCommit,
+          });
+          if (prep.kind === 'awaiting_approval') {
+            console.info(
+              `[sync-worker] En attente validation compte(s) pour ${file.fileName} (${prep.pendingCount} en attente).`,
+            );
+            fileResults.push({
+              driveFileId: file.driveFileId,
+              fileName: file.fileName,
+              status: 'skipped',
+              insertedTxCount: 0,
+              dedupSkippedTxCount: 0,
+              errorCode: null,
+              errorMessage: null,
+            });
+            continue;
+          }
+          if (prep.kind === 'all_rejected_skip') {
+            filesSkippedUnchanged += 1;
+            fileResults.push({
+              driveFileId: file.driveFileId,
+              fileName: file.fileName,
+              status: 'skipped',
+              insertedTxCount: 0,
+              dedupSkippedTxCount: 0,
+              errorCode: null,
+              errorMessage: null,
+            });
+            continue;
+          }
+          resolvedAccountByKey = prep.resolvedAccountByKey;
+          rejectedAccountKeys = prep.rejectedAccountKeys;
+        }
+
         const fxByTxIndex = await resolveTransactionsFx(
           statementToCommit,
           deps.fxRateService,
@@ -3402,6 +3971,8 @@ export async function runIngestionPipeline(
           bank: file.bank,
           statement: statementToCommit,
           fxByTxIndex,
+          resolvedAccountByKey,
+          rejectedAccountKeys,
         });
 
         filesCommitted += 1;
@@ -3667,6 +4238,9 @@ export interface WorkerAppDependencies {
     | ((apiKey?: string | undefined) => Promise<GeminiKeyTestResult>)
     | undefined;
   readonly reloadGeminiKey?: (() => void) | undefined;
+  readonly resumeCheckpointCommit?:
+    | ((checkpointId: string) => Promise<ResumeCheckpointOutcome>)
+    | undefined;
 }
 
 function verifyInternalWorkerToken(provided: string, expected: string): boolean {
@@ -4314,6 +4888,55 @@ export function createWorkerApp(deps: WorkerAppDependencies): Hono {
     return c.json({ ok: true as const }, 200);
   });
 
+  app.post('/internal/checkpoints/:checkpointId/resume-commit', async (c) => {
+    if (!isAuthorizedInternalRequest(c, deps.internalWorkerToken)) {
+      return c.json(
+        {
+          error: {
+            code: 'UNAUTHORIZED' as const,
+            message: 'Jeton interne sync-worker absent ou invalide.',
+          },
+        },
+        401,
+      );
+    }
+
+    const parsedId = z.string().uuid().safeParse(c.req.param('checkpointId'));
+    if (!parsedId.success) {
+      return c.json(
+        {
+          error: {
+            code: 'BAD_REQUEST' as const,
+            message: 'Identifiant checkpoint invalide.',
+          },
+        },
+        400,
+      );
+    }
+
+    if (deps.resumeCheckpointCommit === undefined) {
+      return c.json(
+        {
+          error: {
+            code: 'AI_WORKER_UNAVAILABLE' as const,
+            message: 'Reprise de checkpoint indisponible sur ce worker.',
+          },
+        },
+        502,
+      );
+    }
+
+    const result = await deps.resumeCheckpointCommit(parsedId.data);
+    return c.json(
+      {
+        ok: true as const,
+        status: result.kind,
+        inserted_tx_count: result.kind === 'committed' ? result.insertedTxCount : 0,
+      },
+      200,
+    );
+  });
+
   app.notFound((c) => {
     return c.json(
       {
@@ -4547,6 +5170,54 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
     },
     reloadGeminiKey(): void {
       geminiKeyProvider.invalidateCache();
+    },
+    async resumeCheckpointCommit(checkpointId): Promise<ResumeCheckpointOutcome> {
+      await startupReconcilePromise;
+      const result = await store.resumeCheckpointAfterApproval({
+        checkpointId,
+        fxRateService,
+      });
+
+      if (result.kind === 'committed') {
+        try {
+          const archived = await driveClient.archivePdfFile({
+            driveFileId: result.driveFileId,
+            driveFolderId: result.driveFolderId,
+            fileName: result.fileName,
+            md5Checksum: result.md5Checksum,
+          });
+          await store.markFileArchived({
+            driveFileRecordId: result.driveFileRecordId,
+            archivesFolderId: archived.archivesFolderId,
+            archivedFileName: archived.archivedFileName,
+          });
+        } catch (archiveErr: unknown) {
+          const message =
+            archiveErr instanceof Error
+              ? archiveErr.message
+              : 'Archivage Google Drive impossible après validation de compte.';
+          await store
+            .markFileArchiveFailed({
+              driveFileRecordId: result.driveFileRecordId,
+              message,
+            })
+            .catch(() => undefined);
+        }
+
+        if (result.insertedTxCount > 0 && activeAiRunId === null) {
+          void aiStore
+            .countEligibleCandidates()
+            .then((eligibleCount) => {
+              if (eligibleCount > 0 && activeAiRunId === null) {
+                return triggerAiBackfill({ triggerSource: 'post_pdf_sync' });
+              }
+              return undefined;
+            })
+            .catch(() => undefined);
+        }
+      }
+
+      return result;
     },
     async triggerSync(input): Promise<TriggerWorkerRunResult> {
       await startupReconcilePromise;

@@ -20,12 +20,14 @@ import {
   type Bank,
   type BudgetConfig,
   type BudgetMonthlyOverride,
+  type BudgetSettings,
   type CategorizationRule,
   type Category,
   type Cents,
   type CumulativeBalancePoint,
   type Currency,
   type DriveSyncFileStatus,
+  type PendingAccountApproval,
   type RecurringSeries,
   type Transaction,
   type TransactionNote,
@@ -89,6 +91,8 @@ export type ClairFluxDataset = {
   readonly categories?: readonly Category[] | undefined;
   readonly budgetConfigs?: readonly BudgetConfig[] | undefined;
   readonly budgetMonthlyOverrides?: readonly BudgetMonthlyOverride[] | undefined;
+  readonly budgetSettings?: BudgetSettings | null | undefined;
+  readonly pendingAccountApprovals?: readonly PendingAccountApproval[] | undefined;
   readonly recurringSeries?: readonly RecurringSeries[] | undefined;
   readonly balanceAnchors?: readonly BalanceAnchor[] | undefined;
   readonly latestAiBrief?: AiMonthlyBrief | null | undefined;
@@ -1219,6 +1223,8 @@ export const EMPTY_LIVE_DATASET: ClairFluxDataset = {
   categories: [],
   budgetConfigs: [],
   budgetMonthlyOverrides: [],
+  budgetSettings: null,
+  pendingAccountApprovals: [],
   recurringSeries: [],
   balanceAnchors: [],
   latestAiBrief: null,
@@ -1239,6 +1245,8 @@ export const INITIAL_SEED_DATASET: ClairFluxDataset = {
   categories: DEFAULT_FRENCH_CATEGORY_PACK,
   budgetConfigs: [],
   budgetMonthlyOverrides: [],
+  budgetSettings: null,
+  pendingAccountApprovals: [],
   recurringSeries: [],
   balanceAnchors: [],
   latestAiBrief: null,

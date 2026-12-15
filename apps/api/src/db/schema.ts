@@ -22,6 +22,7 @@ import {
   type AiMonthlyBriefSummary,
   type ArchiveStatus,
   type CheckpointErrorCode,
+  type PendingAccountSampleTx,
 } from '@clairflux/shared';
 import { relations, sql } from 'drizzle-orm';
 import {
@@ -120,6 +121,7 @@ export const checkpointStatusEnum = pgEnum('checkpoint_status_enum', [
   'skipped',
   'extracting',
   'parsed',
+  'awaiting_account_approval',
   'committing',
   'committed',
   'failed',
@@ -889,6 +891,92 @@ export const appSecrets = pgTable(
   ],
 );
 
+export const accountAliases = pgTable(
+  'account_aliases',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    bank: bankEnum('bank').notNull(),
+    externalRefMasked: varchar('external_ref_masked', { length: 64 }).notNull(),
+    currency: currencyEnum('currency').notNull(),
+    targetAccountId: uuid('target_account_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    detectedNameSample: varchar('detected_name_sample', { length: 120 }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique('uq_account_aliases_identity').on(t.bank, t.externalRefMasked, t.currency),
+    check('chk_account_aliases_ref_non_empty', sql`char_length(trim(external_ref_masked)) > 0`),
+    index('idx_account_aliases_target').on(t.targetAccountId),
+  ],
+);
+
+export const pendingAccountApprovals = pgTable(
+  'pending_account_approvals',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    bank: bankEnum('bank').notNull(),
+    externalRefMasked: varchar('external_ref_masked', { length: 64 }).notNull(),
+    currency: currencyEnum('currency').notNull(),
+    detectedName: varchar('detected_name', { length: 120 }).notNull(),
+    accountType: accountTypeEnum('account_type').notNull(),
+    closingBalanceCents: bigint('closing_balance_cents', { mode: 'number' }).notNull().default(0),
+    statementPeriodStart: date('statement_period_start', { mode: 'string' }),
+    statementPeriodEnd: date('statement_period_end', { mode: 'string' }),
+    driveFileRecordId: uuid('drive_file_record_id')
+      .notNull()
+      .references(() => driveFiles.id, { onDelete: 'cascade' }),
+    checkpointId: uuid('checkpoint_id')
+      .notNull()
+      .references(() => pdfIngestionCheckpoints.id, { onDelete: 'cascade' }),
+    transactionCount: integer('transaction_count').notNull().default(0),
+    sampleTransactionsJson: jsonb('sample_transactions_json')
+      .$type<readonly PendingAccountSampleTx[]>()
+      .notNull()
+      .default([]),
+    status: varchar('status', { length: 24 }).notNull().default('pending'),
+    resolvedAccountId: uuid('resolved_account_id').references(() => accounts.id, {
+      onDelete: 'set null',
+    }),
+    revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true, mode: 'date' }),
+  },
+  (t) => [
+    unique('uq_pending_approval_checkpoint_acct').on(
+      t.checkpointId,
+      t.bank,
+      t.externalRefMasked,
+      t.currency,
+    ),
+    check(
+      'chk_pending_approval_status',
+      sql`status IN ('pending', 'approved_new', 'merged_existing', 'rejected')`,
+    ),
+    check('chk_pending_approval_tx_count', sql`transaction_count >= 0`),
+    index('idx_pending_approvals_status_rev').on(t.status, t.revision),
+    index('idx_pending_approvals_identity')
+      .on(t.bank, t.externalRefMasked, t.currency)
+      .where(sql`status = 'pending'`),
+  ],
+);
+
+export const budgetSettings = pgTable(
+  'budget_settings',
+  {
+    id: varchar('id', { length: 32 }).primaryKey().default('default'),
+    monthlySavingsGoalCents: bigint('monthly_savings_goal_cents', { mode: 'number' }),
+    revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => [
+    check(
+      'chk_budget_settings_goal_non_negative',
+      sql`monthly_savings_goal_cents IS NULL OR monthly_savings_goal_cents >= 0`,
+    ),
+  ],
+);
+
 // ============================================================================
 // Drizzle Relations
 // ============================================================================
@@ -1121,6 +1209,15 @@ export type NewAccountBalanceAnchorRow = typeof accountBalanceAnchors.$inferInse
 export type AppSecretRow = typeof appSecrets.$inferSelect;
 export type NewAppSecretRow = typeof appSecrets.$inferInsert;
 
+export type AccountAliasRow = typeof accountAliases.$inferSelect;
+export type NewAccountAliasRow = typeof accountAliases.$inferInsert;
+
+export type PendingAccountApprovalRow = typeof pendingAccountApprovals.$inferSelect;
+export type NewPendingAccountApprovalRow = typeof pendingAccountApprovals.$inferInsert;
+
+export type BudgetSettingsRow = typeof budgetSettings.$inferSelect;
+export type NewBudgetSettingsRow = typeof budgetSettings.$inferInsert;
+
 export const schema = {
   syncRevisionSeq,
   bankEnum,
@@ -1160,6 +1257,9 @@ export const schema = {
   aiMonthlyBriefs,
   accountBalanceAnchors,
   appSecrets,
+  accountAliases,
+  pendingAccountApprovals,
+  budgetSettings,
   accountsRelations,
   accountBalanceAnchorsRelations,
   driveSyncRunsRelations,

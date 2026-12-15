@@ -335,6 +335,25 @@ export function applyDeltaToDataset(
         ? null
         : current.latestAiBrief;
 
+  const pendingApprovalMap = new Map(
+    (reset ? [] : (current.pendingAccountApprovals ?? [])).map((item) => [item.id, item] as const),
+  );
+  if (delta.pending_account_approvals !== undefined) {
+    for (const approval of delta.pending_account_approvals) {
+      pendingApprovalMap.set(approval.id, approval);
+    }
+  }
+  const sortedPendingApprovals = [...pendingApprovalMap.values()].sort((left, right) =>
+    right.created_at.localeCompare(left.created_at),
+  );
+
+  const nextBudgetSettings =
+    delta.budget_settings !== undefined
+      ? delta.budget_settings
+      : reset
+        ? null
+        : current.budgetSettings;
+
   return {
     local_schema_version: delta.schema_version ?? CLAIRFLUX_DELTA_SCHEMA_VERSION,
     accounts: [...accountMap.values()],
@@ -359,6 +378,12 @@ export function applyDeltaToDataset(
     delta.budget_monthly_overrides !== undefined ||
     reset
       ? { budgetMonthlyOverrides: sortedBudgetOverrides }
+      : {}),
+    ...(nextBudgetSettings !== undefined ? { budgetSettings: nextBudgetSettings } : {}),
+    ...(current.pendingAccountApprovals !== undefined ||
+    delta.pending_account_approvals !== undefined ||
+    reset
+      ? { pendingAccountApprovals: sortedPendingApprovals }
       : {}),
     ...(current.recurringSeries !== undefined || delta.recurring_series !== undefined || reset
       ? { recurringSeries: sortedRecurringSeries }

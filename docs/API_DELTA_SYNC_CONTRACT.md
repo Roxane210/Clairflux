@@ -1475,7 +1475,18 @@ Toutes les routes analytiques partagent le filtrage `scope` (`all_eur` défaut |
   - `latest_ai_brief`: `AiMonthlyBrief | null` *(dernier bilan mensuel déjà mis en cache sur `all_eur` pour relecture hors-ligne)*
   - Sur chaque objet `transactions.upserted[]` : ajout rétrocompatible de `category_id`, `subcategory_id`, `category_source`, `ai_review_status`, `recurring_series_id` (tout en conservant `category` texte).
   - Sur chaque objet `categorization_rules.upserted[]` : ajout rétrocompatible de `target_category_id`, `target_subcategory_id` (tout en conservant `target_category` texte).
-  - Sur `drive_sync_status.files[]` : ajout des champs d'archivage Drive (`archive_status`, `archive_error_message`, `archived_at`).
+  - Sur `drive_sync_status.files[]` : ajout des champs d'archivage Drive (`archive_status`, `archive_error_message`, `archived_at`) et du statut checkpoint `'awaiting_account_approval'`.
+  - Extension `v1.4.0` :
+    - `budget_settings?: BudgetSettings | null` (`monthly_savings_goal_cents`, `revision`, `updated_at`)
+    - `pending_account_approvals?: PendingAccountApproval[]` : renvoie **toutes** les lignes modifiées (`revision > since_revision`, tous statuts `'pending' | 'approved_new' | 'merged_existing' | 'rejected'`) pour résoudre sans blocage le cache IndexedDB Android.
+
+#### C. Endpoints v1.4.0 : Gouvernance des Comptes & Objectif d'Épargne (Online-Only, hors Outbox)
+
+1. `POST /api/accounts/merge` : fusion transactionnelle de comptes d'une **même banque** et d'une **même devise** (`target_account_id`, `source_account_ids[]`, `balance_mode: 'latest_statement' | 'sum_balances'`, `target_nickname?`, `dry_run: boolean`). Rejette `422` si banque/devise diffère. Incrémente `revision` sur la cible et les comptes sources soft-deletés.
+2. `GET /api/accounts/pending-approvals` : liste les demandes en attente (`status = 'pending'`).
+3. `POST /api/accounts/pending-approvals/:id/resolve` : applique `'merge_existing' | 'create_new' | 'reject'` sous verrou `SELECT ... FOR UPDATE` sur `pdf_ingestion_checkpoints`. `'reject'` cible strictement `:id`. Déclenche `POST /internal/checkpoints/:checkpointId/resume-commit` (si worker indisponible, la décision SQL reste commitée et `worker_resume_pending: true`).
+4. `GET /api/budgets/settings` & `PUT /api/budgets/settings` : lecture et mise à jour de `monthly_savings_goal_cents` (`Cents | null`) avec incrément `revision`.
+5. `POST /internal/checkpoints/:checkpointId/resume-commit` (`sync-worker`, en-tête `X-Internal-Worker-Token`) : reprend le commit SQL depuis `parsed_payload_json` sans rappel Gemini (idempotent si `'committed'` ou `'skipped'`).
 
 #### B. Maintien Réel de `POST /api/sync/delta` + `applied_client_mutations` (Outbox Existante)
 

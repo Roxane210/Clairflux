@@ -37,6 +37,25 @@ import { CategoriesTab } from './CategoriesTab';
 import { exportTransactionsToCsv } from './csvExport';
 import { RulesTab, type SaveRuleInput } from './RulesTab';
 
+export interface LedgerCrossNavigationFilter {
+  readonly label: string;
+  readonly categoryNames: readonly string[];
+  readonly dateFrom: string;
+  readonly dateTo: string;
+  readonly sourceTab: 'overview' | 'budget';
+}
+
+export function matchesCrossNavigationFilter(
+  tx: Transaction,
+  filter: LedgerCrossNavigationFilter,
+): boolean {
+  if (tx.booking_date < filter.dateFrom || tx.booking_date > filter.dateTo) {
+    return false;
+  }
+  const normalizedTarget = filter.categoryNames.map((name) => name.trim().toLowerCase());
+  return normalizedTarget.includes(tx.category.trim().toLowerCase());
+}
+
 export interface TransactionsSectionProps {
   readonly accounts: readonly Account[];
   readonly transactions: readonly Transaction[];
@@ -52,6 +71,9 @@ export interface TransactionsSectionProps {
   readonly currencyMode: CurrencyViewMode;
   readonly bankFilter: DashboardBankFilter;
   readonly dateBounds?: ResolvedDateBounds | undefined;
+  readonly crossNavFilter?: LedgerCrossNavigationFilter | null | undefined;
+  readonly onClearCrossNavFilter?: (() => void) | undefined;
+  readonly onReturnFromCrossNav?: ((sourceTab: 'overview' | 'budget') => void) | undefined;
   readonly isOnline: boolean;
   readonly rulePrefillPattern: string;
   readonly onSelectTransaction: (transactionId: TransactionId) => void;
@@ -118,6 +140,9 @@ export const TransactionsSection = memo(function TransactionsSection({
   currencyMode,
   bankFilter,
   dateBounds,
+  crossNavFilter = null,
+  onClearCrossNavFilter,
+  onReturnFromCrossNav,
   isOnline,
   rulePrefillPattern,
   onSelectTransaction,
@@ -150,7 +175,11 @@ export const TransactionsSection = memo(function TransactionsSection({
     return transactions.filter((tx) => {
       if (bankFilter !== 'all' && tx.bank !== bankFilter) return false;
       if (currencyMode === 'usd_only' && tx.currency !== 'USD') return false;
-      if (dateBounds !== undefined && !isTransactionInBounds(tx, dateBounds)) return false;
+      if (crossNavFilter !== null) {
+        if (!matchesCrossNavigationFilter(tx, crossNavFilter)) return false;
+      } else if (dateBounds !== undefined && !isTransactionInBounds(tx, dateBounds)) {
+        return false;
+      }
       const note = notesByTxId.get(tx.id);
       if (onlyWithNotes && !note) return false;
       if (query.length === 0) return true;
@@ -164,7 +193,17 @@ export const TransactionsSection = memo(function TransactionsSection({
         (note?.content.toLowerCase().includes(query) ?? false)
       );
     });
-  }, [transactions, bankFilter, currencyMode, dateBounds, onlyWithNotes, deferredSearch, notesByTxId, accountsById]);
+  }, [
+    transactions,
+    bankFilter,
+    currencyMode,
+    crossNavFilter,
+    dateBounds,
+    onlyWithNotes,
+    deferredSearch,
+    notesByTxId,
+    accountsById,
+  ]);
 
   const handleExportCsv = useCallback((): void => {
     const csv = exportTransactionsToCsv(filteredTransactions, accounts, notes);
@@ -188,7 +227,11 @@ export const TransactionsSection = memo(function TransactionsSection({
           </h2>
           <p className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
             {filteredTransactions.length} opération(s) affichée(s)
-            {dateBounds !== undefined ? ` · ${dateBounds.label}` : ''}
+            {crossNavFilter !== null
+              ? ` · ${crossNavFilter.label} (${crossNavFilter.dateFrom} → ${crossNavFilter.dateTo})`
+              : dateBounds !== undefined
+                ? ` · ${dateBounds.label}`
+                : ''}
           </p>
         </div>
         <div className="cf-scope-bar" role="group" aria-label="Sous-onglets du grand livre">
@@ -258,6 +301,42 @@ export const TransactionsSection = memo(function TransactionsSection({
         />
       ) : (
         <>
+          {crossNavFilter !== null ? (
+            <div
+              role="region"
+              aria-label="Filtre actif depuis Budget ou Synthèse"
+              style={{
+                ...BAR_STYLE,
+                background: 'var(--bg-canvas)',
+              }}
+            >
+              <div style={{ fontSize: '0.875rem' }}>
+                <strong>Filtre actif :</strong> {crossNavFilter.label} (
+                <span className="tabular-amount">
+                  {crossNavFilter.dateFrom} → {crossNavFilter.dateTo}
+                </span>
+                )
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                {onReturnFromCrossNav !== undefined ? (
+                  <button
+                    type="button"
+                    className="cf-btn"
+                    onClick={() => onReturnFromCrossNav(crossNavFilter.sourceTab)}
+                  >
+                    {crossNavFilter.sourceTab === 'budget'
+                      ? '← Retour Budget'
+                      : '← Retour Synthèse'}
+                  </button>
+                ) : null}
+                {onClearCrossNavFilter !== undefined ? (
+                  <button type="button" className="cf-btn" onClick={onClearCrossNavFilter}>
+                    Effacer
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
           <div style={{ ...BAR_STYLE, alignItems: 'flex-end' }}>
             <label className="cf-field-group" style={{ flex: '1 1 240px', minInlineSize: 0 }}>
               <span className="cf-field-label" style={{ fontSize: '0.8125rem' }}>Rechercher libellé, catégorie ou note</span>

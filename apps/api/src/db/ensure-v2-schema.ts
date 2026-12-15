@@ -869,3 +869,73 @@ export async function ensureAppSecretsSchema(clients: NeonClients): Promise<void
     }
   });
 }
+
+export const GOVERNANCE_AND_BUDGET_SETTINGS_ENUM_DDL =
+  `ALTER TYPE checkpoint_status_enum ADD VALUE IF NOT EXISTS 'awaiting_account_approval';` as const;
+
+export const GOVERNANCE_AND_BUDGET_SETTINGS_DDL_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS account_aliases (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bank bank_enum NOT NULL,
+  external_ref_masked varchar(64) NOT NULL,
+  currency currency_enum NOT NULL,
+  target_account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  detected_name_sample varchar(120),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT uq_account_aliases_identity UNIQUE (bank, external_ref_masked, currency),
+  CONSTRAINT chk_account_aliases_ref_non_empty CHECK (char_length(trim(external_ref_masked)) > 0)
+);`,
+  `CREATE INDEX IF NOT EXISTS idx_account_aliases_target
+  ON account_aliases (target_account_id);`,
+  `CREATE TABLE IF NOT EXISTS pending_account_approvals (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bank bank_enum NOT NULL,
+  external_ref_masked varchar(64) NOT NULL,
+  currency currency_enum NOT NULL,
+  detected_name varchar(120) NOT NULL,
+  account_type account_type_enum NOT NULL,
+  closing_balance_cents bigint NOT NULL DEFAULT 0,
+  statement_period_start date,
+  statement_period_end date,
+  drive_file_record_id uuid NOT NULL REFERENCES drive_files(id) ON DELETE CASCADE,
+  checkpoint_id uuid NOT NULL REFERENCES pdf_ingestion_checkpoints(id) ON DELETE CASCADE,
+  transaction_count integer NOT NULL DEFAULT 0,
+  sample_transactions_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+  status varchar(24) NOT NULL DEFAULT 'pending',
+  resolved_account_id uuid REFERENCES accounts(id) ON DELETE SET NULL,
+  revision bigint NOT NULL DEFAULT nextval('sync_revision_seq'),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  resolved_at timestamptz,
+  CONSTRAINT uq_pending_approval_checkpoint_acct UNIQUE (checkpoint_id, bank, external_ref_masked, currency),
+  CONSTRAINT chk_pending_approval_status CHECK (status IN ('pending', 'approved_new', 'merged_existing', 'rejected')),
+  CONSTRAINT chk_pending_approval_tx_count CHECK (transaction_count >= 0)
+);`,
+  `CREATE INDEX IF NOT EXISTS idx_pending_approvals_status_rev
+  ON pending_account_approvals (status, revision);`,
+  `CREATE INDEX IF NOT EXISTS idx_pending_approvals_identity
+  ON pending_account_approvals (bank, external_ref_masked, currency)
+  WHERE status = 'pending';`,
+  `CREATE TABLE IF NOT EXISTS budget_settings (
+  id varchar(32) PRIMARY KEY DEFAULT 'default',
+  monthly_savings_goal_cents bigint,
+  revision bigint NOT NULL DEFAULT nextval('sync_revision_seq'),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT chk_budget_settings_goal_non_negative CHECK (monthly_savings_goal_cents IS NULL OR monthly_savings_goal_cents >= 0)
+);`,
+];
+
+/**
+ * Applies the Lot 1 (v1.4.0) account governance and budget settings additive DDL
+ * (`awaiting_account_approval`, `account_aliases`, `pending_account_approvals`, `budget_settings`)
+ * idempotently at API startup.
+ */
+export async function ensureGovernanceAndBudgetSettingsSchema(
+  clients: NeonClients,
+): Promise<void> {
+  await clients.poolDb.execute(sql.raw(GOVERNANCE_AND_BUDGET_SETTINGS_ENUM_DDL));
+  await clients.poolDb.transaction(async (tx) => {
+    for (const statement of GOVERNANCE_AND_BUDGET_SETTINGS_DDL_STATEMENTS) {
+      await tx.execute(sql.raw(statement));
+    }
+  });
+}

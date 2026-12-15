@@ -4,6 +4,20 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.4.0] - 2026-12-15 — Lot 1 : Gouvernance & Fusion des Comptes, Objectif d'Épargne, Vue Année Éditable & Navigation Croisée
+
+### Gouvernance & Fusion Manuelle des Comptes (`packages/shared`, `apps/api`, `apps/sync-worker`, `apps/web`)
+- **Approbation obligatoire avant création de compte PDF (`pending_account_approvals` + `awaiting_account_approval`)** : tout compte inconnu détecté dans un relevé BoursoBank ou Revolut (y compris le tout premier compte) met le checkpoint en pause sans appeler Gemini deux fois ni archiver le PDF, en affichant les métadonnées complètes (*fichier PDF*, *banque*, *dates début → fin*, *devise*, *type*, *nb d'opérations*, *solde* et *3 aperçus*).
+- **3 actions simultanées sans ré-extraction** : *Joindre à un compte existant* (même banque et même devise, avec mémorisation permanente dans `account_aliases`), *Créer ce nouveau compte* (libellé et type personnalisables), ou *Ignorer* (sans jamais ré-ouvrir un compte rejeté). Reprise automatique et idempotente du worker via `POST /internal/checkpoints/:checkpointId/resume-commit` (verrou `FOR UPDATE`).
+- **Fusion manuelle multi-comptes (`POST /api/accounts/merge`)** : regroupement dans **Paramètres** de plusieurs comptes de même banque et même devise vers un compte cible avec prévisualisation `dry_run`, choix du calcul de solde (*relevé le plus récent* par défaut avec `NULLS LAST` ou *addition*), déduplication en deux passes sur `dedup_hash`, préservation des transferts internes et purge locale de `clairflux_overview_excluded_accounts_v1`.
+
+### Pilotage Budgétaire Enrichi & Navigation Croisée (`packages/shared`, `apps/api`, `apps/web`)
+- **Objectif d'épargne mensuel (`budget_settings` + Delta Sync v2)** : saisie d'un objectif mensuel en EUR dans **Budget**, synchronisé sur Android et comparé au *Reste à épargner* en vue **Mois** (`×1`), **Année** (`×12`) et **Personnalisée** (rappel de référence + prorata indicatif exact sur `N` jours inclusifs).
+- **Vue Année 12 mois éditable Desktop & Mobile** : clic direct sur n'importe quelle cellule `(catégorie × mois)` pour ouvrir la modale d'exception mensuelle sans quitter la vue, et bascule adaptative (`@container budget-year < 768 px`) vers des fiches `<details>` avec grille tactile `>= 44×44 px` et `aria-label` explicites.
+- **Navigation croisée & Alertes Synthèse réelles** : calcul dynamique du **rythme du mois** et alimentation des **Alertes budgets mensuels** depuis les vrais plans (`BudgetAlertsPanel` + bouton *Piloter dans Budget*). Cliquer sur une catégorie dans **Budget** ou sur une alerte dans **Synthèse** bascule instantanément vers **`Transactions > Opérations`** filtré sur la catégorie/sous-catégories et la période (100 % fonctionnel hors-ligne) avec bandeau retour.
+
+---
+
 ## [1.3.1] - 2026-12-15 — Clé API Gemini gérable, Synthèse par compte & Consolidation Revolut
 
 ### Fiabilité `gemini-decision-1` & Gestion de la clé Gemini (`apps/sync-worker`, `apps/api`, `apps/web`)

@@ -1077,3 +1077,136 @@ export function computeBudgetYearPlan(input: ComputeBudgetYearPlanInput): Budget
     rows,
   };
 }
+
+// ============================================================================
+// Pure Savings Goal Prorata & Month Progress Alerts (Lot 1 — v1.4.0)
+// ============================================================================
+
+function parseIsoCalendarDayUtcMs(dateIso: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(dateIso.trim());
+  if (match === null) {
+    throw new Error(`Date ISO attendue (YYYY-MM-DD), reçu : ${dateIso}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  return Date.UTC(year, month - 1, day);
+}
+
+/**
+ * Computes inclusive calendar day count between `dateFrom` and `dateTo` (UTC, minimum 1 day).
+ */
+export function diffCalendarDaysInclusive(dateFrom: string, dateTo: string): number {
+  const fromMs = parseIsoCalendarDayUtcMs(dateFrom);
+  const toMs = parseIsoCalendarDayUtcMs(dateTo);
+  if (toMs < fromMs) {
+    return 1;
+  }
+  const diffDays = Math.round((toMs - fromMs) / 86_400_000);
+  return Math.max(1, diffDays + 1);
+}
+
+/**
+ * Computes indicative prorated savings target in exact integer cents on a custom date range
+ * using inclusive days (`daysInclusive = diff + 1`, 30-day reference month).
+ */
+export function computeSavingsGoalProrataCents(
+  monthlyGoalCents: number,
+  dateFrom: string,
+  dateTo: string,
+): { readonly daysInclusive: number; readonly proratedCents: number } {
+  if (!Number.isSafeInteger(monthlyGoalCents) || monthlyGoalCents < 0) {
+    throw new Error('monthlyGoalCents doit être un entier positif ou nul.');
+  }
+  const daysInclusive = diffCalendarDaysInclusive(dateFrom, dateTo);
+  const proratedCents = Math.round((monthlyGoalCents * daysInclusive) / 30);
+  return {
+    daysInclusive,
+    proratedCents: proratedCents === 0 ? 0 : proratedCents,
+  };
+}
+
+/**
+ * Computes calendar month progress percentage (`1..100`) deterministically from an injected `referenceDate`.
+ */
+export function computeMonthProgressPercent(referenceDate: Date): number {
+  const year = referenceDate.getUTCFullYear();
+  const month = referenceDate.getUTCMonth();
+  const dayOfMonth = referenceDate.getUTCDate();
+  const daysInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  if (daysInMonth <= 0) {
+    return 100;
+  }
+  return Math.max(1, Math.min(100, Math.round((dayOfMonth / daysInMonth) * 100)));
+}
+
+export interface BudgetAlertEntry {
+  readonly budget_config_id: string;
+  readonly category_id: string;
+  readonly parent_id: string | null;
+  readonly category_name: string;
+  readonly is_subcategory: boolean;
+  readonly currency: 'EUR' | 'USD';
+  readonly limit_cents: number;
+  readonly spent_cents: number;
+  readonly available_cents: number;
+  readonly usage_percent: number;
+  readonly alert_status: BudgetAlertStatus;
+  readonly month: BudgetMonth;
+}
+
+const ALERT_SEVERITY_RANK: Readonly<Record<BudgetAlertStatus, number>> = {
+  exceeded: 0,
+  warning: 1,
+  ok: 2,
+};
+
+/**
+ * Derives sorted Overview budget alerts directly from an evaluated `BudgetPlanResponse`
+ * and an explicit `referenceDate` (ensuring deterministic pacing calculations).
+ */
+export function buildBudgetAlertsForMonth(input: {
+  readonly monthPlan: BudgetPlanResponse;
+  readonly referenceDate: Date;
+}): {
+  readonly month_progress_percent: number;
+  readonly alerts: readonly BudgetAlertEntry[];
+} {
+  const alerts: BudgetAlertEntry[] = input.monthPlan.items
+    .filter(
+      (item) =>
+        isMonarchExpenseGroup(item.budget_group) &&
+        !item.is_subcap_under_budgeted_parent &&
+        item.effective_limit_cents > 0,
+    )
+    .map((item) => ({
+      budget_config_id: item.budget_config_id,
+      category_id: item.category_id,
+      parent_id: item.parent_id,
+      category_name: item.category_name,
+      is_subcategory: item.parent_id !== null,
+      currency: item.currency,
+      limit_cents: item.effective_limit_cents,
+      spent_cents: item.spent_cents,
+      available_cents: item.available_cents,
+      usage_percent: item.usage_percent,
+      alert_status: item.alert_status,
+      month: input.monthPlan.month,
+    }))
+    .sort((left, right) => {
+      const rankDiff =
+        ALERT_SEVERITY_RANK[left.alert_status] - ALERT_SEVERITY_RANK[right.alert_status];
+      if (rankDiff !== 0) {
+        return rankDiff;
+      }
+      if (right.usage_percent !== left.usage_percent) {
+        return right.usage_percent - left.usage_percent;
+      }
+      return FR_COLLATOR.compare(left.category_name, right.category_name);
+    });
+
+  return {
+    month_progress_percent: computeMonthProgressPercent(input.referenceDate),
+    alerts,
+  };
+}

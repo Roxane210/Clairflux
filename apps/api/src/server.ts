@@ -65,6 +65,8 @@ import {
   type DeltaSyncResponse,
   type DetectedTransferPair,
   type GeminiKeyStatus,
+  type PendingAccountApproval,
+  type PendingAccountApprovalStatus,
   type RecurringSeries,
   type RecurringStatus,
   type RuleId,
@@ -96,12 +98,15 @@ import {
   ensureAppSecretsSchema,
   ensureBalanceAnchorsSchema,
   ensureDriveArchivesSchema,
+  ensureGovernanceAndBudgetSettingsSchema,
   ensureLot1CategoriesSchemaAndSeed,
   ensureLot2AiSchema,
   ensureLot3BudgetMonarchSchema,
   ensureLot4AnalyticsRecurringSchema,
 } from './db/ensure-v2-schema.js';
+import { mergeAccountsInTx } from './db/merge-accounts.js';
 import {
+  accountAliases,
   accountBalanceAnchors,
   accounts,
   aiCategorizationRuns,
@@ -112,12 +117,14 @@ import {
   budgetConfigs,
   budgetLimits,
   budgetMonthlyOverrides,
+  budgetSettings,
   categories,
   categorizationRules,
   driveFiles,
   driveSyncRuns,
   fxRates,
   pdfIngestionCheckpoints,
+  pendingAccountApprovals,
   recurringSeries,
   syncMeta,
   transactionNotes,
@@ -218,6 +225,8 @@ async function fetchLatestSyncRevision(clients: NeonClients): Promise<SyncRevisi
       COALESCE((SELECT MAX(revision) FROM recurring_series), 0),
       COALESCE((SELECT MAX(revision) FROM ai_monthly_briefs), 0),
       COALESCE((SELECT MAX(revision) FROM account_balance_anchors), 0),
+      COALESCE((SELECT MAX(revision) FROM budget_settings), 0),
+      COALESCE((SELECT MAX(revision) FROM pending_account_approvals), 0),
       COALESCE((SELECT MAX(revision) FROM drive_files), 0),
       COALESCE((SELECT MAX(revision) FROM drive_sync_runs), 0)
     )::bigint AS max_rev`,
@@ -239,6 +248,7 @@ async function fetchLatestAnalyticsDataRevision(clients: NeonClients): Promise<S
       COALESCE((SELECT MAX(revision) FROM budget_limits), 0),
       COALESCE((SELECT MAX(revision) FROM budget_configs), 0),
       COALESCE((SELECT MAX(revision) FROM budget_monthly_overrides), 0),
+      COALESCE((SELECT MAX(revision) FROM budget_settings), 0),
       COALESCE((SELECT MAX(revision) FROM recurring_series), 0),
       COALESCE((SELECT MAX(revision) FROM account_balance_anchors), 0)
     )::bigint AS max_rev`,
@@ -497,6 +507,41 @@ function mapAccountRow(row: typeof accounts.$inferSelect, usdRateMicro: number):
     balance_updated_at: row.balanceUpdatedAt !== null ? row.balanceUpdatedAt.toISOString() : null,
     revision: toSyncRevision(row.revision),
     updated_at: row.updatedAt.toISOString(),
+  };
+}
+
+function mapPendingApprovalRow(
+  row: typeof pendingAccountApprovals.$inferSelect,
+  driveFileName: string,
+): PendingAccountApproval {
+  const status: PendingAccountApprovalStatus =
+    row.status === 'approved_new' ||
+    row.status === 'merged_existing' ||
+    row.status === 'rejected'
+      ? row.status
+      : 'pending';
+
+  return {
+    id: row.id,
+    bank: row.bank,
+    external_ref_masked: row.externalRefMasked,
+    currency: row.currency,
+    detected_name: row.detectedName,
+    account_type: row.accountType,
+    closing_balance_cents: toCents(row.closingBalanceCents),
+    statement_period_start: row.statementPeriodStart,
+    statement_period_end: row.statementPeriodEnd,
+    drive_file_record_id: row.driveFileRecordId,
+    drive_file_name: driveFileName,
+    checkpoint_id: row.checkpointId,
+    transaction_count: row.transactionCount,
+    sample_transactions: row.sampleTransactionsJson.slice(0, 3),
+    status,
+    resolved_account_id:
+      row.resolvedAccountId !== null ? parseAccountId(row.resolvedAccountId) : null,
+    revision: toSyncRevision(row.revision),
+    created_at: row.createdAt.toISOString(),
+    resolved_at: row.resolvedAt !== null ? row.resolvedAt.toISOString() : null,
   };
 }
 
@@ -2324,6 +2369,27 @@ export function createNeonAppDependencies(
     },
   };
 
+  const callWorkerResumeCheckpoint = async (checkpointId: string): Promise<boolean> => {
+    try {
+      const response = await fetch(
+        `${env.SYNC_WORKER_URL}/internal/checkpoints/${encodeURIComponent(checkpointId)}/resume-commit`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Internal-Token': internalWorkerToken,
+            'X-Internal-Worker-Token': internalWorkerToken,
+          },
+          body: '{}',
+          signal: AbortSignal.timeout(30_000),
+        },
+      );
+      return response.ok;
+    } catch {
+      return false;
+    }
+  };
+
   const accountsRepository: AppDependencies['accountsRepository'] = {
     async listAccounts(filter) {
       const conditions = [isNull(accounts.deletedAt)];
@@ -2351,6 +2417,326 @@ export function createNeonAppDependencies(
     },
     async consolidateRevolutAccounts() {
       return clients.poolDb.transaction((tx) => consolidateRevolutAccountsInTx(tx));
+    },
+    async mergeAccounts(input) {
+      const usdRateMicro = await fetchLatestUsdToEurMicro(clients);
+      return clients.poolDb.transaction((tx) => mergeAccountsInTx(tx, input, usdRateMicro));
+    },
+    async listPendingApprovals() {
+      const [rows, latestRevision] = await Promise.all([
+        clients.httpDb
+          .select({
+            approval: pendingAccountApprovals,
+            fileName: driveFiles.fileName,
+          })
+          .from(pendingAccountApprovals)
+          .innerJoin(driveFiles, eq(pendingAccountApprovals.driveFileRecordId, driveFiles.id))
+          .where(eq(pendingAccountApprovals.status, 'pending'))
+          .orderBy(desc(pendingAccountApprovals.createdAt)),
+        fetchLatestSyncRevision(clients),
+      ]);
+
+      return {
+        approvals: rows.map((item) => mapPendingApprovalRow(item.approval, item.fileName)),
+        latest_revision: latestRevision,
+      };
+    },
+    async resolvePendingApproval(id, input) {
+      const usdRateMicro = await fetchLatestUsdToEurMicro(clients);
+      const txResult = await clients.poolDb.transaction(async (tx) => {
+        const [found] = await tx
+          .select({
+            approval: pendingAccountApprovals,
+            fileName: driveFiles.fileName,
+          })
+          .from(pendingAccountApprovals)
+          .innerJoin(driveFiles, eq(pendingAccountApprovals.driveFileRecordId, driveFiles.id))
+          .where(eq(pendingAccountApprovals.id, id))
+          .limit(1);
+
+        if (found === undefined) {
+          return {
+            ok: false as const,
+            reason: 'not_found' as const,
+            message: 'Demande de création de compte introuvable.',
+          };
+        }
+
+        const targetApproval = found.approval;
+        if (targetApproval.status !== 'pending') {
+          return {
+            ok: false as const,
+            reason: 'conflict' as const,
+            message: 'Cette demande de validation de compte a déjà été traitée.',
+          };
+        }
+
+        const siblingPending =
+          input.action === 'reject'
+            ? [targetApproval]
+            : await tx
+                .select()
+                .from(pendingAccountApprovals)
+                .where(
+                  and(
+                    eq(pendingAccountApprovals.bank, targetApproval.bank),
+                    eq(
+                      pendingAccountApprovals.externalRefMasked,
+                      targetApproval.externalRefMasked,
+                    ),
+                    eq(pendingAccountApprovals.currency, targetApproval.currency),
+                    eq(pendingAccountApprovals.status, 'pending'),
+                  ),
+                );
+
+        const impactedCheckpointIds = [
+          ...new Set([
+            targetApproval.checkpointId,
+            ...siblingPending.map((row) => row.checkpointId),
+          ]),
+        ].sort((a, b) => a.localeCompare(b));
+
+        await tx
+          .select({ id: pdfIngestionCheckpoints.id })
+          .from(pdfIngestionCheckpoints)
+          .where(inArray(pdfIngestionCheckpoints.id, impactedCheckpointIds))
+          .orderBy(asc(pdfIngestionCheckpoints.id))
+          .for('update');
+
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+        let createdAccount: Account | null = null;
+        let updatedRow: typeof pendingAccountApprovals.$inferSelect = targetApproval;
+        let resolvedCount = 1;
+
+        if (input.action === 'merge_existing') {
+          const [targetAcc] = await tx
+            .select()
+            .from(accounts)
+            .where(and(eq(accounts.id, input.target_account_id), isNull(accounts.deletedAt)))
+            .limit(1);
+
+          if (targetAcc === undefined) {
+            return {
+              ok: false as const,
+              reason: 'not_found' as const,
+              message: 'Le compte existant sélectionné est introuvable.',
+            };
+          }
+          if (
+            targetAcc.bank !== targetApproval.bank ||
+            targetAcc.currency !== targetApproval.currency
+          ) {
+            return {
+              ok: false as const,
+              reason: 'validation_error' as const,
+              message:
+                'Vous ne pouvez joindre ce relevé qu’à un compte de la même banque et de la même devise.',
+            };
+          }
+
+          await tx
+            .insert(accountAliases)
+            .values({
+              bank: targetApproval.bank,
+              externalRefMasked: targetApproval.externalRefMasked,
+              currency: targetApproval.currency,
+              targetAccountId: targetAcc.id,
+              detectedNameSample: targetApproval.detectedName,
+              createdAt: now,
+            })
+            .onConflictDoUpdate({
+              target: [
+                accountAliases.bank,
+                accountAliases.externalRefMasked,
+                accountAliases.currency,
+              ],
+              set: {
+                targetAccountId: targetAcc.id,
+                detectedNameSample: targetApproval.detectedName,
+              },
+            });
+
+          const updatedRows = await tx
+            .update(pendingAccountApprovals)
+            .set({
+              status: 'merged_existing',
+              resolvedAccountId: targetAcc.id,
+              resolvedAt: now,
+              revision: rev,
+            })
+            .where(
+              and(
+                eq(pendingAccountApprovals.bank, targetApproval.bank),
+                eq(pendingAccountApprovals.externalRefMasked, targetApproval.externalRefMasked),
+                eq(pendingAccountApprovals.currency, targetApproval.currency),
+                eq(pendingAccountApprovals.status, 'pending'),
+              ),
+            )
+            .returning();
+
+          resolvedCount = Math.max(1, updatedRows.length);
+          updatedRow =
+            updatedRows.find((r) => r.id === targetApproval.id) ?? updatedRows[0] ?? targetApproval;
+        } else if (input.action === 'create_new') {
+          const [existingActive] = await tx
+            .select()
+            .from(accounts)
+            .where(
+              and(
+                eq(accounts.bank, targetApproval.bank),
+                eq(accounts.externalRefMasked, targetApproval.externalRefMasked),
+                eq(accounts.currency, targetApproval.currency),
+                isNull(accounts.deletedAt),
+              ),
+            )
+            .limit(1);
+
+          let resolvedAccRow: typeof accounts.$inferSelect | undefined = existingActive;
+          if (resolvedAccRow === undefined) {
+            const conflictingSoftDeleted = await tx
+              .select({ id: accounts.id, externalRefMasked: accounts.externalRefMasked })
+              .from(accounts)
+              .where(
+                and(
+                  eq(accounts.bank, targetApproval.bank),
+                  eq(accounts.externalRefMasked, targetApproval.externalRefMasked),
+                  eq(accounts.currency, targetApproval.currency),
+                  sql`deleted_at IS NOT NULL`,
+                ),
+              );
+            for (const softRow of conflictingSoftDeleted) {
+              await tx
+                .update(accounts)
+                .set({
+                  externalRefMasked:
+                    `${softRow.externalRefMasked.slice(0, 46)}__d_${softRow.id.slice(0, 8)}`.slice(
+                      0,
+                      64,
+                    ),
+                })
+                .where(eq(accounts.id, softRow.id));
+            }
+
+            const [inserted] = await tx
+              .insert(accounts)
+              .values({
+                bank: targetApproval.bank,
+                accountType: input.account_type,
+                nickname: input.nickname,
+                detectedName: targetApproval.detectedName,
+                externalRefMasked: targetApproval.externalRefMasked,
+                currency: targetApproval.currency,
+                currentBalanceCents: targetApproval.closingBalanceCents,
+                balanceUpdatedAt: now,
+                lastStatementClosingDate: targetApproval.statementPeriodEnd,
+                revision: rev,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .returning();
+            resolvedAccRow = inserted;
+          }
+
+          if (resolvedAccRow === undefined) {
+            throw new Error('Impossible de créer le nouveau compte approuvé.');
+          }
+          createdAccount = mapAccountRow(resolvedAccRow, usdRateMicro);
+
+          const updatedRows = await tx
+            .update(pendingAccountApprovals)
+            .set({
+              status: 'approved_new',
+              resolvedAccountId: resolvedAccRow.id,
+              resolvedAt: now,
+              revision: rev,
+            })
+            .where(
+              and(
+                eq(pendingAccountApprovals.bank, targetApproval.bank),
+                eq(pendingAccountApprovals.externalRefMasked, targetApproval.externalRefMasked),
+                eq(pendingAccountApprovals.currency, targetApproval.currency),
+                eq(pendingAccountApprovals.status, 'pending'),
+              ),
+            )
+            .returning();
+
+          resolvedCount = Math.max(1, updatedRows.length);
+          updatedRow =
+            updatedRows.find((r) => r.id === targetApproval.id) ?? updatedRows[0] ?? targetApproval;
+        } else {
+          const updatedRows = await tx
+            .update(pendingAccountApprovals)
+            .set({
+              status: 'rejected',
+              resolvedAt: now,
+              revision: rev,
+            })
+            .where(
+              and(
+                eq(pendingAccountApprovals.id, targetApproval.id),
+                eq(pendingAccountApprovals.status, 'pending'),
+              ),
+            )
+            .returning();
+
+          resolvedCount = Math.max(1, updatedRows.length);
+          updatedRow = updatedRows[0] ?? targetApproval;
+        }
+
+        const stillPendingRows = await tx
+          .select({ checkpointId: pendingAccountApprovals.checkpointId })
+          .from(pendingAccountApprovals)
+          .where(
+            and(
+              inArray(pendingAccountApprovals.checkpointId, impactedCheckpointIds),
+              eq(pendingAccountApprovals.status, 'pending'),
+            ),
+          );
+        const stillPendingCheckpoints = new Set(stillPendingRows.map((r) => r.checkpointId));
+        const checkpointsReadyToResume = impactedCheckpointIds.filter(
+          (cpId) => !stillPendingCheckpoints.has(cpId),
+        );
+
+        return {
+          ok: true as const,
+          approval: mapPendingApprovalRow(updatedRow, found.fileName),
+          resolvedCount,
+          createdAccount,
+          latestRevision: rev,
+          checkpointsReadyToResume,
+        };
+      });
+
+      if (!txResult.ok) {
+        return txResult;
+      }
+
+      let resumedCheckpointsCount = 0;
+      let workerResumePending = false;
+      for (const cpId of txResult.checkpointsReadyToResume) {
+        const ok = await callWorkerResumeCheckpoint(cpId);
+        if (ok) {
+          resumedCheckpointsCount += 1;
+        } else {
+          workerResumePending = true;
+        }
+      }
+
+      const finalLatestRevision = await fetchLatestSyncRevision(clients);
+      return {
+        ok: true,
+        data: {
+          approval: txResult.approval,
+          resolved_approvals_count: txResult.resolvedCount,
+          created_account: txResult.createdAccount,
+          resumed_checkpoints_count: resumedCheckpointsCount,
+          worker_resume_pending: workerResumePending,
+          latest_revision: toSyncRevision(
+            Math.max(txResult.latestRevision, finalLatestRevision),
+          ),
+        },
+      };
     },
   };
 
@@ -5776,6 +6162,64 @@ export function createNeonAppDependencies(
         } as const;
       });
     },
+
+    async getBudgetSettings() {
+      const [row] = await clients.httpDb
+        .select()
+        .from(budgetSettings)
+        .where(eq(budgetSettings.id, 'default'))
+        .limit(1);
+
+      if (row === undefined) {
+        return {
+          monthly_savings_goal_cents: null,
+          revision: toSyncRevision(0),
+          updated_at: new Date().toISOString(),
+        };
+      }
+
+      return {
+        monthly_savings_goal_cents:
+          row.monthlySavingsGoalCents !== null ? toCents(row.monthlySavingsGoalCents) : null,
+        revision: toSyncRevision(row.revision),
+        updated_at: row.updatedAt.toISOString(),
+      };
+    },
+
+    async updateBudgetSettings(input) {
+      return clients.poolDb.transaction(async (tx) => {
+        const now = new Date();
+        const rev = await allocateNextRevision(tx);
+        const [saved] = await tx
+          .insert(budgetSettings)
+          .values({
+            id: 'default',
+            monthlySavingsGoalCents: input.monthly_savings_goal_cents,
+            revision: rev,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: budgetSettings.id,
+            set: {
+              monthlySavingsGoalCents: input.monthly_savings_goal_cents,
+              revision: rev,
+              updatedAt: now,
+            },
+          })
+          .returning();
+
+        if (saved === undefined) {
+          throw new Error('Failed to upsert budget_settings');
+        }
+
+        return {
+          monthly_savings_goal_cents:
+            saved.monthlySavingsGoalCents !== null ? toCents(saved.monthlySavingsGoalCents) : null,
+          revision: toSyncRevision(saved.revision),
+          updated_at: saved.updatedAt.toISOString(),
+        };
+      });
+    },
   };
 
   const analyticsRepository: NonNullable<AppDependencies['analyticsRepository']> = {
@@ -5921,6 +6365,8 @@ export function createNeonAppDependencies(
         pendingReviewRows,
         latestRunRows,
         fileRows,
+        budgetSettingsRows,
+        pendingApprovalDeltaRows,
       ] = await Promise.all([
         clients.httpDb.select().from(accounts).where(accountFilter),
         clients.httpDb
@@ -5993,6 +6439,20 @@ export function createNeonAppDependencies(
             eq(pdfIngestionCheckpoints.driveFileRecordId, driveFiles.id),
           )
           .where(gt(driveFiles.revision, effectiveSince)),
+        clients.httpDb
+          .select()
+          .from(budgetSettings)
+          .where(eq(budgetSettings.id, 'default'))
+          .limit(1),
+        clients.httpDb
+          .select({
+            approval: pendingAccountApprovals,
+            fileName: driveFiles.fileName,
+          })
+          .from(pendingAccountApprovals)
+          .innerJoin(driveFiles, eq(pendingAccountApprovals.driveFileRecordId, driveFiles.id))
+          .where(gt(pendingAccountApprovals.revision, effectiveSince))
+          .orderBy(asc(pendingAccountApprovals.revision)),
       ]);
 
       const hasMore = txRows.length > query.limit;
@@ -6166,6 +6626,33 @@ export function createNeonAppDependencies(
       const latestAiBrief: AiMonthlyBrief | null =
         latestBriefRow !== undefined ? mapAiMonthlyBriefRow(latestBriefRow) : null;
 
+      const budgetSettingsRow = budgetSettingsRows[0];
+      const hasBudgetSettingsDelta =
+        budgetSettingsRow !== undefined &&
+        (effectiveSince === 0 || budgetSettingsRow.revision > effectiveSince);
+      if (hasBudgetSettingsDelta) {
+        maxPageRev = Math.max(maxPageRev, budgetSettingsRow.revision);
+      }
+      const deltaBudgetSettings = hasBudgetSettingsDelta
+        ? {
+            monthly_savings_goal_cents:
+              budgetSettingsRow.monthlySavingsGoalCents !== null
+                ? toCents(budgetSettingsRow.monthlySavingsGoalCents)
+                : null,
+            revision: toSyncRevision(budgetSettingsRow.revision),
+            updated_at: budgetSettingsRow.updatedAt.toISOString(),
+          }
+        : effectiveSince === 0
+          ? null
+          : undefined;
+
+      const deltaPendingApprovals: PendingAccountApproval[] = pendingApprovalDeltaRows.map(
+        ({ approval, fileName }) => {
+          maxPageRev = Math.max(maxPageRev, approval.revision);
+          return mapPendingApprovalRow(approval, fileName);
+        },
+      );
+
       const pendingAiReviewCount = pendingReviewRows[0]?.count ?? 0;
 
       const lastRunRow = latestRunRows[0];
@@ -6234,6 +6721,8 @@ export function createNeonAppDependencies(
           deleted_ids: deletedBalanceAnchorIds,
         },
         latest_ai_brief: latestAiBrief,
+        ...(deltaBudgetSettings !== undefined ? { budget_settings: deltaBudgetSettings } : {}),
+        pending_account_approvals: deltaPendingApprovals,
         drive_sync_status: {
           last_run:
             lastRunRow !== undefined
@@ -6500,6 +6989,7 @@ export function startServer(
     await ensureDriveArchivesSchema(clients);
     await ensureBalanceAnchorsSchema(clients);
     await ensureAppSecretsSchema(clients);
+    await ensureGovernanceAndBudgetSettingsSchema(clients);
     try {
       await clients.poolDb
         .update(syncMeta)

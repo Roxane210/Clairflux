@@ -7,12 +7,15 @@ import {
   BalanceAnchorSchema,
   BudgetConfigSchema,
   BudgetMonthlyOverrideSchema,
+  BudgetSettingsSchema,
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
   CategorySchema,
   ConsolidateRevolutResultSchema,
   GeminiKeyStatusSchema,
+  MergeAccountsResultSchema,
   ReconcileTransfersResponseSchema,
   RecurringSeriesSchema,
+  ResolvePendingAccountApprovalResultSchema,
   TestGeminiKeyResponseSchema,
   parseRuleId,
   toSyncRevision,
@@ -27,6 +30,7 @@ import {
   type BudgetGroup,
   type BudgetMonth,
   type BudgetMonthlyOverride,
+  type BudgetSettings,
   type BulkUpsertBudgetConfigsBody,
   type CategorizationRule,
   type Category,
@@ -37,14 +41,19 @@ import {
   type DriveSyncRunSummary,
   type GeminiKeyStatus,
   type GenerateAiMonthlyBriefBody,
+  type MergeAccountsBody,
+  type MergeAccountsResult,
   type RecurringSeries,
   type ResolveAiReviewDecision,
+  type ResolvePendingAccountApprovalBody,
+  type ResolvePendingAccountApprovalResult,
   type ResolveTransferPairBody,
   type RuleId,
   type TestGeminiKeyResponse,
   type Transaction,
   type TransactionId,
   type TransactionNote,
+  type UpdateBudgetSettingsBody,
   type UpdateGeminiKeyBody,
   type UpdateRecurringSeriesBody,
   type UpsertBalanceAnchorBody,
@@ -103,6 +112,12 @@ export const SETTINGS_OFFLINE_MESSAGE =
 export const REVOLUT_CONSOLIDATION_OFFLINE_MESSAGE =
   'La consolidation des comptes Revolut nécessite une connexion active.' as const;
 
+export const ACCOUNT_GOVERNANCE_OFFLINE_MESSAGE =
+  'La validation et la fusion des comptes nécessitent une connexion active.' as const;
+
+export const BUDGET_SETTINGS_OFFLINE_MESSAGE =
+  'La modification de l’objectif d’épargne mensuel nécessite une connexion active.' as const;
+
 export interface AiBackfillStatusSummary {
   readonly run: AiCategorizationRun | null;
   readonly pending_review_count: number;
@@ -148,6 +163,22 @@ export type TestGeminiKeyActionResult =
 
 export type ConsolidateRevolutActionResult =
   | { readonly ok: true; readonly result: ConsolidateRevolutResult; message: string }
+  | { readonly ok: false; readonly message: string };
+
+export type MergeAccountsActionResult =
+  | { readonly ok: true; readonly result: MergeAccountsResult; readonly message: string }
+  | { readonly ok: false; readonly message: string };
+
+export type ResolvePendingApprovalActionResult =
+  | {
+      readonly ok: true;
+      readonly result: ResolvePendingAccountApprovalResult;
+      readonly message: string;
+    }
+  | { readonly ok: false; readonly message: string };
+
+export type BudgetSettingsActionResult =
+  | { readonly ok: true; readonly settings: BudgetSettings; readonly message: string }
   | { readonly ok: false; readonly message: string };
 
 export interface CreateCategoryInput {
@@ -265,6 +296,14 @@ export interface OfflineStoreApi {
   readonly resetGeminiKey: () => Promise<GeminiKeyActionResult>;
   readonly testGeminiKey: () => Promise<TestGeminiKeyActionResult>;
   readonly consolidateRevolutAccounts: () => Promise<ConsolidateRevolutActionResult>;
+  readonly mergeAccounts: (payload: MergeAccountsBody) => Promise<MergeAccountsActionResult>;
+  readonly resolvePendingAccountApproval: (
+    approvalId: string,
+    payload: ResolvePendingAccountApprovalBody,
+  ) => Promise<ResolvePendingApprovalActionResult>;
+  readonly updateBudgetSettings: (
+    payload: UpdateBudgetSettingsBody,
+  ) => Promise<BudgetSettingsActionResult>;
   readonly syncFromServer: () => Promise<void>;
   readonly flushNow: () => Promise<void>;
 }
@@ -348,6 +387,12 @@ export interface OfflineController {
   resetGeminiKey(): Promise<GeminiKeyActionResult>;
   testGeminiKey(): Promise<TestGeminiKeyActionResult>;
   consolidateRevolutAccounts(): Promise<ConsolidateRevolutActionResult>;
+  mergeAccounts(payload: MergeAccountsBody): Promise<MergeAccountsActionResult>;
+  resolvePendingAccountApproval(
+    approvalId: string,
+    payload: ResolvePendingAccountApprovalBody,
+  ): Promise<ResolvePendingApprovalActionResult>;
+  updateBudgetSettings(payload: UpdateBudgetSettingsBody): Promise<BudgetSettingsActionResult>;
   syncFromServer(): Promise<void>;
   flushNow(): Promise<void>;
 }
@@ -1768,6 +1813,116 @@ export function createOfflineController(
       return { ok: true, result: summary, message };
     }
 
+    async function mergeAccounts(payload: MergeAccountsBody): Promise<MergeAccountsActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/accounts/merge',
+        'POST',
+        { ...payload },
+        'Impossible de fusionner ces comptes',
+        ACCOUNT_GOVERNANCE_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = MergeAccountsResultSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        const msg = 'Réponse de fusion multi-comptes non conforme au contrat Zod.';
+        emit({ syncMessage: msg });
+        return { ok: false, message: msg };
+      }
+
+      const result = parsed.data;
+      if (result.dry_run) {
+        return {
+          ok: true,
+          result,
+          message: `Aperçu prêt : ${result.merged_accounts_count} compte(s) à fusionner, ${result.reassigned_transactions_count} opération(s) conservée(s), ${result.deduplicated_transactions_count} doublon(s) ignoré(s).`,
+        };
+      }
+
+      await syncFromServer();
+      const message = `Fusion confirmée vers « ${result.target_account.nickname} » : ${result.merged_accounts_count} compte(s) fusionné(s), ${result.reassigned_transactions_count} opération(s) rattachée(s), ${result.deduplicated_transactions_count} doublon(s) supprimé(s).`;
+      emit({ syncMessage: message });
+      return { ok: true, result, message };
+    }
+
+    async function resolvePendingAccountApproval(
+      approvalId: string,
+      payload: ResolvePendingAccountApprovalBody,
+    ): Promise<ResolvePendingApprovalActionResult> {
+      const apiOutcome = await requestJsonApi(
+        `/api/accounts/pending-approvals/${encodeURIComponent(approvalId)}/resolve`,
+        'POST',
+        { ...payload },
+        'Impossible d’enregistrer votre décision sur ce compte',
+        ACCOUNT_GOVERNANCE_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = ResolvePendingAccountApprovalResultSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        const msg = 'Réponse de validation compte non conforme au contrat Zod.';
+        emit({ syncMessage: msg });
+        return { ok: false, message: msg };
+      }
+
+      await syncFromServer();
+      const res = parsed.data;
+      let actionLabel = 'Compte ignoré pour les futurs imports.';
+      if (res.approval.status === 'approved_new') {
+        actionLabel = res.created_account
+          ? `Nouveau compte « ${res.created_account.nickname} » créé.`
+          : 'Nouveau compte approuvé.';
+      } else if (res.approval.status === 'merged_existing') {
+        actionLabel = 'Relevé rattaché au compte existant.';
+      }
+      const suffix = res.worker_resume_pending
+        ? ' Le traitement différé du relevé reprendra automatiquement lors du prochain scan.'
+        : res.resumed_checkpoints_count > 0
+          ? ' Le relevé en attente a été importé.'
+          : '';
+      const message = `${actionLabel}${suffix}`;
+      emit({ syncMessage: message });
+      return { ok: true, result: res, message };
+    }
+
+    async function updateBudgetSettings(
+      payload: UpdateBudgetSettingsBody,
+    ): Promise<BudgetSettingsActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/budgets/settings',
+        'PUT',
+        { ...payload },
+        'Impossible d’enregistrer l’objectif d’épargne mensuel',
+        BUDGET_SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = BudgetSettingsSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        const msg = 'Réponse objectif d’épargne non conforme au contrat Zod.';
+        emit({ syncMessage: msg });
+        return { ok: false, message: msg };
+      }
+
+      const nextDataset: ClairFluxDataset = {
+        ...state.dataset,
+        budgetSettings: parsed.data,
+        syncedAt: nowProvider(),
+      };
+      const message =
+        parsed.data.monthly_savings_goal_cents !== null
+          ? 'Objectif d’épargne mensuel enregistré.'
+          : 'Objectif d’épargne mensuel effacé.';
+      const finalized = await finalizeCategoryDataset(nextDataset, message);
+      if (!finalized.ok) {
+        return finalized;
+      }
+      return { ok: true, settings: parsed.data, message: finalized.message };
+    }
+
     return {
       getState(): OfflineStoreState {
       return state;
@@ -2219,6 +2374,9 @@ export function createOfflineController(
     resetGeminiKey,
     testGeminiKey,
     consolidateRevolutAccounts,
+    mergeAccounts,
+    resolvePendingAccountApproval,
+    updateBudgetSettings,
     syncFromServer,
     flushNow,
   };
@@ -2439,6 +2597,19 @@ export function useOfflineStore(
     () => controller.consolidateRevolutAccounts(),
     [controller],
   );
+  const mergeAccounts = useCallback(
+    (payload: MergeAccountsBody) => controller.mergeAccounts(payload),
+    [controller],
+  );
+  const resolvePendingAccountApproval = useCallback(
+    (approvalId: string, payload: ResolvePendingAccountApprovalBody) =>
+      controller.resolvePendingAccountApproval(approvalId, payload),
+    [controller],
+  );
+  const updateBudgetSettings = useCallback(
+    (payload: UpdateBudgetSettingsBody) => controller.updateBudgetSettings(payload),
+    [controller],
+  );
   const syncFromServer = useCallback(() => controller.syncFromServer(), [controller]);
   const flushNow = useCallback(() => controller.flushNow(), [controller]);
 
@@ -2489,6 +2660,9 @@ export function useOfflineStore(
     resetGeminiKey,
     testGeminiKey,
     consolidateRevolutAccounts,
+    mergeAccounts,
+    resolvePendingAccountApproval,
+    updateBudgetSettings,
     syncFromServer,
     flushNow,
   };

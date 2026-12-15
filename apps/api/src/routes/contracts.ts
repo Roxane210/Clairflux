@@ -29,15 +29,19 @@ import {
   IsoDateSchema,
   IsoDateTimeSchema,
   IsoMonthSchema,
+  MergeAccountsBodySchema,
+  PendingAccountApprovalsListResponseSchema,
   ReconcileTransfersRequestSchema,
   RecurringStatusSchema,
   ResolveAiReviewBatchSchema,
+  ResolvePendingAccountApprovalBodySchema,
   ResolveTransferPairBodySchema,
   RuleIdSchema,
   RuleMatchModeSchema,
   SyncRevisionSchema,
   TransactionIdSchema,
   UnmarkTransferGroupBodySchema,
+  UpdateBudgetSettingsBodySchema,
   UpdateGeminiKeyBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpsertBudgetConfigBodySchema,
@@ -66,6 +70,7 @@ import {
   type BudgetMonthlyOverride,
   type BudgetPlanResponse,
   type BudgetScope,
+  type BudgetSettings,
   type BudgetYearPlan,
   type BulkUpsertBudgetConfigsBody,
   type CashflowAnalyticsResponse,
@@ -87,11 +92,17 @@ import {
   type FxRateMicro,
   type GeminiKeyStatus,
   type GenerateAiMonthlyBriefBody,
+  type MergeAccountsBody,
+  type MergeAccountsResult,
+  type PendingAccountApproval,
+  type PendingAccountApprovalsListResponse,
   type ReconcileTransfersResponse,
   type RecurringCalendarResponse,
   type RecurringSeries,
   type RecurringStatus,
   type ResolveAiReviewDecision,
+  type ResolvePendingAccountApprovalBody,
+  type ResolvePendingAccountApprovalResult,
   type ResolveTransferPairAction,
   type ResolveTransferPairBody,
   type RuleId,
@@ -102,6 +113,7 @@ import {
   type TestGeminiKeyResponse,
   type TopMerchantsResponse,
   type TransactionId,
+  type UpdateBudgetSettingsBody,
   type UpdateRecurringSeriesBody,
   type UpsertBalanceAnchorBody,
   type UpsertBudgetConfigBody,
@@ -297,12 +309,44 @@ export interface AccountsListResult {
   readonly latest_revision: SyncRevision;
 }
 
+export type MergeAccountsOutcome =
+  | { readonly ok: true; readonly data: MergeAccountsResult }
+  | {
+      readonly ok: false;
+      readonly reason: 'not_found' | 'validation_error';
+      readonly message: string;
+    };
+
+export const PendingAccountApprovalIdParamSchema = z.object({
+  id: z.string().uuid('Identifiant de validation de compte invalide.'),
+});
+
+export type ResolvePendingAccountApprovalOutcome =
+  | { readonly ok: true; readonly data: ResolvePendingAccountApprovalResult }
+  | {
+      readonly ok: false;
+      readonly reason: 'not_found' | 'conflict' | 'validation_error';
+      readonly message: string;
+    };
+
 export interface AccountsRepository {
   listAccounts(filter: AccountsFilter): Promise<AccountsListResult>;
   consolidateRevolutAccounts?(): Promise<ConsolidateRevolutResult>;
+  mergeAccounts?(input: MergeAccountsBody): Promise<MergeAccountsOutcome>;
+  listPendingApprovals?(): Promise<PendingAccountApprovalsListResponse>;
+  resolvePendingApproval?(
+    id: string,
+    input: ResolvePendingAccountApprovalBody,
+  ): Promise<ResolvePendingAccountApprovalOutcome>;
 }
 
-export { UpdateGeminiKeyBodySchema };
+export {
+  MergeAccountsBodySchema,
+  PendingAccountApprovalsListResponseSchema,
+  ResolvePendingAccountApprovalBodySchema,
+  UpdateBudgetSettingsBodySchema,
+  UpdateGeminiKeyBodySchema,
+};
 
 export interface SettingsService {
   getGeminiKeyStatus(): Promise<GeminiKeyStatus>;
@@ -2008,6 +2052,8 @@ export interface BudgetMonarchRepository {
     month: string,
     input: UpsertBudgetOverrideBody,
   ): Promise<UpsertBudgetOverrideOutcome>;
+  getBudgetSettings?(): Promise<BudgetSettings>;
+  updateBudgetSettings?(input: UpdateBudgetSettingsBody): Promise<BudgetSettings>;
 }
 
 // ============================================================================

@@ -19,6 +19,7 @@ import type { ClairFluxDataset } from '../features/dashboard/types';
 import {
   DRIVE_SYNC_OFFLINE_MESSAGE,
   canTriggerDriveSync,
+  applyDeltaToDataset,
   flushOutbox,
   pullDelta,
   reapplyRulesOnTransactions,
@@ -1143,5 +1144,109 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
     expect(
       archiveWarningController.getState().dataset.driveFiles.map((f) => f.archive_status),
     ).toEqual(['archived', 'pending', 'archive_failed']);
+  });
+
+  it('Lot 1 v1.4.0 : synchronise budgetSettings + pending_account_approvals (tous statuts B2) et bloque gouvernance/objectif hors-ligne (M3)', async () => {
+    const seed = buildSeedDataset();
+    const pendingId = '55555555-5555-4555-8555-555555555555';
+    const fileId = parseDriveFileId('1PendingApprovalPdf');
+    const cpId = '66666666-6666-4666-8666-666666666666';
+    const targetId = parseAccountId('77777777-7777-4777-8777-777777777777');
+
+    const deltaWithPending: DeltaSyncResponse = {
+      since_revision: toSyncRevision(seed.revision),
+      batch_end_revision: toSyncRevision(1600),
+      latest_revision: toSyncRevision(1600),
+      has_more: false,
+      full_resync_required: false,
+      server_time: '2026-12-15T18:00:00.000Z',
+      accounts: { upserted: [], deleted_ids: [] },
+      transactions: { upserted: [], deleted_ids: [] },
+      transaction_notes: { upserted: [], deleted_transaction_ids: [] },
+      categorization_rules: { upserted: [], deleted_ids: [] },
+      drive_sync_status: { last_run: null, files: [] },
+      aggregates_snapshot: null,
+      budget_settings: {
+        monthly_savings_goal_cents: toCents(65000),
+        revision: toSyncRevision(1599),
+        updated_at: '2026-12-15T18:00:00.000Z',
+      },
+      pending_account_approvals: [
+        {
+          id: pendingId,
+          bank: 'revolut',
+          external_ref_masked: '****8888',
+          currency: 'EUR',
+          detected_name: 'Revolut Coffre Vacances',
+          account_type: 'coffre',
+          closing_balance_cents: toCents(125000),
+          statement_period_start: '2026-12-01',
+          statement_period_end: '2026-12-15',
+          drive_file_record_id: fileId,
+          drive_file_name: 'Revolut_Coffre_Dec.pdf',
+          checkpoint_id: cpId,
+          transaction_count: 3,
+          sample_transactions: [],
+          status: 'pending',
+          resolved_account_id: null,
+          revision: toSyncRevision(1600),
+          created_at: '2026-12-15T18:00:00.000Z',
+          resolved_at: null,
+        },
+      ],
+    };
+
+    const afterStep1 = applyDeltaToDataset(seed, deltaWithPending);
+    expect(afterStep1.budgetSettings?.monthly_savings_goal_cents).toBe(65000);
+    expect(afterStep1.pendingAccountApprovals).toHaveLength(1);
+    expect(afterStep1.pendingAccountApprovals?.[0]?.status).toBe('pending');
+
+    // Delta de résolution (approved_new) : ne doit pas être laissé en 'pending' côté cache Android (B2)
+    const deltaResolved: DeltaSyncResponse = {
+      ...deltaWithPending,
+      since_revision: toSyncRevision(1600),
+      batch_end_revision: toSyncRevision(1605),
+      latest_revision: toSyncRevision(1605),
+      pending_account_approvals: [
+        {
+          ...deltaWithPending.pending_account_approvals![0]!,
+          status: 'approved_new',
+          resolved_account_id: targetId,
+          revision: toSyncRevision(1605),
+          resolved_at: '2026-12-15T18:05:00.000Z',
+        },
+      ],
+    };
+    const afterStep2 = applyDeltaToDataset(afterStep1, deltaResolved);
+    expect(afterStep2.pendingAccountApprovals).toHaveLength(1);
+    expect(afterStep2.pendingAccountApprovals?.[0]?.status).toBe('approved_new');
+
+    // Offline guard (M3) : aucune mutation en outbox et zéro requête réseau hors-ligne
+    const memoryStore = createMemoryOfflineStore();
+    const fetchSpy = vi.fn<FetchLike>(async () => new Response(null, { status: 200 }));
+    const offlineCtrl = createOfflineController(seed, {
+      store: memoryStore,
+      fetcher: fetchSpy,
+      initialOnline: false,
+    });
+
+    const mergeRes = await offlineCtrl.mergeAccounts({
+      target_account_id: seed.accounts[0]!.id,
+      source_account_ids: [seed.accounts[1]!.id],
+      balance_mode: 'latest_statement',
+      dry_run: true,
+    });
+    const resolveRes = await offlineCtrl.resolvePendingAccountApproval(pendingId, {
+      action: 'reject',
+    });
+    const goalRes = await offlineCtrl.updateBudgetSettings({
+      monthly_savings_goal_cents: 50000,
+    });
+
+    expect(mergeRes.ok).toBe(false);
+    expect(resolveRes.ok).toBe(false);
+    expect(goalRes.ok).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await memoryStore.listOutbox()).toHaveLength(0);
   });
 });

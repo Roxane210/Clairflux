@@ -1,14 +1,23 @@
 import {
   ALLOWED_DRIVE_FOLDERS,
+  computeMonthProgressPercent,
   formatMoney,
   toCents,
+  type Account,
+  type BudgetAlertEntry,
   type CheckpointStatus,
   type Currency,
   type DriveSyncFileStatus,
+  type PendingAccountApproval,
+  type ResolvePendingAccountApprovalBody,
 } from '@clairflux/shared';
 import { memo, type ReactElement } from 'react';
-import type { AiBackfillStatusSummary } from '../../offline/useOfflineStore';
+import type {
+  AiBackfillStatusSummary,
+  ResolvePendingApprovalActionResult,
+} from '../../offline/useOfflineStore';
 import { ApkDownloadCard } from '../apk/ApkDownloadCard';
+import { PendingAccountApprovalsList } from '../settings/PendingAccountApprovalsList';
 import { BANK_LABELS, type AppTab, type BudgetLimit } from './types';
 
 // ============================================================================
@@ -303,15 +312,48 @@ const BudgetStatusIcon = memo(function BudgetStatusIcon({
 });
 
 export interface BudgetAlertsPanelProps {
-  readonly budgets: readonly BudgetLimit[];
-  readonly monthProgressPercent?: number;
+  readonly budgets?: readonly BudgetLimit[] | undefined;
+  readonly realAlerts?: readonly BudgetAlertEntry[] | undefined;
+  readonly monthLabel?: string | undefined;
+  readonly hasConfiguredBudgets?: boolean | undefined;
+  readonly monthProgressPercent?: number | undefined;
+  readonly onOpenBudget?: (() => void) | undefined;
+  readonly onSelectAlert?: ((alert: BudgetAlertEntry) => void) | undefined;
 }
 
 export const BudgetAlertsPanel = memo(function BudgetAlertsPanel({
-  budgets,
-  monthProgressPercent = 70,
+  budgets = [],
+  realAlerts,
+  monthLabel,
+  hasConfiguredBudgets = false,
+  monthProgressPercent,
+  onOpenBudget,
+  onSelectAlert,
 }: BudgetAlertsPanelProps): ReactElement {
-  const clampedPacing = Math.max(0, Math.min(100, Math.round(monthProgressPercent)));
+  const effectiveProgress =
+    monthProgressPercent !== undefined
+      ? monthProgressPercent
+      : computeMonthProgressPercent(new Date());
+  const clampedPacing = Math.max(0, Math.min(100, Math.round(effectiveProgress)));
+
+  const itemsToRender =
+    realAlerts !== undefined
+      ? realAlerts.map((alert) => ({
+          id: alert.budget_config_id,
+          category: alert.category_name,
+          limitCents: toCents(alert.limit_cents),
+          spentCents: toCents(alert.spent_cents),
+          currency: alert.currency,
+          rawAlert: alert,
+        }))
+      : budgets.map((budget) => ({
+          id: budget.id,
+          category: budget.category,
+          limitCents: budget.limitCents,
+          spentCents: budget.spentCents,
+          currency: budget.currency,
+          rawAlert: null as BudgetAlertEntry | null,
+        }));
 
   return (
     <section className="cf-surface" aria-labelledby="budgets-heading">
@@ -322,20 +364,45 @@ export const BudgetAlertsPanel = memo(function BudgetAlertsPanel({
           display: 'flex',
           flexWrap: 'wrap',
           justifyContent: 'space-between',
-          alignItems: 'baseline',
-          gap: '8px',
+          alignItems: 'center',
+          gap: '8px 12px',
         }}
       >
-        <h2 id="budgets-heading" style={{ fontSize: '1rem' }}>
-          Alertes budgets mensuels
-        </h2>
-        <span className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-          Rythme du mois : {clampedPacing} % · Seuils 80 % / 100 %
-        </span>
+        <div style={{ display: 'grid', gap: '2px' }}>
+          <h2 id="budgets-heading" style={{ fontSize: '1rem' }}>
+            Alertes budgets mensuels{monthLabel ? ` (${monthLabel})` : ''}
+          </h2>
+          <span className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+            Rythme du mois : {clampedPacing} % · Seuils 80 % / 100 %
+          </span>
+        </div>
+        {onOpenBudget !== undefined ? (
+          <button type="button" className="cf-btn" onClick={onOpenBudget}>
+            Piloter dans Budget
+          </button>
+        ) : null}
       </div>
 
       <div className="cf-budget-list">
-        {budgets.map((budget) => {
+        {itemsToRender.length === 0 ? (
+          <div
+            style={{
+              padding: '16px',
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '10px',
+            }}
+          >
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
+              {hasConfiguredBudgets
+                ? 'Tous vos budgets configurés sont sous contrôle pour cette période.'
+                : 'Aucun budget mensuel configuré — définissez vos plafonds dans l’onglet Budget.'}
+            </p>
+          </div>
+        ) : null}
+        {itemsToRender.map((budget) => {
           const ratioPercent =
             budget.limitCents > 0 ? Math.round((budget.spentCents / budget.limitCents) * 100) : 0;
           const level = getBudgetAlertLevel(ratioPercent);
@@ -352,8 +419,8 @@ export const BudgetAlertsPanel = memo(function BudgetAlertsPanel({
               ? `Dépassé de +${formatMoney(deltaCents, budget.currency)}`
               : `Reste ${formatMoney(deltaCents, budget.currency)}`;
 
-          return (
-            <div key={budget.id} className="cf-budget-row">
+          const rowBody = (
+            <>
               <div className="cf-budget-head">
                 <span style={{ fontWeight: 600 }}>{budget.category}</span>
                 <span className="cf-budget-status" data-level={level}>
@@ -398,6 +465,38 @@ export const BudgetAlertsPanel = memo(function BudgetAlertsPanel({
                   {deltaText}
                 </span>
               </div>
+            </>
+          );
+
+          if (budget.rawAlert !== null && onSelectAlert !== undefined) {
+            const rawAlert = budget.rawAlert;
+            return (
+              <button
+                key={budget.id}
+                type="button"
+                className="cf-budget-row"
+                style={{
+                  inlineSize: '100%',
+                  textAlign: 'start',
+                  background: 'transparent',
+                  borderInline: 0,
+                  borderBlockStart: 0,
+                  cursor: 'pointer',
+                  font: 'inherit',
+                  color: 'inherit',
+                  minBlockSize: '44px',
+                }}
+                aria-label={`Voir les opérations ${budget.category} dans Transactions`}
+                onClick={() => onSelectAlert(rawAlert)}
+              >
+                {rowBody}
+              </button>
+            );
+          }
+
+          return (
+            <div key={budget.id} className="cf-budget-row">
+              {rowBody}
             </div>
           );
         })}
@@ -415,6 +514,7 @@ const CHECKPOINT_STATUS_LABELS: Readonly<Record<CheckpointStatus, string>> = {
   skipped: 'Inchangé (ignoré)',
   extracting: 'Extraction Gemini…',
   parsed: 'Analysé',
+  awaiting_account_approval: 'En attente de validation compte',
   committing: 'Enregistrement…',
   committed: 'Importé',
   failed: 'Échec',
@@ -437,6 +537,14 @@ export interface SyncDrivePanelProps {
   readonly aiBackfillStatus?: AiBackfillStatusSummary | null | undefined;
   readonly isAiLoading?: boolean | undefined;
   readonly revolutAccountCount?: number | undefined;
+  readonly accounts?: readonly Account[] | undefined;
+  readonly pendingApprovals?: readonly PendingAccountApproval[] | undefined;
+  readonly onResolvePendingAccountApproval?:
+    | ((
+        approvalId: string,
+        payload: ResolvePendingAccountApprovalBody,
+      ) => Promise<ResolvePendingApprovalActionResult>)
+    | undefined;
   readonly onTriggerDriveSync: () => void;
   readonly onFlushOutbox: () => void;
   readonly onTriggerAiBackfill?: (() => void) | undefined;
@@ -455,6 +563,9 @@ export const SyncDrivePanel = memo(function SyncDrivePanel({
   aiBackfillStatus = null,
   isAiLoading = false,
   revolutAccountCount = 0,
+  accounts = [],
+  pendingApprovals = [],
+  onResolvePendingAccountApproval,
   onTriggerDriveSync,
   onFlushOutbox,
   onTriggerAiBackfill,
@@ -551,6 +662,27 @@ export const SyncDrivePanel = memo(function SyncDrivePanel({
           >
             {syncMessage}
           </p>
+        ) : null}
+
+        {pendingApprovals.length > 0 && onResolvePendingAccountApproval !== undefined ? (
+          <div
+            style={{
+              paddingBlock: '14px',
+              borderBlockEnd: '1px solid var(--border-subtle)',
+              display: 'grid',
+              gap: '10px',
+            }}
+          >
+            <h3 style={{ fontSize: '0.95rem' }}>
+              Nouveaux comptes détectés en attente ({pendingApprovals.length})
+            </h3>
+            <PendingAccountApprovalsList
+              approvals={pendingApprovals}
+              accounts={accounts}
+              isOnline={isOnline}
+              onResolve={onResolvePendingAccountApproval}
+            />
+          </div>
         ) : null}
 
         <div style={{ display: 'flex', flexDirection: 'column' }}>

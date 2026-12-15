@@ -1,4 +1,15 @@
-import type { Account, GeminiKeyStatus, UpdateGeminiKeyBody } from '@clairflux/shared';
+import {
+  formatMoney,
+  type Account,
+  type AccountBalanceMergeMode,
+  type AccountId,
+  type GeminiKeyStatus,
+  type MergeAccountsBody,
+  type MergeAccountsResult,
+  type PendingAccountApproval,
+  type ResolvePendingAccountApprovalBody,
+  type UpdateGeminiKeyBody,
+} from '@clairflux/shared';
 import {
   memo,
   useEffect,
@@ -13,13 +24,18 @@ import {
 import type {
   ConsolidateRevolutActionResult,
   GeminiKeyActionResult,
+  MergeAccountsActionResult,
+  ResolvePendingApprovalActionResult,
   TestGeminiKeyActionResult,
 } from '../../offline/useOfflineStore';
+import { BANK_LABELS } from '../dashboard/types';
 import { isDialogBackdropClickOutside } from '../ledger/CategorySelectors';
+import { PendingAccountApprovalsList } from './PendingAccountApprovalsList';
 
 export interface SettingsDialogProps {
   readonly open: boolean;
   readonly accounts: readonly Account[];
+  readonly pendingApprovals?: readonly PendingAccountApproval[] | undefined;
   readonly isOnline: boolean;
   readonly onClose: () => void;
   readonly onGetGeminiKeyStatus: () => Promise<GeminiKeyActionResult>;
@@ -27,6 +43,15 @@ export interface SettingsDialogProps {
   readonly onResetGeminiKey: () => Promise<GeminiKeyActionResult>;
   readonly onTestGeminiKey: () => Promise<TestGeminiKeyActionResult>;
   readonly onConsolidateRevolut: () => Promise<ConsolidateRevolutActionResult>;
+  readonly onMergeAccounts?:
+    | ((payload: MergeAccountsBody) => Promise<MergeAccountsActionResult>)
+    | undefined;
+  readonly onResolvePendingAccountApproval?:
+    | ((
+        approvalId: string,
+        payload: ResolvePendingAccountApprovalBody,
+      ) => Promise<ResolvePendingApprovalActionResult>)
+    | undefined;
 }
 
 function formatSourceLabel(status: GeminiKeyStatus | null): string {
@@ -44,6 +69,7 @@ function formatSourceLabel(status: GeminiKeyStatus | null): string {
 export const SettingsDialog = memo(function SettingsDialog({
   open,
   accounts,
+  pendingApprovals = [],
   isOnline,
   onClose,
   onGetGeminiKeyStatus,
@@ -51,16 +77,20 @@ export const SettingsDialog = memo(function SettingsDialog({
   onResetGeminiKey,
   onTestGeminiKey,
   onConsolidateRevolut,
+  onMergeAccounts,
+  onResolvePendingAccountApproval,
 }: SettingsDialogProps): ReactElement {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const keyInputId = useId();
+  const mergeTargetSelectId = useId();
+  const mergeNicknameInputId = useId();
 
   const [keyStatus, setKeyStatus] = useState<GeminiKeyStatus | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState<string>('');
   const [showKey, setShowKey] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<
-    'loading' | 'testing' | 'saving' | 'resetting' | 'consolidating' | null
+    'loading' | 'testing' | 'saving' | 'resetting' | 'consolidating' | 'merging' | null
   >(null);
   const [geminiFeedback, setGeminiFeedback] = useState<{
     readonly ok: boolean;
@@ -70,11 +100,60 @@ export const SettingsDialog = memo(function SettingsDialog({
     readonly ok: boolean;
     readonly message: string;
   } | null>(null);
+  const [mergeTargetId, setMergeTargetId] = useState<string>('');
+  const [mergeSourceIds, setMergeSourceIds] = useState<readonly string[]>([]);
+  const [mergeBalanceMode, setMergeBalanceMode] =
+    useState<AccountBalanceMergeMode>('latest_statement');
+  const [mergeTargetNickname, setMergeTargetNickname] = useState<string>('');
+  const [mergePreview, setMergePreview] = useState<MergeAccountsResult | null>(null);
+  const [mergeFeedback, setMergeFeedback] = useState<{
+    readonly ok: boolean;
+    readonly message: string;
+  } | null>(null);
 
   const revolutAccounts = useMemo(
     () => accounts.filter((account) => account.bank === 'revolut'),
     [accounts],
   );
+
+  const activePendingApprovals = useMemo(
+    () => pendingApprovals.filter((item) => item.status === 'pending'),
+    [pendingApprovals],
+  );
+
+  const effectiveMergeTarget = useMemo<Account | null>(() => {
+    const chosen = accounts.find((acc) => acc.id === mergeTargetId);
+    if (chosen !== undefined) {
+      return chosen;
+    }
+    // Prefer an account from a bank+currency pair that has >= 2 accounts
+    const withSibling = accounts.find((candidate) =>
+      accounts.some(
+        (other) =>
+          other.id !== candidate.id &&
+          other.bank === candidate.bank &&
+          other.currency === candidate.currency,
+      ),
+    );
+    return withSibling ?? accounts[0] ?? null;
+  }, [accounts, mergeTargetId]);
+
+  const compatibleSourceAccounts = useMemo(() => {
+    if (effectiveMergeTarget === null) {
+      return [];
+    }
+    return accounts.filter(
+      (acc) =>
+        acc.id !== effectiveMergeTarget.id &&
+        acc.bank === effectiveMergeTarget.bank &&
+        acc.currency === effectiveMergeTarget.currency,
+    );
+  }, [accounts, effectiveMergeTarget]);
+
+  const activeMergeSourceIds = useMemo(() => {
+    const validIds = new Set<string>(compatibleSourceAccounts.map((acc) => acc.id));
+    return mergeSourceIds.filter((id) => validIds.has(id));
+  }, [compatibleSourceAccounts, mergeSourceIds]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -177,6 +256,50 @@ export const SettingsDialog = memo(function SettingsDialog({
     const outcome = await onConsolidateRevolut();
     setBusyAction(null);
     setRevolutFeedback({ ok: outcome.ok, message: outcome.message });
+  };
+
+  const handleToggleMergeSource = (sourceId: string): void => {
+    setMergePreview(null);
+    setMergeFeedback(null);
+    setMergeSourceIds((prev) =>
+      prev.includes(sourceId) ? prev.filter((id) => id !== sourceId) : [...prev, sourceId],
+    );
+  };
+
+  const handleRunMerge = async (dryRun: boolean): Promise<void> => {
+    if (
+      onMergeAccounts === undefined ||
+      effectiveMergeTarget === null ||
+      activeMergeSourceIds.length === 0
+    ) {
+      return;
+    }
+    setMergeFeedback(null);
+    if (dryRun) {
+      setMergePreview(null);
+    }
+    setBusyAction('merging');
+    const trimmedNickname = mergeTargetNickname.trim();
+    const outcome = await onMergeAccounts({
+      target_account_id: effectiveMergeTarget.id,
+      source_account_ids: activeMergeSourceIds as AccountId[],
+      balance_mode: mergeBalanceMode,
+      ...(trimmedNickname.length > 0 ? { target_nickname: trimmedNickname } : {}),
+      dry_run: dryRun,
+    });
+    setBusyAction(null);
+    if (!outcome.ok) {
+      setMergeFeedback({ ok: false, message: outcome.message });
+      return;
+    }
+    if (dryRun) {
+      setMergePreview(outcome.result);
+    } else {
+      setMergePreview(null);
+      setMergeSourceIds([]);
+      setMergeTargetNickname('');
+    }
+    setMergeFeedback({ ok: true, message: outcome.message });
   };
 
   const isBusy = busyAction !== null;
@@ -396,6 +519,263 @@ export const SettingsDialog = memo(function SettingsDialog({
             </button>
           </div>
         </section>
+
+        {activePendingApprovals.length > 0 && onResolvePendingAccountApproval !== undefined ? (
+          <section
+            aria-label="Comptes en attente de validation"
+            style={{
+              display: 'grid',
+              gap: '10px',
+              padding: '14px',
+              borderRadius: 'var(--radius-control)',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-canvas)',
+            }}
+          >
+            <div style={{ display: 'grid', gap: '4px' }}>
+              <h3 style={{ fontSize: '1rem' }}>
+                Nouveaux comptes détectés ({activePendingApprovals.length})
+              </h3>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+                Validez ou joignez ces comptes détectés dans vos relevés PDF avant leur création.
+              </p>
+            </div>
+            <PendingAccountApprovalsList
+              approvals={activePendingApprovals}
+              accounts={accounts}
+              isOnline={isOnline}
+              onResolve={onResolvePendingAccountApproval}
+            />
+          </section>
+        ) : null}
+
+        {onMergeAccounts !== undefined && accounts.length >= 2 ? (
+          <section
+            aria-label="Regrouper des comptes (même banque, même devise)"
+            style={{
+              display: 'grid',
+              gap: '12px',
+              padding: '14px',
+              borderRadius: 'var(--radius-control)',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-canvas)',
+            }}
+          >
+            <div style={{ display: 'grid', gap: '4px' }}>
+              <h3 style={{ fontSize: '1rem' }}>Regrouper des comptes (même banque, même devise)</h3>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
+                Fusionne plusieurs comptes d’une même banque et d’une même devise vers un compte
+                cible permanent, avec déduplication des opérations et mémorisation automatique des
+                alias PDF.
+              </p>
+            </div>
+
+            {!isOnline ? (
+              <p role="note" style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--warning)' }}>
+                Fusion indisponible hors-ligne — connexion requise.
+              </p>
+            ) : null}
+
+            <div className="cf-field-group">
+              <label htmlFor={mergeTargetSelectId} className="cf-field-label">
+                Compte cible conservé
+              </label>
+              <select
+                id={mergeTargetSelectId}
+                className="cf-field-input"
+                disabled={!isOnline || isBusy}
+                value={effectiveMergeTarget?.id ?? ''}
+                onChange={(event) => {
+                  setMergeTargetId(event.target.value);
+                  setMergeSourceIds([]);
+                  setMergePreview(null);
+                  setMergeFeedback(null);
+                }}
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {BANK_LABELS[acc.bank]} · {acc.nickname} ({acc.currency}) ·{' '}
+                    {formatMoney(acc.current_balance_cents, acc.currency)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="cf-field-group">
+              <label htmlFor={mergeNicknameInputId} className="cf-field-label">
+                Nouveau libellé du compte cible (optionnel)
+              </label>
+              <input
+                id={mergeNicknameInputId}
+                type="text"
+                className="cf-field-input"
+                maxLength={80}
+                placeholder={effectiveMergeTarget?.nickname ?? 'Conserver le libellé actuel'}
+                value={mergeTargetNickname}
+                disabled={!isOnline || isBusy}
+                onChange={(event) => setMergeTargetNickname(event.target.value)}
+              />
+            </div>
+
+            <fieldset
+              style={{
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-control)',
+                padding: '10px 12px',
+                display: 'grid',
+                gap: '6px',
+              }}
+            >
+              <legend style={{ fontSize: '0.8125rem', fontWeight: 600, paddingInline: '4px' }}>
+                Comptes sources à absorber
+              </legend>
+              {compatibleSourceAccounts.length === 0 ? (
+                <p role="note" style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
+                  Aucun autre compte compatible pour cette banque et cette devise.
+                </p>
+              ) : (
+                compatibleSourceAccounts.map((src) => {
+                  const checked = activeMergeSourceIds.includes(src.id);
+                  return (
+                    <label
+                      key={src.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        minBlockSize: '44px',
+                        cursor: !isOnline || isBusy ? 'not-allowed' : 'pointer',
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={!isOnline || isBusy}
+                          onChange={() => handleToggleMergeSource(src.id)}
+                        />
+                        <span>
+                          {src.nickname} ({src.external_ref_masked})
+                        </span>
+                      </span>
+                      <span className="tabular-amount" style={{ fontSize: '0.8125rem' }}>
+                        {formatMoney(src.current_balance_cents, src.currency)}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </fieldset>
+
+            <fieldset
+              style={{
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-control)',
+                padding: '10px 12px',
+                display: 'grid',
+                gap: '6px',
+              }}
+            >
+              <legend style={{ fontSize: '0.8125rem', fontWeight: 600, paddingInline: '4px' }}>
+                Calcul du solde final
+              </legend>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', minBlockSize: '44px' }}>
+                <input
+                  type="radio"
+                  name="cf-merge-balance-mode"
+                  value="latest_statement"
+                  checked={mergeBalanceMode === 'latest_statement'}
+                  disabled={!isOnline || isBusy}
+                  onChange={() => {
+                    setMergeBalanceMode('latest_statement');
+                    setMergePreview(null);
+                  }}
+                />
+                <span>Solde du relevé le plus récent (défaut — recommandé pour doublons)</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', minBlockSize: '44px' }}>
+                <input
+                  type="radio"
+                  name="cf-merge-balance-mode"
+                  value="sum_balances"
+                  checked={mergeBalanceMode === 'sum_balances'}
+                  disabled={!isOnline || isBusy}
+                  onChange={() => {
+                    setMergeBalanceMode('sum_balances');
+                    setMergePreview(null);
+                  }}
+                />
+                <span>Additionner les soldes (si deux vrais sous-comptes séparés)</span>
+              </label>
+            </fieldset>
+
+            {mergePreview !== null ? (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 'var(--radius-control)',
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--bg-surface)',
+                  fontSize: '0.8125rem',
+                  display: 'grid',
+                  gap: '4px',
+                }}
+              >
+                <strong>Aperçu avant confirmation :</strong>
+                <span className="tabular-amount">
+                  • Comptes absorbés : {mergePreview.merged_accounts_count} · Alias créés :{' '}
+                  {mergePreview.created_aliases_count}
+                </span>
+                <span className="tabular-amount">
+                  • Opérations conservées : {mergePreview.reassigned_transactions_count} · Doublons
+                  supprimés : {mergePreview.deduplicated_transactions_count}
+                </span>
+                <span className="tabular-amount">
+                  • Solde cible résultant :{' '}
+                  {formatMoney(
+                    mergePreview.target_account.current_balance_cents,
+                    mergePreview.target_account.currency,
+                  )}
+                </span>
+              </div>
+            ) : null}
+
+            {mergeFeedback ? (
+              <p
+                role={mergeFeedback.ok ? 'status' : 'alert'}
+                style={{
+                  fontSize: '0.8125rem',
+                  fontWeight: 600,
+                  color: mergeFeedback.ok ? 'var(--accent)' : 'var(--danger)',
+                }}
+              >
+                {mergeFeedback.message}
+              </p>
+            ) : null}
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: '8px' }}>
+              <button
+                type="button"
+                className="cf-btn"
+                disabled={!isOnline || isBusy || activeMergeSourceIds.length === 0}
+                onClick={() => void handleRunMerge(true)}
+              >
+                {busyAction === 'merging' ? 'Calcul…' : 'Prévisualiser la fusion'}
+              </button>
+              <button
+                type="button"
+                className="cf-btn cf-btn-primary"
+                disabled={
+                  !isOnline || isBusy || mergePreview === null || activeMergeSourceIds.length === 0
+                }
+                onClick={() => void handleRunMerge(false)}
+              >
+                Confirmer la fusion
+              </button>
+            </div>
+          </section>
+        ) : null}
       </div>
     </dialog>
   );

@@ -8,7 +8,12 @@ import '@fontsource/jetbrains-mono/500.css';
 import '@fontsource/jetbrains-mono/600.css';
 import {
   CLAIRFLUX_BUILD_VERSION,
+  DEFAULT_FRENCH_CATEGORY_PACK,
+  buildBudgetAlertsForMonth,
+  computeBudgetPlanForMonth,
   type AccountId,
+  type BudgetAlertEntry,
+  type MergeAccountsBody,
   type TransactionId,
 } from '@clairflux/shared';
 import {
@@ -57,7 +62,12 @@ import {
   type TimeRangeFilter,
   type TransactionsSubTab,
 } from './features/dashboard/types';
-import { useOfflineStore } from './offline/useOfflineStore';
+import {
+  resolveCategorySubtreeNames,
+  type BudgetCrossNavigationRequest,
+} from './features/budget/BudgetSection';
+import type { LedgerCrossNavigationFilter } from './features/ledger/TransactionsSection';
+import { useOfflineStore, type MergeAccountsActionResult } from './offline/useOfflineStore';
 
 const DashboardCharts = lazy(() => import('./features/dashboard/DashboardCharts'));
 const OverviewAnalyticsPanel = lazy(
@@ -194,6 +204,7 @@ function ClairFluxApp(): ReactElement {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hasOpenedSettings, setHasOpenedSettings] = useState(false);
   const [rulePrefillPattern, setRulePrefillPattern] = useState('');
+  const [crossNavFilter, setCrossNavFilter] = useState<LedgerCrossNavigationFilter | null>(null);
   const [excludedAccountIds, setExcludedAccountIds] = useState<ReadonlySet<string>>(
     readInitialExcludedAccountIds,
   );
@@ -244,6 +255,26 @@ function ClairFluxApp(): ReactElement {
       });
     },
     [],
+  );
+
+  const handleMergeAccounts = useCallback(
+    async (payload: MergeAccountsBody): Promise<MergeAccountsActionResult> => {
+      const outcome = await store.mergeAccounts(payload);
+      if (outcome.ok && !payload.dry_run) {
+        const mergedSet = new Set<string>(payload.source_account_ids);
+        setExcludedAccountIds((prev) => {
+          const next = new Set([...prev].filter((id) => !mergedSet.has(id)));
+          return next;
+        });
+      }
+      return outcome;
+    },
+    [store],
+  );
+
+  const pendingApprovals = useMemo(
+    () => (dataset.pendingAccountApprovals ?? []).filter((item) => item.status === 'pending'),
+    [dataset.pendingAccountApprovals],
   );
 
   const revolutAccountCount = useMemo(
@@ -346,6 +377,94 @@ function ClairFluxApp(): ReactElement {
       );
     },
     [prefersReducedMotion],
+  );
+
+  const overviewBudgetAlertsSummary = useMemo(() => {
+    const now = new Date();
+    const currentYm = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+    const lastDay = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0),
+    ).getUTCDate();
+    const monthStart = `${currentYm}-01`;
+    const monthEnd = `${currentYm}-${String(lastDay).padStart(2, '0')}`;
+    const categories =
+      dataset.categories !== undefined && dataset.categories.length > 0
+        ? dataset.categories
+        : DEFAULT_FRENCH_CATEGORY_PACK;
+    const scope =
+      currencyMode === 'usd_only'
+        ? 'usd_only'
+        : bankFilter === 'boursobank'
+          ? 'bank:boursobank'
+          : bankFilter === 'revolut'
+            ? 'bank:revolut'
+            : 'all_eur';
+    const monthPlan = computeBudgetPlanForMonth({
+      month: currentYm,
+      scope,
+      categories,
+      configs: dataset.budgetConfigs ?? [],
+      overrides: dataset.budgetMonthlyOverrides ?? [],
+      transactions: overviewTransactions,
+      accounts: overviewAccounts,
+    });
+    const built = buildBudgetAlertsForMonth({ monthPlan, referenceDate: now });
+    return {
+      monthLabel: currentYm,
+      monthStart,
+      monthEnd,
+      hasConfiguredBudgets: monthPlan.items.length > 0,
+      monthProgressPercent: built.month_progress_percent,
+      alerts: built.alerts,
+      categories,
+    };
+  }, [
+    bankFilter,
+    currencyMode,
+    dataset.budgetConfigs,
+    dataset.budgetMonthlyOverrides,
+    dataset.categories,
+    overviewAccounts,
+    overviewTransactions,
+  ]);
+
+  const handleNavigateToTransactions = useCallback(
+    (request: BudgetCrossNavigationRequest): void => {
+      setCrossNavFilter({
+        label: request.categoryName,
+        categoryNames: request.categoryNames,
+        dateFrom: request.dateFrom,
+        dateTo: request.dateTo,
+        sourceTab: request.sourceTab,
+      });
+      setActiveSubTab('operations');
+      handleSelectTab({ kind: 'transactions' });
+    },
+    [handleSelectTab],
+  );
+
+  const handleSelectOverviewAlert = useCallback(
+    (alert: BudgetAlertEntry): void => {
+      const categoryNames = resolveCategorySubtreeNames(
+        alert.category_id,
+        alert.category_name,
+        overviewBudgetAlertsSummary.categories,
+      );
+      handleNavigateToTransactions({
+        categoryId: alert.category_id,
+        categoryName: alert.category_name,
+        categoryNames,
+        dateFrom: overviewBudgetAlertsSummary.monthStart,
+        dateTo: overviewBudgetAlertsSummary.monthEnd,
+        sourceTab: 'overview',
+      });
+    },
+    [
+      handleNavigateToTransactions,
+      overviewBudgetAlertsSummary.categories,
+      overviewBudgetAlertsSummary.monthEnd,
+      overviewBudgetAlertsSummary.monthStart,
+    ],
   );
 
   const handleSelectTransaction = useCallback((transactionId: TransactionId): void => {
@@ -488,7 +607,15 @@ function ClairFluxApp(): ReactElement {
                 onGenerateAiMonthlyBrief={store.generateAiMonthlyBrief}
               />
             </Suspense>
-            <BudgetAlertsPanel budgets={dataset.budgets} />
+            <BudgetAlertsPanel
+              budgets={dataset.budgets}
+              realAlerts={overviewBudgetAlertsSummary.alerts}
+              monthLabel={overviewBudgetAlertsSummary.monthLabel}
+              hasConfiguredBudgets={overviewBudgetAlertsSummary.hasConfiguredBudgets}
+              monthProgressPercent={overviewBudgetAlertsSummary.monthProgressPercent}
+              onOpenBudget={() => handleSelectTab({ kind: 'budget' })}
+              onSelectAlert={handleSelectOverviewAlert}
+            />
           </>
         );
       case 'budget':
@@ -500,6 +627,7 @@ function ClairFluxApp(): ReactElement {
               categories={dataset.categories}
               budgetConfigs={dataset.budgetConfigs}
               budgetMonthlyOverrides={dataset.budgetMonthlyOverrides}
+              budgetSettings={dataset.budgetSettings}
               recurringSeries={dataset.recurringSeries}
               bankFilter={bankFilter}
               currencyMode={currencyMode}
@@ -511,6 +639,8 @@ function ClairFluxApp(): ReactElement {
               onApplyBudgetBatch={store.applyBudgetConfigsBatch}
               onDeleteBudgetConfig={store.deleteBudgetConfig}
               onUpsertBudgetOverride={store.upsertBudgetOverride}
+              onUpdateBudgetSettings={store.updateBudgetSettings}
+              onNavigateToTransactions={handleNavigateToTransactions}
               onCreateRecurringSeries={store.createRecurringSeries}
               onUpdateRecurringSeries={store.updateRecurringSeries}
               onDeleteRecurringSeries={store.deleteRecurringSeries}
@@ -539,6 +669,12 @@ function ClairFluxApp(): ReactElement {
               currencyMode={currencyMode}
               bankFilter={bankFilter}
               dateBounds={dateBounds}
+              crossNavFilter={crossNavFilter}
+              onClearCrossNavFilter={() => setCrossNavFilter(null)}
+              onReturnFromCrossNav={(sourceTab) => {
+                setCrossNavFilter(null);
+                handleSelectTab({ kind: sourceTab });
+              }}
               isOnline={isOnline}
               rulePrefillPattern={rulePrefillPattern}
               onSelectTransaction={handleSelectTransaction}
@@ -572,6 +708,9 @@ function ClairFluxApp(): ReactElement {
             aiBackfillStatus={aiBackfillStatus}
             isAiLoading={isAiLoading}
             revolutAccountCount={revolutAccountCount}
+            accounts={dataset.accounts}
+            pendingApprovals={pendingApprovals}
+            onResolvePendingAccountApproval={store.resolvePendingAccountApproval}
             onTriggerDriveSync={handleTriggerDriveSync}
             onFlushOutbox={handleFlushOutbox}
             onTriggerAiBackfill={() => void triggerAiBackfill()}
@@ -633,6 +772,39 @@ function ClairFluxApp(): ReactElement {
           onFlushOutbox={handleFlushOutbox}
         />
 
+        {pendingApprovals.length > 0 ? (
+          <section
+            aria-label="Validation de nouveaux comptes requise"
+            className="cf-surface"
+            style={{
+              padding: '12px 16px',
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              borderColor: 'var(--warning)',
+            }}
+          >
+            <p style={{ fontSize: '0.875rem', fontWeight: 600 }}>
+              {pendingApprovals.length} nouveau(x) compte(s) bancaire(s) détecté(s) dans vos
+              relevés PDF en attente de validation.
+            </p>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              <button
+                type="button"
+                className="cf-btn cf-btn-primary"
+                onClick={() => handleSelectTab({ kind: 'sync' })}
+              >
+                Valider dans Synchro
+              </button>
+              <button type="button" className="cf-btn" onClick={handleOpenSettings}>
+                Ouvrir Paramètres
+              </button>
+            </div>
+          </section>
+        ) : null}
+
         {showGlobalFilterBar ? (
           <GlobalFilterBar
             bankFilter={bankFilter}
@@ -693,6 +865,7 @@ function ClairFluxApp(): ReactElement {
           <SettingsDialog
             open={settingsOpen}
             accounts={dataset.accounts}
+            pendingApprovals={pendingApprovals}
             isOnline={isOnline}
             onClose={() => setSettingsOpen(false)}
             onGetGeminiKeyStatus={store.getGeminiKeyStatus}
@@ -700,6 +873,8 @@ function ClairFluxApp(): ReactElement {
             onResetGeminiKey={store.resetGeminiKey}
             onTestGeminiKey={store.testGeminiKey}
             onConsolidateRevolut={store.consolidateRevolutAccounts}
+            onMergeAccounts={handleMergeAccounts}
+            onResolvePendingAccountApproval={store.resolvePendingAccountApproval}
           />
         </Suspense>
       ) : null}
