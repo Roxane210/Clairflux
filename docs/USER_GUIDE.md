@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.2.0`)
+# Mode d'emploi ClairFlux (`v1.3.1`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -51,6 +51,7 @@ En haut de **Synthèse** (et de **Transactions**), le bandeau de filtres vous pe
   - **USD seul** : isole uniquement vos montants en dollars américains sans conversion.
 - **Période** : *1 semaine*, *1 mois* (par défaut), *3 mois*, *6 mois*, *1 an*, *Tout* ou *Personnalisé* (dates **Du** et **Au**).
   - *Astuce* : sur les périodes courtes (`<= 45 jours`), les graphiques passent automatiquement à un affichage **jour par jour** ; au-delà, ils affichent une vue **mois par mois**.
+- **Comptes inclus dans la synthèse (onglet Synthèse)** : cochez ou décochez individuellement chaque compte (par exemple un seul de vos deux comptes BoursoBank, ou les deux ensemble) grâce aux cases à cocher dédiées (avec boutons **Tout cocher** et **Tout décocher**). Votre sélection est mémorisée automatiquement sur l'appareil.
 
 ### Lire les 4 indicateurs clés
 - **Solde consolidé** : solde total actuel des comptes correspondant au périmètre sélectionné.
@@ -246,9 +247,10 @@ Concrètement :
 > **En ligne uniquement** : le lancement et l'annulation du rattrapage IA nécessitent une connexion Internet active (les boutons sont verrouillés hors-ligne).
 
 1. Ouvrez l'onglet **Synchro Drive** (ou **Synchro**).
-2. Dans l'encart dédié au **rattrapage IA des opérations sans règle**, cliquez sur le bouton de lancement manuel.
+2. Dans l'encart dédié au **rattrapage IA des opérations sans règle**, cliquez sur le bouton de lancement manuel. ClairFlux utilise le modèle de décision `gemini-decision-1` (avec repli automatique si indisponible), aussi bien lors de ce rattrapage manuel qu'à la suite de chaque synchronisation de relevés PDF.
 3. ClairFlux analyse les opérations restantes par lots de 50 avec une **barre de progression en direct** indiquant combien d'opérations ont été classées automatiquement et combien attendent votre avis.
 4. À tout moment, vous pouvez cliquer sur **Annuler** : le lot en cours se termine proprement et tout le travail déjà validé reste sauvegardé (vous pourrez reprendre plus tard sans recommencer de zéro).
+5. **Changer ou tester la clé API Gemini** : en cas d'erreur d'authentification (`clé invalide` / `HTTP 401`), cliquez sur **Paramètres** en haut de l'écran (ou **Clé API Gemini** dans **Synchro**). Vous pouvez y **tester la clé active**, coller une nouvelle clé Google AI Studio (vérifiée et enregistrée chiffrée sur le serveur) ou revenir à la configuration serveur par défaut, sans redémarrer les conteneurs.
 
 ### Lire et traiter la Boîte de révision IA (`Transactions > À réviser (IA)`)
 - **Confiance élevée (`>= 85 %`)** : l'IA classe directement l'opération dans votre grand livre (avec une explication synthétique locale du type `Catégorie probable : Courses (94 %).`, toujours modifiable ensuite).
@@ -288,6 +290,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
    - **Protection anti-doublon MD5** : si vous re-déposez par erreur une copie d'un PDF déjà importé (même banque + même empreinte MD5, quel que soit le nom ou l'identifiant du fichier), ClairFlux bloque toute ré-extraction Gemini, le comptabilise en fichier inchangé et le range dans `Archives` (avec suffixe discret `_copie_<empreinte>.pdf` si un fichier de même nom s'y trouve déjà). **Aucun fichier n'est jamais supprimé ni mis à la corbeille.**
    - **Rattrapage automatique & rôle Éditeur** : si le compte de service Google Drive n'a pas encore le rôle **Éditeur** sur les 2 dossiers, vos opérations restent bien enregistrées en base et l'onglet **Synchro** affiche un avertissement clair (*Importé en base, mais archivage Drive impossible : vérifiez le droit Éditeur sur Google Drive*). Dès le passage au rôle **Éditeur**, la synchronisation suivante rattrape automatiquement le rangement dans `Archives` sans rappeler Gemini.
 4. Dans l'onglet **Synchro**, vous voyez l'état exact de chaque fichier (*Importé · Archivé sur Drive*, *Importé · Archivage Drive en échec*, inchangé ou erreur détaillée à corriger).
+5. **Regrouper des comptes Revolut en doublon** : si d'anciens relevés ont créé plusieurs comptes Revolut redondants, ouvrez **Paramètres** puis cliquez sur **Fusionner les comptes Revolut en doublon** pour les réunir automatiquement par type et devise tout en conservant vos opérations, notes, règles et soldes de référence (sans toucher à BoursoBank).
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.

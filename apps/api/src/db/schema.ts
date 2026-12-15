@@ -873,6 +873,22 @@ export const accountBalanceAnchors = pgTable(
   ],
 );
 
+export const appSecrets = pgTable(
+  'app_secrets',
+  {
+    key: varchar('key', { length: 64 }).primaryKey(),
+    encryptedValue: text('encrypted_value').notNull(),
+    maskedHint: varchar('masked_hint', { length: 32 }).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    check('chk_app_secrets_key_non_empty', sql`char_length(trim(key)) > 0`),
+    check('chk_app_secrets_value_non_empty', sql`char_length(trim(encrypted_value)) > 0`),
+  ],
+);
+
 // ============================================================================
 // Drizzle Relations
 // ============================================================================
@@ -1102,6 +1118,9 @@ export type NewAiMonthlyBriefRow = typeof aiMonthlyBriefs.$inferInsert;
 export type AccountBalanceAnchorRow = typeof accountBalanceAnchors.$inferSelect;
 export type NewAccountBalanceAnchorRow = typeof accountBalanceAnchors.$inferInsert;
 
+export type AppSecretRow = typeof appSecrets.$inferSelect;
+export type NewAppSecretRow = typeof appSecrets.$inferInsert;
+
 export const schema = {
   syncRevisionSeq,
   bankEnum,
@@ -1140,6 +1159,7 @@ export const schema = {
   recurringSeries,
   aiMonthlyBriefs,
   accountBalanceAnchors,
+  appSecrets,
   accountsRelations,
   accountBalanceAnchorsRelations,
   driveSyncRunsRelations,

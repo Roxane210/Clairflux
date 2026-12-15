@@ -6,7 +6,11 @@ import '@fontsource/dm-sans/600.css';
 import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/500.css';
 import '@fontsource/jetbrains-mono/600.css';
-import { CLAIRFLUX_BUILD_VERSION, type TransactionId } from '@clairflux/shared';
+import {
+  CLAIRFLUX_BUILD_VERSION,
+  type AccountId,
+  type TransactionId,
+} from '@clairflux/shared';
 import {
   lazy,
   StrictMode,
@@ -62,6 +66,32 @@ const OverviewAnalyticsPanel = lazy(
 const BudgetSection = lazy(() => import('./features/budget/BudgetSection'));
 const TransactionsSection = lazy(() => import('./features/ledger/TransactionsSection'));
 const BottomSheetNoteDialog = lazy(() => import('./features/ledger/BottomSheetNoteDialog'));
+const SettingsDialog = lazy(() =>
+  import('./features/settings/SettingsDialog').then((module) => ({
+    default: module.SettingsDialog,
+  })),
+);
+
+const EXCLUDED_ACCOUNTS_STORAGE_KEY = 'clairflux_overview_excluded_accounts_v1' as const;
+
+function readInitialExcludedAccountIds(): ReadonlySet<string> {
+  if (typeof window === 'undefined') {
+    return new Set();
+  }
+  try {
+    const raw = window.localStorage.getItem(EXCLUDED_ACCOUNTS_STORAGE_KEY);
+    if (raw === null) {
+      return new Set();
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return new Set();
+    }
+    return new Set(parsed.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return new Set();
+  }
+}
 
 const HEADING_BY_TAB: Readonly<Record<AppTab['kind'], string>> = {
   overview: 'overview-heading',
@@ -161,7 +191,96 @@ function ClairFluxApp(): ReactElement {
   const [timeRange, setTimeRange] = useState<TimeRangeFilter>(DEFAULT_TIME_RANGE);
   const [selectedTxId, setSelectedTxId] = useState<TransactionId | null>(null);
   const [hasOpenedDialog, setHasOpenedDialog] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hasOpenedSettings, setHasOpenedSettings] = useState(false);
   const [rulePrefillPattern, setRulePrefillPattern] = useState('');
+  const [excludedAccountIds, setExcludedAccountIds] = useState<ReadonlySet<string>>(
+    readInitialExcludedAccountIds,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    try {
+      window.localStorage.setItem(
+        EXCLUDED_ACCOUNTS_STORAGE_KEY,
+        JSON.stringify([...excludedAccountIds]),
+      );
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [excludedAccountIds]);
+
+  const handleOpenSettings = useCallback((): void => {
+    setHasOpenedSettings(true);
+    setSettingsOpen(true);
+  }, []);
+
+  const handleToggleAccountId = useCallback((accountId: AccountId): void => {
+    setExcludedAccountIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(accountId)) {
+        next.delete(accountId);
+      } else {
+        next.add(accountId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSetVisibleAccountsChecked = useCallback(
+    (accountIds: readonly AccountId[], checked: boolean): void => {
+      setExcludedAccountIds((prev) => {
+        const next = new Set(prev);
+        for (const id of accountIds) {
+          if (checked) {
+            next.delete(id);
+          } else {
+            next.add(id);
+          }
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const revolutAccountCount = useMemo(
+    () => dataset.accounts.filter((account) => account.bank === 'revolut').length,
+    [dataset.accounts],
+  );
+
+  const overviewAccounts = useMemo(
+    () => dataset.accounts.filter((account) => !excludedAccountIds.has(account.id)),
+    [dataset.accounts, excludedAccountIds],
+  );
+
+  const overviewAccountIdSet = useMemo<ReadonlySet<string>>(
+    () => new Set<string>(overviewAccounts.map((account) => account.id)),
+    [overviewAccounts],
+  );
+
+  const overviewTransactions = useMemo(
+    () => dataset.transactions.filter((tx) => overviewAccountIdSet.has(tx.account_id)),
+    [dataset.transactions, overviewAccountIdSet],
+  );
+
+  const overviewBalanceAnchors = useMemo(
+    () =>
+      (dataset.balanceAnchors ?? []).filter((anchor) =>
+        overviewAccountIdSet.has(anchor.account_id),
+      ),
+    [dataset.balanceAnchors, overviewAccountIdSet],
+  );
+
+  const overviewRecurringSeries = useMemo(
+    () =>
+      (dataset.recurringSeries ?? []).filter(
+        (series) => series.account_id === null || overviewAccountIdSet.has(series.account_id),
+      ),
+    [dataset.recurringSeries, overviewAccountIdSet],
+  );
 
   const dateBounds = useMemo(
     () => resolveDateBounds(timeRange, dataset.transactions),
@@ -172,19 +291,19 @@ function ClairFluxApp(): ReactElement {
     () =>
       activeTab.kind === 'overview'
         ? computeKpiMetrics(
-            dataset.accounts,
-            dataset.transactions,
+            overviewAccounts,
+            overviewTransactions,
             bankFilter,
             currencyMode,
             dateBounds,
-            dataset.balanceAnchors,
+            overviewBalanceAnchors,
           )
         : null,
     [
       activeTab.kind,
-      dataset.accounts,
-      dataset.transactions,
-      dataset.balanceAnchors,
+      overviewAccounts,
+      overviewTransactions,
+      overviewBalanceAnchors,
       bankFilter,
       currencyMode,
       dateBounds,
@@ -334,9 +453,12 @@ function ClairFluxApp(): ReactElement {
             {kpiMetrics ? <KpiSummaryCard {...kpiMetrics} periodLabel={dateBounds.label} /> : null}
             <Suspense fallback={<ChartsSkeleton />}>
               <DashboardCharts
-                accounts={dataset.accounts}
-                transactions={dataset.transactions}
-                balanceAnchors={dataset.balanceAnchors}
+                accounts={overviewAccounts}
+                dialogAccounts={dataset.accounts}
+                dialogTransactions={dataset.transactions}
+                dialogBalanceAnchors={dataset.balanceAnchors}
+                transactions={overviewTransactions}
+                balanceAnchors={overviewBalanceAnchors}
                 bankFilter={bankFilter}
                 currencyMode={currencyMode}
                 comparisonMode={comparisonMode}
@@ -350,10 +472,10 @@ function ClairFluxApp(): ReactElement {
             </Suspense>
             <Suspense fallback={<ChartsSkeleton />}>
               <OverviewAnalyticsPanel
-                accounts={dataset.accounts}
-                transactions={dataset.transactions}
+                accounts={overviewAccounts}
+                transactions={overviewTransactions}
                 categories={dataset.categories}
-                recurringSeries={dataset.recurringSeries}
+                recurringSeries={overviewRecurringSeries}
                 latestAiBrief={dataset.latestAiBrief}
                 bankFilter={bankFilter}
                 currencyMode={currencyMode}
@@ -449,11 +571,13 @@ function ClairFluxApp(): ReactElement {
             syncMessage={syncMessage}
             aiBackfillStatus={aiBackfillStatus}
             isAiLoading={isAiLoading}
+            revolutAccountCount={revolutAccountCount}
             onTriggerDriveSync={handleTriggerDriveSync}
             onFlushOutbox={handleFlushOutbox}
             onTriggerAiBackfill={() => void triggerAiBackfill()}
             onCancelAiBackfill={() => void cancelAiBackfill()}
             onOpenAiReviewQueue={handleOpenAiReviewQueue}
+            onOpenSettings={handleOpenSettings}
             onUnauthorized={handleUnauthorized}
           />
         );
@@ -480,6 +604,11 @@ function ClairFluxApp(): ReactElement {
             </p>
           </div>
           <div className="cf-header-actions">
+            {authState.kind === 'authenticated' ? (
+              <button type="button" className="cf-btn" onClick={handleOpenSettings}>
+                Paramètres
+              </button>
+            ) : null}
             {authState.kind === 'authenticated' && isOnline ? (
               <button type="button" className="cf-btn" onClick={() => void handleLogout()}>
                 Déconnexion
@@ -511,6 +640,10 @@ function ClairFluxApp(): ReactElement {
             timeRange={timeRange}
             dateBounds={dateBounds}
             showTimeRange={activeTab.kind !== 'budget'}
+            accounts={activeTab.kind === 'overview' ? dataset.accounts : undefined}
+            excludedAccountIds={excludedAccountIds}
+            onToggleAccountId={handleToggleAccountId}
+            onSetVisibleAccountsChecked={handleSetVisibleAccountsChecked}
             isOnline={isOnline}
             isSyncingDrive={isSyncingDrive}
             onChangeBankFilter={setBankFilter}
@@ -552,6 +685,21 @@ function ClairFluxApp(): ReactElement {
             onSaveQuickNote={store.saveQuickNote}
             onUpdateCategory={store.updateManualCategory}
             onCreateRuleFromLabel={handleCreateRuleFromLabel}
+          />
+        </Suspense>
+      ) : null}
+      {hasOpenedSettings ? (
+        <Suspense fallback={null}>
+          <SettingsDialog
+            open={settingsOpen}
+            accounts={dataset.accounts}
+            isOnline={isOnline}
+            onClose={() => setSettingsOpen(false)}
+            onGetGeminiKeyStatus={store.getGeminiKeyStatus}
+            onUpdateGeminiKey={store.updateGeminiKey}
+            onResetGeminiKey={store.resetGeminiKey}
+            onTestGeminiKey={store.testGeminiKey}
+            onConsolidateRevolut={store.consolidateRevolutAccounts}
           />
         </Suspense>
       ) : null}

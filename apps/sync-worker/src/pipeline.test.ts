@@ -39,6 +39,7 @@ import {
   NeonCheckpointStore,
   PipelineStepError,
   WorkerEnvValidationError,
+  canonicalizeRevolutAccount,
   computeDedupHash,
   convertAmountCents,
   createEcbReferenceFxFetcher,
@@ -2617,5 +2618,182 @@ describe('Drive Archives, anti-homonym renaming & MD5 copy blocking', () => {
     expect(store.driveFilesById.get(recordId)?.archiveStatus).toBe('archived');
     expect(store.driveFilesById.get(recordId)?.archiveErrorMessage).toBeNull();
     expect(store.driveFilesById.get(recordId)?.archivedAt).not.toBeNull();
+  });
+});
+
+describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes clé Gemini', () => {
+  it('canonicalizeRevolutAccount unifie les variantes de comptes Revolut courants, Pockets, Invest et Cassiopée', () => {
+    expect(
+      canonicalizeRevolutAccount({
+        detectedName: 'Relevé EUR',
+        accountType: 'courant',
+        currency: 'EUR',
+        rawRef: 'FR761234',
+      }),
+    ).toEqual({
+      externalRefMasked: 'REVOLUT-COURANT-EUR',
+      accountType: 'courant',
+      detectedName: 'Compte Courant Revolut EUR',
+    });
+
+    expect(
+      canonicalizeRevolutAccount({
+        detectedName: 'Compte (monnaie électronique)',
+        accountType: 'multi_devises',
+        currency: 'EUR',
+        rawRef: 'LT123456',
+      }).externalRefMasked,
+    ).toBe('REVOLUT-COURANT-EUR');
+
+    expect(
+      canonicalizeRevolutAccount({
+        detectedName: 'Compte (dépôt à la demande) USD',
+        accountType: 'autre',
+        currency: 'USD',
+        rawRef: 'US-001',
+      }),
+    ).toEqual({
+      externalRefMasked: 'REVOLUT-COURANT-USD',
+      accountType: 'courant',
+      detectedName: 'Compte Courant Revolut USD',
+    });
+
+    expect(
+      canonicalizeRevolutAccount({
+        detectedName: 'Pocket Vacances',
+        accountType: 'courant',
+        currency: 'EUR',
+        rawRef: 'POCKET-1',
+      }),
+    ).toEqual({
+      externalRefMasked: 'REVOLUT-POCKETS-EUR',
+      accountType: 'coffre',
+      detectedName: 'Pockets Revolut EUR',
+    });
+
+    expect(
+      canonicalizeRevolutAccount({
+        detectedName: 'Investissement USD',
+        accountType: 'multi_devises',
+        currency: 'USD',
+        rawRef: 'INV-99',
+      }),
+    ).toEqual({
+      externalRefMasked: 'REVOLUT-INVEST-USD',
+      accountType: 'autre',
+      detectedName: 'Investissement Revolut USD',
+    });
+
+    expect(
+      canonicalizeRevolutAccount({
+        detectedName: 'Compte appartenant à Cassiopée',
+        accountType: 'courant',
+        currency: 'EUR',
+        rawRef: 'CASS-1',
+      }),
+    ).toEqual({
+      externalRefMasked: 'REVOLUT-JUNIOR-CASSIOPEE-EUR',
+      accountType: 'courant',
+      detectedName: 'Compte Cassiopee Revolut EUR',
+    });
+  });
+
+  it('propage targetCategoryId et targetSubcategoryId lors de evaluateCategorizationRules', () => {
+    const matched = evaluateCategorizationRules({
+      rules: [
+        {
+          id: '44444444-4444-4444-8444-444444444444',
+          priority: 10,
+          bankFilter: 'revolut',
+          accountIdFilter: null,
+          accountTypeFilter: null,
+          matchMode: 'contains',
+          pattern: 'CARREFOUR',
+          targetCategory: 'Courses & Supermarché',
+          targetCategoryId: 'c1000000-0000-4000-8000-000000000040',
+          targetSubcategoryId: 'c1000000-0000-4000-8000-000000000041',
+          markAsInternalTransfer: false,
+        },
+      ],
+      bank: 'revolut',
+      accountId: '11111111-1111-4111-8111-111111111111',
+      accountType: 'courant',
+      rawLabel: 'CB CARREFOUR CITY PARIS',
+      cleanLabel: 'Carrefour City',
+    });
+
+    expect(matched).toEqual({
+      category: 'Courses & Supermarché',
+      targetCategoryId: 'c1000000-0000-4000-8000-000000000040',
+      targetSubcategoryId: 'c1000000-0000-4000-8000-000000000041',
+      matchedRuleId: '44444444-4444-4444-8444-444444444444',
+      isInternalTransfer: false,
+    });
+  });
+
+  it('sécurise et exécute POST /internal/settings/gemini-key/test et /reload dans le worker', async () => {
+    const token = 'worker-internal-secret-token-minimum-32-chars';
+    const reloadSpy = vi.fn();
+    const testGeminiKeySpy = vi.fn(async (candidate?: string) =>
+      candidate === 'bad-key-value-12345'
+        ? { ok: false, statusCode: 401, message: 'Clé rejetée par Gemini' }
+        : { ok: true, statusCode: 200, message: 'Clé valide' },
+    );
+
+    const app = createWorkerApp({
+      internalWorkerToken: token,
+      getActiveRunId: () => null,
+      triggerSync: async () => ({
+        ok: true as const,
+        runId: randomUUID(),
+        acceptedAt: '2026-12-15T12:00:00.000Z',
+      }),
+      testGeminiKey: testGeminiKeySpy,
+      reloadGeminiKey: reloadSpy,
+    });
+
+    const unauthorized = await app.request('/internal/settings/gemini-key/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(unauthorized.status).toBe(401);
+
+    const authHeaders = {
+      'X-Internal-Worker-Token': token,
+      'Content-Type': 'application/json',
+    };
+
+    const invalidTest = await app.request('/internal/settings/gemini-key/test', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ api_key: 'bad-key-value-12345' }),
+    });
+    expect(invalidTest.status).toBe(200);
+    expect(await invalidTest.json()).toEqual({
+      ok: false,
+      status_code: 401,
+      message: 'Clé rejetée par Gemini',
+    });
+
+    const validTest = await app.request('/internal/settings/gemini-key/test', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ api_key: 'valid-key-value-12345' }),
+    });
+    expect(validTest.status).toBe(200);
+    expect(await validTest.json()).toEqual({
+      ok: true,
+      status_code: 200,
+      message: 'Clé valide',
+    });
+
+    const reloadRes = await app.request('/internal/settings/gemini-key/reload', {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(reloadRes.status).toBe(200);
+    expect(await reloadRes.json()).toEqual({ ok: true });
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
   });
 });

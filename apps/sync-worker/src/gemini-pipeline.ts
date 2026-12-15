@@ -16,6 +16,7 @@ import {
   FxSourceSchema,
   IsoDateSchema,
   RuleMatchModeSchema,
+  UNCATEGORIZED_CATEGORY_ID,
   assertNever,
   convertToEurCents,
   isAllowedDriveFolderId,
@@ -93,6 +94,7 @@ import {
   type EvaluateTransferPairsWorkerResult,
   type TransferPairDecisionItem,
 } from './ai-transfer-decisions.js';
+import { decryptSecret } from './secret-crypto.js';
 
 // ============================================================================
 // Constants & Canonical Error Types
@@ -346,6 +348,7 @@ export type GeminiModelResponse =
   | {
       readonly ok: false;
       readonly errorCode: GeminiCallErrorCode;
+      readonly authInvalid?: boolean | undefined;
       readonly message: string;
     };
 
@@ -411,17 +414,105 @@ function stripMarkdownJsonFence(rawText: string): string {
   return fenced?.[1] !== undefined ? fenced[1].trim() : trimmed;
 }
 
+export interface GeminiKeyTestResult {
+  readonly ok: boolean;
+  readonly statusCode: number;
+  readonly message: string;
+}
+
+const GEMINI_KEY_TEST_TIMEOUT_MS = 15_000;
+const GEMINI_KEY_CACHE_TTL_MS = 10_000;
+export const GEMINI_APP_SECRET_KEY = 'gemini_api_key' as const;
+
+/**
+ * Tests a Google Gemini API key against `GET /v1beta/models?pageSize=1` strictly using
+ * the `'x-goog-api-key'` header (zero tokens consumed, never in URL query string).
+ */
+export async function testGeminiApiKey(
+  apiKey: string,
+  fetchFn: FetchLike = globalThis.fetch,
+): Promise<GeminiKeyTestResult> {
+  const trimmed = apiKey.trim();
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      statusCode: 400,
+      message: 'Clé API Gemini absente ou vide.',
+    };
+  }
+
+  let response: Response;
+  try {
+    response = await fetchFn(
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-goog-api-key': trimmed,
+        },
+        signal: AbortSignal.timeout(GEMINI_KEY_TEST_TIMEOUT_MS),
+      },
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      statusCode: 504,
+      message: `Impossible de contacter Google Gemini pour vérifier la clé : ${message}`,
+    };
+  }
+
+  if (response.ok) {
+    return {
+      ok: true,
+      statusCode: response.status,
+      message: 'Clé API Gemini valide et opérationnelle.',
+    };
+  }
+
+  const detail = await extractGeminiHttpErrorDetail(response);
+  const suffix = detail.length > 0 ? ` — ${detail}` : '';
+  if (response.status === 400 || response.status === 401 || response.status === 403) {
+    return {
+      ok: false,
+      statusCode: response.status,
+      message: `Clé API Gemini refusée par Google (HTTP ${response.status})${suffix}.`,
+    };
+  }
+
+  return {
+    ok: false,
+    statusCode: response.status,
+    message: `Erreur Google Gemini lors de la vérification (HTTP ${response.status})${suffix}.`,
+  };
+}
+
 export function createHttpGeminiClient(options: {
-  readonly apiKey: string;
+  readonly apiKey: string | (() => Promise<string> | string);
   readonly fetchFn?: FetchLike | undefined;
 }): GeminiModelClient {
   const fetchFn: FetchLike = options.fetchFn ?? globalThis.fetch;
+  const resolveApiKey = async (): Promise<string> => {
+    const raw = typeof options.apiKey === 'function' ? await options.apiKey() : options.apiKey;
+    return raw.trim();
+  };
 
   return {
     async generateStructuredStatement(
       request: GeminiGenerateRequest,
     ): Promise<GeminiModelResponse> {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(request.model)}:generateContent`;
+      const apiKey = await resolveApiKey();
+      if (apiKey.length === 0) {
+        return {
+          ok: false,
+          errorCode: 'GEMINI_SCHEMA_INVALID',
+          authInvalid: true,
+          message:
+            'Clé API Gemini absente ou vide. Mettez à jour votre clé dans Paramètres > Clé API Gemini.',
+        };
+      }
 
       const requestParts: Array<
         | { readonly text: string }
@@ -445,7 +536,7 @@ export function createHttpGeminiClient(options: {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-goog-api-key': options.apiKey,
+            'x-goog-api-key': apiKey,
           },
           body: JSON.stringify({
             contents: [{ role: 'user', parts: requestParts }],
@@ -473,6 +564,17 @@ export function createHttpGeminiClient(options: {
           ok: false,
           errorCode: 'GEMINI_TIMEOUT',
           message: `Erreur réseau Gemini (${request.model}) : ${message}`,
+        };
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        const detail = await extractGeminiHttpErrorDetail(response);
+        const suffix = detail.length > 0 ? ` — ${detail}` : '';
+        return {
+          ok: false,
+          errorCode: 'GEMINI_SCHEMA_INVALID',
+          authInvalid: true,
+          message: `Clé API Gemini invalide ou expirée (HTTP ${response.status} sur ${request.model}${suffix}). Mettez à jour votre clé dans Paramètres > Clé API Gemini.`,
         };
       }
 
@@ -538,6 +640,17 @@ export function buildStatementExtractionPrompt(input: {
   readonly inferredCurrency: Currency;
   readonly batch: PdfTextBatch;
 }): string {
+  const revolutRuleLines =
+    input.bank === 'revolut'
+      ? [
+          '- RÈGLE REVOLUT (identifiants stables) : utilise STRICTEMENT comme `external_ref_masked` :',
+          '  • `REVOLUT-COURANT-EUR` pour le compte courant principal en EUR (ne pas inventer `EUR`, `REV-EUR` ou un numéro aléatoire) ;',
+          '  • `REVOLUT-COURANT-USD` pour le compte courant / devise USD ;',
+          '  • `REVOLUT-POCKETS-EUR` (ou `REVOLUT-POCKETS-USD`) pour les Pockets / Coffres ;',
+          '  • `REVOLUT-INVEST-USD` (ou `REVOLUT-INVEST-EUR`) pour les comptes Investissement / Trading.',
+        ]
+      : [];
+
   return [
     'Tu es un extracteur comptable strict pour ClairFlux.',
     `Banque: ${input.bank}`,
@@ -550,6 +663,7 @@ export function buildStatementExtractionPrompt(input: {
     '- accounts: [{ detected_name, external_ref_masked (chaîne non nulle, ex. "****4709" avec exactement 4 astérisques ou identifiant court si absent), account_type (strictement parmi: courant | epargne | carte_differee | multi_devises | coffre | autre), currency (strictement EUR | USD), opening_balance_cents (entier|null), closing_balance_cents (entier) }]',
     '- transactions: [{ account_ref_masked (doit correspondre exactement à accounts[].external_ref_masked), currency (strictement EUR | USD), booking_date (YYYY-MM-DD), value_date (YYYY-MM-DD|null), raw_label, clean_label, amount_cents (entier signe non nul, jamais de float), statement_fx_rate_micro (taux USD -> EUR multiplié par 1_000_000, ex. 1 USD = 0.92 EUR => 920000, entier positif|null) }]',
     'RÈGLES STRICTES :',
+    ...revolutRuleLines,
     '- Extrais UNIQUEMENT les comptes et opérations en EUR ou USD (ignore toute autre devise comme GBP, CHF, etc., ainsi que crypto/actions).',
     '- Si ce lot de pages ne contient aucune opération ni aucun compte EUR/USD (ex. pages légales, autres devises), retourne accounts: [] et transactions: [].',
     '- INTERDICTION ABSOLUE de retourner des nombres décimaux (floats) pour les montants.',
@@ -631,6 +745,81 @@ function normalizeMaskedAccountRef(rawRef: string): string {
   return collapsedStars.slice(0, 64);
 }
 
+const REVOLUT_POCKET_PATTERN = /\b(?:pocket|pockets|coffre|vault|poche)\b/iu;
+const REVOLUT_INVEST_PATTERN = /\b(?:invest|investissement|trading|actions|bourse|stock)\b/iu;
+const REVOLUT_JUNIOR_PATTERN =
+  /\b(?:appartenant\s+a|junior|<18|moins\s+de\s+18)\s+([a-z0-9_-]{2,32})/iu;
+
+function normalizeAsciiText(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+/**
+ * Normalizes any Revolut statement account into a stable canonical identity so
+ * consecutive PDF statements reuse the exact same account row instead of creating duplicates.
+ */
+export function canonicalizeRevolutAccount(input: {
+  readonly detectedName: string;
+  readonly accountType: AccountType;
+  readonly currency: Currency;
+  readonly rawRef: string;
+}): {
+  readonly externalRefMasked: string;
+  readonly accountType: AccountType;
+  readonly detectedName: string;
+} {
+  const asciiName = normalizeAsciiText(input.detectedName);
+  const asciiRef = normalizeAsciiText(input.rawRef);
+  const combined = `${asciiName} ${asciiRef}`;
+
+  if (input.accountType === 'coffre' || REVOLUT_POCKET_PATTERN.test(combined)) {
+    return {
+      externalRefMasked: `REVOLUT-POCKETS-${input.currency}`,
+      accountType: 'coffre',
+      detectedName: `Pockets Revolut ${input.currency}`,
+    };
+  }
+
+  if (REVOLUT_INVEST_PATTERN.test(combined)) {
+    return {
+      externalRefMasked: `REVOLUT-INVEST-${input.currency}`,
+      accountType: 'autre',
+      detectedName: `Investissement Revolut ${input.currency}`,
+    };
+  }
+
+  const juniorMatch = REVOLUT_JUNIOR_PATTERN.exec(asciiName);
+  const holderCandidate =
+    juniorMatch?.[1] ??
+    (/\bcassiopee\b/iu.test(combined) ? 'Cassiopee' : null);
+
+  if (holderCandidate !== null) {
+    const slug = holderCandidate
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/gu, '')
+      .slice(0, 20);
+    if (slug.length > 0) {
+      const displayHolder =
+        holderCandidate.charAt(0).toUpperCase() + holderCandidate.slice(1).toLowerCase();
+      return {
+        externalRefMasked: `REVOLUT-JUNIOR-${slug}-${input.currency}`,
+        accountType: 'courant',
+        detectedName: `Compte ${displayHolder} Revolut ${input.currency}`,
+      };
+    }
+  }
+
+  return {
+    externalRefMasked: `REVOLUT-COURANT-${input.currency}`,
+    accountType: 'courant',
+    detectedName: `Compte Courant Revolut ${input.currency}`,
+  };
+}
+
 function normalizeGeminiStatementPayload(
   rawJson: unknown,
   context: {
@@ -698,15 +887,34 @@ function normalizeGeminiStatementPayload(
     }
 
     const fallbackRef = `${context.bank.toUpperCase()}-${accType.toUpperCase()}-${supportedCurrency}`;
-    const normalizedRef = rawRef.length > 0 ? normalizeMaskedAccountRef(rawRef) : fallbackRef;
+    let normalizedRef = rawRef.length > 0 ? normalizeMaskedAccountRef(rawRef) : fallbackRef;
+    let resolvedAccountType = accType;
+    let resolvedDetectedName =
+      typeof acc['detected_name'] === 'string' && acc['detected_name'].trim().length > 0
+        ? acc['detected_name'].trim()
+        : `${context.bank} ${supportedCurrency}`;
+
+    if (context.bank === 'revolut') {
+      const canonical = canonicalizeRevolutAccount({
+        detectedName: resolvedDetectedName,
+        accountType: accType,
+        currency: supportedCurrency,
+        rawRef,
+      });
+      normalizedRef = canonical.externalRefMasked;
+      resolvedAccountType = canonical.accountType;
+      resolvedDetectedName = canonical.detectedName;
+    }
 
     if (rawRef.length > 0) {
       refMapping.set(rawRef, normalizedRef);
+      refMapping.set(normalizeMaskedAccountRef(rawRef), normalizedRef);
     }
 
     normalizedAccounts.push({
       ...acc,
-      account_type: accType,
+      detected_name: resolvedDetectedName,
+      account_type: resolvedAccountType,
       currency: supportedCurrency,
       external_ref_masked: normalizedRef,
     });
@@ -717,7 +925,14 @@ function normalizeGeminiStatementPayload(
     isPlainRecord(normalizedAccounts[0]) &&
     typeof normalizedAccounts[0]['external_ref_masked'] === 'string'
       ? normalizedAccounts[0]['external_ref_masked']
-      : `${context.bank.toUpperCase()}-${context.inferredAccountType.toUpperCase()}-${context.inferredCurrency}`;
+      : context.bank === 'revolut'
+        ? canonicalizeRevolutAccount({
+            detectedName: `${context.bank} ${context.inferredCurrency}`,
+            accountType: context.inferredAccountType,
+            currency: context.inferredCurrency,
+            rawRef: '',
+          }).externalRefMasked
+        : `${context.bank.toUpperCase()}-${context.inferredAccountType.toUpperCase()}-${context.inferredCurrency}`;
 
   const rawTransactions = Array.isArray(candidate['transactions']) ? candidate['transactions'] : [];
   const normalizedTransactions: unknown[] = [];
@@ -803,6 +1018,9 @@ export async function extractBatchWithFallback(input: {
         errorCode: response.errorCode,
         message: response.message,
       });
+      if (response.authInvalid === true) {
+        throw new PipelineStepError('GEMINI_SCHEMA_INVALID', response.message);
+      }
       continue;
     }
 
@@ -1453,6 +1671,8 @@ export interface ActiveRuleRecord {
   readonly pattern: string;
   readonly matchMode: RuleMatchMode;
   readonly targetCategory: string;
+  readonly targetCategoryId?: string | null | undefined;
+  readonly targetSubcategoryId?: string | null | undefined;
   readonly markAsInternalTransfer: boolean;
 }
 
@@ -1496,6 +1716,8 @@ export function evaluateCategorizationRules(input: {
   readonly cleanLabel: string;
 }): {
   readonly category: string;
+  readonly targetCategoryId: string | null;
+  readonly targetSubcategoryId: string | null;
   readonly matchedRuleId: string | null;
   readonly isInternalTransfer: boolean;
 } {
@@ -1515,6 +1737,8 @@ export function evaluateCategorizationRules(input: {
     if (matchesRulePattern(rule, input.rawLabel, input.cleanLabel)) {
       return {
         category: rule.targetCategory,
+        targetCategoryId: rule.targetCategoryId ?? null,
+        targetSubcategoryId: rule.targetSubcategoryId ?? null,
         matchedRuleId: rule.id,
         isInternalTransfer: rule.markAsInternalTransfer,
       };
@@ -1523,6 +1747,8 @@ export function evaluateCategorizationRules(input: {
 
   return {
     category: 'Non catégorisé',
+    targetCategoryId: UNCATEGORIZED_CATEGORY_ID,
+    targetSubcategoryId: null,
     matchedRuleId: null,
     isInternalTransfer: false,
   };
@@ -1744,6 +1970,13 @@ const checkpointStatusEnum = pgEnum('checkpoint_status_enum', [
   'committed',
   'failed',
 ]);
+const categorySourceEnum = pgEnum('category_source_enum', [
+  'manual',
+  'rule',
+  'ai_auto',
+  'ai_validated',
+  'uncategorized',
+]);
 
 const nextRevisionDefault = sql`nextval('sync_revision_seq')`;
 
@@ -1843,6 +2076,8 @@ export const categorizationRulesTable = pgTable('categorization_rules', {
   pattern: varchar('pattern', { length: 200 }).notNull(),
   matchMode: ruleMatchModeEnum('match_mode').notNull().default('contains'),
   targetCategory: varchar('target_category', { length: 64 }).notNull(),
+  targetCategoryId: uuid('target_category_id'),
+  targetSubcategoryId: uuid('target_subcategory_id'),
   markAsInternalTransfer: boolean('mark_as_internal_transfer').notNull().default(false),
   isActive: boolean('is_active').notNull().default(true),
   revision: bigint('revision', { mode: 'number' }).notNull().default(nextRevisionDefault),
@@ -1864,6 +2099,9 @@ export const transactionsTable = pgTable('transactions', {
   fxRateMicro: bigint('fx_rate_micro', { mode: 'number' }).notNull(),
   amountEurCents: bigint('amount_eur_cents', { mode: 'number' }).notNull(),
   category: varchar('category', { length: 64 }).notNull().default('Non catégorisé'),
+  categoryId: uuid('category_id'),
+  subcategoryId: uuid('subcategory_id'),
+  categorySource: categorySourceEnum('category_source').notNull().default('uncategorized'),
   matchedRuleId: uuid('matched_rule_id'),
   isManualCategory: boolean('is_manual_category').notNull().default(false),
   isInternalTransfer: boolean('is_internal_transfer').notNull().default(false),
@@ -1877,6 +2115,13 @@ export const transactionsTable = pgTable('transactions', {
   deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
 });
 
+export const appSecretsTable = pgTable('app_secrets', {
+  key: varchar('key', { length: 64 }).primaryKey(),
+  encryptedValue: text('encrypted_value').notNull(),
+  maskedHint: varchar('masked_hint', { length: 32 }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
 const workerSchema = {
   accounts: accountsTable,
   fxRates: fxRatesTable,
@@ -1885,6 +2130,7 @@ const workerSchema = {
   pdfIngestionCheckpoints: pdfIngestionCheckpointsTable,
   categorizationRules: categorizationRulesTable,
   transactions: transactionsTable,
+  appSecrets: appSecretsTable,
 } as const;
 
 export interface CheckpointStateRecord {
@@ -2050,6 +2296,12 @@ export class NeonCheckpointStore implements CheckpointStore {
       `CREATE INDEX IF NOT EXISTS idx_drive_files_archive_status
         ON drive_files (archive_status)
         WHERE archive_status <> 'archived';`,
+      `CREATE TABLE IF NOT EXISTS app_secrets (
+        key varchar(64) PRIMARY KEY,
+        encrypted_value text NOT NULL,
+        masked_hint varchar(32) NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );`,
     ];
     await this.poolDb.transaction(async (tx) => {
       for (const stmt of statements) {
@@ -2597,6 +2849,8 @@ export class NeonCheckpointStore implements CheckpointStore {
         pattern: r.pattern,
         matchMode: RuleMatchModeSchema.parse(r.matchMode),
         targetCategory: r.targetCategory,
+        targetCategoryId: r.targetCategoryId,
+        targetSubcategoryId: r.targetSubcategoryId,
         markAsInternalTransfer: r.markAsInternalTransfer,
       }));
 
@@ -2661,6 +2915,9 @@ export class NeonCheckpointStore implements CheckpointStore {
             fxRateMicro: fx.fxRateMicro,
             amountEurCents: fx.amountEurCents,
             category: ruleMatch.category,
+            categoryId: ruleMatch.targetCategoryId,
+            subcategoryId: ruleMatch.targetSubcategoryId,
+            categorySource: ruleMatch.matchedRuleId !== null ? 'rule' : 'uncategorized',
             matchedRuleId: ruleMatch.matchedRuleId,
             isManualCategory: false,
             isInternalTransfer: ruleMatch.isInternalTransfer,
@@ -3302,6 +3559,85 @@ export type TriggerWorkerRunResult =
   | { readonly ok: false; readonly reason: 'already_running'; readonly activeRunId: string }
   | { readonly ok: false; readonly reason: 'upstream_error'; readonly message: string };
 
+const InternalGeminiKeyTestRequestSchema = z.object({
+  api_key: z.string().trim().min(1).max(256).optional(),
+});
+
+export interface DynamicGeminiApiKeyProvider {
+  getApiKey(): Promise<string>;
+  getSource(): Promise<'database' | 'env'>;
+  invalidateCache(): void;
+}
+
+export function createDynamicGeminiApiKeyProvider(options: {
+  readonly databaseUrl: string;
+  readonly internalWorkerToken: string;
+  readonly fallbackEnvKey: string;
+  readonly nowMs?: (() => number) | undefined;
+}): DynamicGeminiApiKeyProvider {
+  const validatedUrl = NeonDatabaseUrlSchema.parse(options.databaseUrl);
+  const httpDb = drizzleHttp(neon(validatedUrl), { schema: workerSchema });
+  const getNowMs = options.nowMs ?? (() => Date.now());
+
+  let cached: { readonly apiKey: string; readonly source: 'database' | 'env'; readonly expiresAtMs: number } | null =
+    null;
+
+  const refresh = async (): Promise<{ readonly apiKey: string; readonly source: 'database' | 'env' }> => {
+    const nowMs = getNowMs();
+    if (cached !== null && nowMs < cached.expiresAtMs) {
+      return { apiKey: cached.apiKey, source: cached.source };
+    }
+
+    try {
+      const rows = await httpDb
+        .select({ encryptedValue: appSecretsTable.encryptedValue })
+        .from(appSecretsTable)
+        .where(eq(appSecretsTable.key, GEMINI_APP_SECRET_KEY))
+        .limit(1);
+
+      const encrypted = rows[0]?.encryptedValue;
+      if (encrypted !== undefined && encrypted.trim().length > 0) {
+        const decrypted = decryptSecret(encrypted, options.internalWorkerToken).trim();
+        if (decrypted.length > 0) {
+          cached = {
+            apiKey: decrypted,
+            source: 'database',
+            expiresAtMs: nowMs + GEMINI_KEY_CACHE_TTL_MS,
+          };
+          return { apiKey: decrypted, source: 'database' };
+        }
+      }
+    } catch (err) {
+      console.warn(
+        '[sync-worker] Lecture clé Gemini en base indisponible, repli variable serveur:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+
+    const fallback = options.fallbackEnvKey.trim();
+    cached = {
+      apiKey: fallback,
+      source: 'env',
+      expiresAtMs: nowMs + GEMINI_KEY_CACHE_TTL_MS,
+    };
+    return { apiKey: fallback, source: 'env' };
+  };
+
+  return {
+    async getApiKey(): Promise<string> {
+      const resolved = await refresh();
+      return resolved.apiKey;
+    },
+    async getSource(): Promise<'database' | 'env'> {
+      const resolved = await refresh();
+      return resolved.source;
+    },
+    invalidateCache(): void {
+      cached = null;
+    },
+  };
+}
+
 export interface WorkerAppDependencies {
   readonly internalWorkerToken: string;
   readonly now?: (() => Date) | undefined;
@@ -3327,6 +3663,10 @@ export interface WorkerAppDependencies {
   readonly evaluateTransferPairs?:
     | ((pairs: readonly DetectedTransferPair[]) => Promise<EvaluateTransferPairsWorkerResult>)
     | undefined;
+  readonly testGeminiKey?:
+    | ((apiKey?: string | undefined) => Promise<GeminiKeyTestResult>)
+    | undefined;
+  readonly reloadGeminiKey?: (() => void) | undefined;
 }
 
 function verifyInternalWorkerToken(provided: string, expected: string): boolean {
@@ -3891,6 +4231,89 @@ export function createWorkerApp(deps: WorkerAppDependencies): Hono {
     );
   });
 
+  app.post('/internal/settings/gemini-key/test', async (c) => {
+    if (!isAuthorizedInternalRequest(c, deps.internalWorkerToken)) {
+      return c.json(
+        {
+          error: {
+            code: 'UNAUTHORIZED' as const,
+            message: 'Jeton interne sync-worker absent ou invalide.',
+          },
+        },
+        401,
+      );
+    }
+
+    const rawText = await c.req.text();
+    let parsedJson: unknown = {};
+    if (rawText.trim().length > 0) {
+      try {
+        parsedJson = JSON.parse(rawText);
+      } catch {
+        return c.json(
+          {
+            error: {
+              code: 'BAD_REQUEST' as const,
+              message: 'Corps JSON malformé.',
+            },
+          },
+          400,
+        );
+      }
+    }
+
+    const validated = InternalGeminiKeyTestRequestSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: {
+            code: 'VALIDATION_ERROR' as const,
+            message: 'Paramètres de test de clé Gemini invalides.',
+          },
+        },
+        422,
+      );
+    }
+
+    if (deps.testGeminiKey === undefined) {
+      return c.json(
+        {
+          ok: false,
+          status_code: 502,
+          message: 'Service de vérification Gemini indisponible sur ce worker.',
+        },
+        502,
+      );
+    }
+
+    const testResult = await deps.testGeminiKey(validated.data.api_key);
+    return c.json(
+      {
+        ok: testResult.ok,
+        status_code: testResult.statusCode,
+        message: testResult.message,
+      },
+      200,
+    );
+  });
+
+  app.post('/internal/settings/gemini-key/reload', (c) => {
+    if (!isAuthorizedInternalRequest(c, deps.internalWorkerToken)) {
+      return c.json(
+        {
+          error: {
+            code: 'UNAUTHORIZED' as const,
+            message: 'Jeton interne sync-worker absent ou invalide.',
+          },
+        },
+        401,
+      );
+    }
+
+    deps.reloadGeminiKey?.();
+    return c.json({ ok: true as const }, 200);
+  });
+
   app.notFound((c) => {
     return c.json(
       {
@@ -3925,14 +4348,19 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
       staticAccessToken: env.GOOGLE_DRIVE_ACCESS_TOKEN,
     }),
   });
+  const geminiKeyProvider = createDynamicGeminiApiKeyProvider({
+    databaseUrl: env.DATABASE_URL,
+    internalWorkerToken: env.INTERNAL_WORKER_TOKEN,
+    fallbackEnvKey: env.GEMINI_API_KEY,
+  });
   const geminiClient = createHttpGeminiClient({
-    apiKey: env.GEMINI_API_KEY,
+    apiKey: () => geminiKeyProvider.getApiKey(),
   });
   const aiGeminiClient = createHttpGeminiCategorizerClient({
-    apiKey: env.GEMINI_API_KEY,
+    apiKey: () => geminiKeyProvider.getApiKey(),
   });
   const aiMonthlyBriefClient = createHttpGeminiMonthlyBriefClient({
-    apiKey: env.GEMINI_API_KEY,
+    apiKey: () => geminiKeyProvider.getApiKey(),
   });
   const fxRateService = createFxRateService({
     store,
@@ -4096,7 +4524,7 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
       try {
         return await evaluateTransferPairsWithGeminiDecisions({
           pairs,
-          apiKey: env.GEMINI_API_KEY,
+          apiKey: () => geminiKeyProvider.getApiKey(),
         });
       } catch (err) {
         const message =
@@ -4109,6 +4537,16 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
           message,
         };
       }
+    },
+    async testGeminiKey(apiKey): Promise<GeminiKeyTestResult> {
+      const candidate =
+        apiKey !== undefined && apiKey.trim().length > 0
+          ? apiKey.trim()
+          : await geminiKeyProvider.getApiKey();
+      return testGeminiApiKey(candidate);
+    },
+    reloadGeminiKey(): void {
+      geminiKeyProvider.invalidateCache();
     },
     async triggerSync(input): Promise<TriggerWorkerRunResult> {
       await startupReconcilePromise;

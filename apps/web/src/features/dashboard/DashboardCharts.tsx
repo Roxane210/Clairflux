@@ -32,6 +32,9 @@ import {
 
 export interface DashboardChartsProps {
   readonly accounts: readonly Account[];
+  readonly dialogAccounts?: readonly Account[] | undefined;
+  readonly dialogTransactions?: readonly Transaction[] | undefined;
+  readonly dialogBalanceAnchors?: readonly BalanceAnchor[] | undefined;
   readonly transactions: readonly Transaction[];
   readonly balanceAnchors?: readonly BalanceAnchor[] | undefined;
   readonly bankFilter: DashboardBankFilter;
@@ -116,6 +119,9 @@ function formatSignedPercentDelta(current: number, baseline: number): string {
 
 export const DashboardCharts = memo(function DashboardCharts({
   accounts,
+  dialogAccounts,
+  dialogTransactions,
+  dialogBalanceAnchors,
   transactions,
   balanceAnchors = [],
   bankFilter,
@@ -370,9 +376,9 @@ export const DashboardCharts = memo(function DashboardCharts({
       {onUpsertBalanceAnchor !== undefined && onDeleteBalanceAnchor !== undefined ? (
         <BalanceAnchorsDialog
           open={anchorsDialogOpen}
-          accounts={accounts}
-          transactions={transactions}
-          balanceAnchors={balanceAnchors}
+          accounts={dialogAccounts ?? accounts}
+          transactions={dialogTransactions ?? transactions}
+          balanceAnchors={dialogBalanceAnchors ?? balanceAnchors}
           isOnline={isOnline}
           onClose={() => setAnchorsDialogOpen(false)}
           onUpsertAnchor={onUpsertBalanceAnchor}

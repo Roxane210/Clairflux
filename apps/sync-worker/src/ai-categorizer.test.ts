@@ -1122,9 +1122,9 @@ describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optim
         readonly decisionMock: () => Promise<Response>;
       }> = [
         {
-          label: 'HTTP 401',
+          label: 'HTTP 400',
           decisionMock: async () =>
-            new Response(JSON.stringify({ error: { message: 'API key invalid' } }), { status: 401 }),
+            new Response(JSON.stringify({ error: { message: 'Bad request schema' } }), { status: 400 }),
         },
         {
           label: 'HTTP 503',
@@ -1433,5 +1433,145 @@ describe('createWorkerApp — routes internes /internal/ai/categorize/*', () => 
       status: 'cancelling',
       cancelled_at: '2026-11-26T18:01:00.000Z',
     });
+  });
+});
+
+describe('HTTP 401/403 fail-fast et fournisseur dynamique apiKey', () => {
+  it('échoue immédiatement sans fallback sur HTTP 401/403 et stoppe le backfill multi-lots dès le lot 1', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+
+      for (const statusCode of [401, 403] as const) {
+        const fetchImpl = vi.fn<typeof fetch>(async () => {
+          return new Response(
+            JSON.stringify({
+              error: { code: statusCode, message: 'API key not valid.' },
+            }),
+            { status: statusCode },
+          );
+        });
+
+        const client = createHttpGeminiCategorizerClient({
+          apiKey: 'invalid-test-key',
+          fetchImpl,
+          timeoutMs: 2000,
+        });
+
+        const outcome = await categorizeBatchWithFallback({
+          client,
+          catalog,
+          batch: [makeCandidate({ cleanLabel: `BOUCHERIE TEST ${statusCode}` })],
+        });
+
+        expect(outcome.ok).toBe(false);
+        expect(fetchImpl).toHaveBeenCalledTimes(1);
+        expect(String(fetchImpl.mock.calls[0]?.[0] ?? '')).toContain('/v1beta/decisions');
+        if (!outcome.ok) {
+          expect(outcome.authInvalid).toBe(true);
+          expect(outcome.attempts).toHaveLength(1);
+          expect(outcome.attempts[0]?.model).toBe(AI_GEMINI_DECISION_MODEL);
+          expect(outcome.attempts[0]?.errorCode).toBe('GEMINI_AUTH_INVALID');
+          expect(outcome.errorMessage).toContain('gemini-decision-1');
+          expect(outcome.errorMessage).not.toContain('gemini-4-hydrogen');
+        }
+      }
+
+      // Multi-batch backfill (> 20 unique labels) aborts on batch 1 upon HTTP 401
+      const backfillTxs = Array.from({ length: 25 }, (_, index) =>
+        makeCandidate({
+          cleanLabel: `MARCHAND UNIQUE LOT ${index + 1}`,
+          rawLabel: `MARCHAND UNIQUE LOT ${index + 1}`,
+          amountEurCents: -(1000 + index),
+        }),
+      );
+      const store = new InMemoryAiCategorizationStore({
+        transactions: backfillTxs,
+      });
+
+      const backfillFetch = vi.fn<typeof fetch>(async () => {
+        return new Response(
+          JSON.stringify({
+            error: { code: 401, message: 'API key not valid. Please pass a valid API key.' },
+          }),
+          { status: 401 },
+        );
+      });
+
+      const backfillClient = createHttpGeminiCategorizerClient({
+        apiKey: 'expired-test-key',
+        fetchImpl: backfillFetch,
+        timeoutMs: 2000,
+      });
+
+      const runResult = await runAiCategorizationBackfill({
+        store,
+        geminiClient: backfillClient,
+      });
+
+      expect(backfillFetch).toHaveBeenCalledTimes(1);
+      expect(runResult.status).toBe('failed');
+      expect(runResult.failedCount).toBe(25);
+      expect(runResult.lastError).toContain('Clé API Gemini invalide');
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('résout dynamiquement la fonction apiKey à chaque appel sans redémarrage', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      let activeKey = 'rotated-key-v1';
+      const seenKeys: string[] = [];
+
+      const decisionCatalog = buildDecisionCategoryCatalog(catalog);
+      expect(decisionCatalog).not.toBeNull();
+      const firstOptCode = decisionCatalog?.options[0]?.key ?? 'OPT_1';
+
+      const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        seenKeys.push(headers.get('x-goog-api-key') ?? '');
+        return new Response(
+          JSON.stringify({
+            answers: {
+              k1: {
+                type: 'choice',
+                choice: firstOptCode,
+                confidence: 0.95,
+                probabilities: {
+                  [firstOptCode]: 0.95,
+                },
+              },
+            },
+            usage: { total_tokens: 0 },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const client = createHttpGeminiCategorizerClient({
+        apiKey: async () => activeKey,
+        fetchImpl,
+        timeoutMs: 2000,
+      });
+
+      const tx = makeCandidate({ cleanLabel: 'MONOPRIX TEST' });
+      const res1 = await categorizeBatchWithFallback({ client, catalog, batch: [tx] });
+      expect(res1.ok).toBe(true);
+      if (res1.ok) {
+        expect(res1.modelUsed).toBe(AI_GEMINI_DECISION_MODEL);
+      }
+
+      activeKey = 'rotated-key-v2';
+      const res2 = await categorizeBatchWithFallback({ client, catalog, batch: [tx] });
+      expect(res2.ok).toBe(true);
+
+      expect(seenKeys).toEqual(['rotated-key-v1', 'rotated-key-v2']);
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 });

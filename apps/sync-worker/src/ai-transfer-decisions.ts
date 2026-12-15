@@ -167,7 +167,7 @@ function buildTransferReasonFr(
  */
 export async function evaluateTransferPairsWithGeminiDecisions(options: {
   readonly pairs: readonly DetectedTransferPair[];
-  readonly apiKey: string;
+  readonly apiKey: string | (() => Promise<string> | string);
   readonly fetchImpl?: FetchLike | undefined;
   readonly timeoutMs?: number | undefined;
 }): Promise<EvaluateTransferPairsWorkerResult> {

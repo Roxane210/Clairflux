@@ -84,6 +84,7 @@ import {
   TransactionsQuerySchema,
   UnmarkTransferGroupBodySchema,
   UpdateCategoryBodySchema,
+  UpdateGeminiKeyBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpdateRuleBodySchema,
   UpsertBalanceAnchorBodySchema,
@@ -113,6 +114,7 @@ import {
   type DeltaSyncQuery,
   type DriveSyncService,
   type RulesRepository,
+  type SettingsService,
   type SyncDeltaRepository,
   type TransactionPatchInput,
   type TransactionsFilter,
@@ -139,6 +141,7 @@ export interface RouteDependencies {
   readonly balanceAnchorsRepository?: BalanceAnchorsRepository | undefined;
   readonly transferReconciliationRepository?: TransferReconciliationRepository | undefined;
   readonly transferDecisionDispatcher?: TransferDecisionDispatcher | undefined;
+  readonly settingsService?: SettingsService | undefined;
   readonly apk?: ApkArtifactRepository | undefined;
 }
 
@@ -1323,6 +1326,107 @@ export function registerDomainRoutes(
     };
 
     const result = await deps.accountsRepository.listAccounts(filter);
+    return c.json(result, 200);
+  });
+
+  // ==========================================================================
+  // POST /api/accounts/consolidate-revolut
+  // ==========================================================================
+  app.post('/api/accounts/consolidate-revolut', async (c) => {
+    if (deps.accountsRepository.consolidateRevolutAccounts === undefined) {
+      return errorResponse(
+        c,
+        500,
+        'INTERNAL_ERROR',
+        'La consolidation des comptes Revolut n’est pas activée sur cette instance.',
+      );
+    }
+
+    const result = await deps.accountsRepository.consolidateRevolutAccounts();
+    return c.json(result, 200);
+  });
+
+  // ==========================================================================
+  // Settings: Gemini API Key Management (/api/settings/gemini-key)
+  // ==========================================================================
+  app.get('/api/settings/gemini-key', async (c) => {
+    if (deps.settingsService === undefined) {
+      return c.json(
+        {
+          configured: true,
+          source: 'env' as const,
+          masked_hint: null,
+          updated_at: null,
+        },
+        200,
+      );
+    }
+    const status = await deps.settingsService.getGeminiKeyStatus();
+    return c.json(status, 200);
+  });
+
+  app.put('/api/settings/gemini-key', async (c) => {
+    if (deps.settingsService === undefined) {
+      return errorResponse(
+        c,
+        502,
+        'AI_WORKER_UNAVAILABLE',
+        'Gestionnaire de paramètres Gemini indisponible sur cette instance.',
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UpdateGeminiKeyBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Clé API Gemini invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const outcome = await deps.settingsService.updateGeminiKey(parsedBody.data.api_key);
+    if (!outcome.ok) {
+      if (outcome.reason === 'invalid_key') {
+        return errorResponse(c, 422, 'VALIDATION_ERROR', outcome.message);
+      }
+      return errorResponse(c, 502, 'AI_WORKER_UNAVAILABLE', outcome.message, { retryable: true });
+    }
+
+    return c.json(outcome.status, 200);
+  });
+
+  app.delete('/api/settings/gemini-key', async (c) => {
+    if (deps.settingsService === undefined) {
+      return errorResponse(
+        c,
+        502,
+        'AI_WORKER_UNAVAILABLE',
+        'Gestionnaire de paramètres Gemini indisponible sur cette instance.',
+      );
+    }
+
+    const status = await deps.settingsService.resetGeminiKey();
+    return c.json(status, 200);
+  });
+
+  app.post('/api/settings/gemini-key/test', async (c) => {
+    if (deps.settingsService === undefined) {
+      return errorResponse(
+        c,
+        502,
+        'AI_WORKER_UNAVAILABLE',
+        'Gestionnaire de paramètres Gemini indisponible sur cette instance.',
+      );
+    }
+
+    const result = await deps.settingsService.testActiveGeminiKey();
     return c.json(result, 200);
   });
 

@@ -214,7 +214,7 @@ export const AllowedDriveFolderIdSchema = z.enum([
 
 export const EUR_FX_RATE_MICRO: FxRateMicro = toFxRateMicro(1_000_000);
 export const CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0' as const;
-export const CLAIRFLUX_BUILD_VERSION = '1.3.0' as const;
+export const CLAIRFLUX_BUILD_VERSION = '1.3.1' as const;
 
 export function isAllowedDriveFolderId(
   folderId: string,
@@ -479,6 +479,49 @@ export const ApiErrorEnvelopeSchema = z.object({
   }),
 });
 export type ApiErrorEnvelope = z.infer<typeof ApiErrorEnvelopeSchema>;
+
+// ============================================================================
+// Settings & Account Consolidation Contracts
+// ============================================================================
+
+export const GeminiKeySourceSchema = z.enum(['database', 'env']);
+export type GeminiKeySource = z.infer<typeof GeminiKeySourceSchema>;
+
+export const GeminiKeyStatusSchema = z.object({
+  configured: z.boolean(),
+  source: GeminiKeySourceSchema,
+  masked_hint: z.string().trim().min(1).max(32).nullable(),
+  updated_at: IsoDateTimeSchema.nullable(),
+});
+export type GeminiKeyStatus = z.infer<typeof GeminiKeyStatusSchema>;
+
+export const UpdateGeminiKeyBodySchema = z
+  .object({
+    api_key: z
+      .string()
+      .trim()
+      .min(10, 'La clé API Gemini doit contenir au moins 10 caractères.')
+      .max(256, 'La clé API Gemini est trop longue.'),
+  })
+  .strict();
+export type UpdateGeminiKeyBody = z.infer<typeof UpdateGeminiKeyBodySchema>;
+
+export const TestGeminiKeyResponseSchema = z.object({
+  valid: z.boolean(),
+  message: z.string().min(1),
+  status_code: z.number().int().nullable(),
+});
+export type TestGeminiKeyResponse = z.infer<typeof TestGeminiKeyResponseSchema>;
+
+export const ConsolidateRevolutResultSchema = z.object({
+  groups_consolidated: z.number().int().nonnegative(),
+  merged_accounts_count: z.number().int().nonnegative(),
+  deduplicated_transactions_count: z.number().int().nonnegative(),
+  reassigned_anchors_count: z.number().int().nonnegative(),
+  remaining_revolut_accounts: z.number().int().nonnegative(),
+  latest_revision: SyncRevisionSchema,
+});
+export type ConsolidateRevolutResult = z.infer<typeof ConsolidateRevolutResultSchema>;
 
 // ============================================================================
 // Pure Monetary Arithmetic & Exhaustiveness Helpers

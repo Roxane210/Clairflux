@@ -38,6 +38,7 @@ import {
   SyncRevisionSchema,
   TransactionIdSchema,
   UnmarkTransferGroupBodySchema,
+  UpdateGeminiKeyBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpsertBudgetConfigBodySchema,
   UpsertBudgetOverrideBodySchema,
@@ -73,6 +74,7 @@ import {
   type CategoryId,
   type CategorySource,
   type Cents,
+  type ConsolidateRevolutResult,
   type CreateRecurringSeriesBody,
   type CumulativeBalancePoint,
   type Currency,
@@ -83,6 +85,7 @@ import {
   type ForecastHorizon,
   type ForecastResponse,
   type FxRateMicro,
+  type GeminiKeyStatus,
   type GenerateAiMonthlyBriefBody,
   type ReconcileTransfersResponse,
   type RecurringCalendarResponse,
@@ -96,6 +99,7 @@ import {
   type SyncRevision,
   type SyncRunStatus,
   type SyncTrigger,
+  type TestGeminiKeyResponse,
   type TopMerchantsResponse,
   type TransactionId,
   type UpdateRecurringSeriesBody,
@@ -295,6 +299,19 @@ export interface AccountsListResult {
 
 export interface AccountsRepository {
   listAccounts(filter: AccountsFilter): Promise<AccountsListResult>;
+  consolidateRevolutAccounts?(): Promise<ConsolidateRevolutResult>;
+}
+
+export { UpdateGeminiKeyBodySchema };
+
+export interface SettingsService {
+  getGeminiKeyStatus(): Promise<GeminiKeyStatus>;
+  updateGeminiKey(apiKey: string): Promise<
+    | { readonly ok: true; readonly status: GeminiKeyStatus }
+    | { readonly ok: false; readonly reason: 'invalid_key' | 'worker_unavailable'; readonly message: string }
+  >;
+  resetGeminiKey(): Promise<GeminiKeyStatus>;
+  testActiveGeminiKey(): Promise<TestGeminiKeyResponse>;
 }
 
 export const AccountsQuerySchema = z.object({

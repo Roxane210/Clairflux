@@ -2,12 +2,19 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.3.0` (Ancres multi-dates de solde réel, réconciliation hybride des virements inter-comptes, tableau budgétaire statistique `+`/`−` & provenance bancaire)
+- **Version active** : `v1.3.1` (Gestion à chaud de la clé API Gemini, fail-fast `gemini-decision-1`, cases à cocher par compte en Synthèse & consolidation Revolut)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.3.1`
+
+- **Fiabilité `gemini-decision-1` & Gestion de la clé Gemini** : confirmation de l'usage prioritaire de `gemini-decision-1` (`v1beta/decisions`) sur la catégorisation manuelle et post-PDF, arrêt immédiat sur HTTP `401`/`403` (`GEMINI_AUTH_INVALID`), stockage chiffré AES-256-GCM en base (`app_secrets`, `/api/settings/gemini-key*`) et fenêtre **Paramètres** pour tester, changer ou réinitialiser la clé sans redémarrer.
+- **Cases à cocher par compte (`Synthèse`) & Consolidation Revolut** : sélection individuelle des comptes inclus dans les KPIs et graphiques de la page **Synthèse**, canonicalisation des futurs relevés Revolut et fusion en 1 clic des comptes Revolut existants en doublon (`POST /api/accounts/consolidate-revolut`, sans toucher à BoursoBank).
 
 ---
 
@@ -144,9 +151,9 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 
 ## Index des packages (EGM Blueprint)
 
-| Workspace / Artefact | Rôle (`v1.3.0`) | Documentation EGM |
+| Workspace / Artefact | Rôle (`v1.3.1`) | Documentation EGM |
 | :--- | :--- | :--- |
-| **`@clairflux/shared`** | Contrats Zod partagés (`ArchiveStatusSchema`, `DriveSyncFileStatusSchema`, `BalanceAnchorSchema`, `ReconcileTransfers*`, `BulkUpsertBudgetConfigsBodySchema`), Branded Types, constantes Drive, pack français à 2 niveaux, moteurs purs (`budgets.ts`, `budget-table.ts`, `balance-anchors.ts`, `transfers.ts`, `analytics.ts`), arithmétique centimes/FX, `CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0'` et `CLAIRFLUX_BUILD_VERSION = '1.3.0'`. | [./packages/shared/README.md](./packages/shared/README.md) |
+| **`@clairflux/shared`** | Contrats Zod partagés (`ArchiveStatusSchema`, `DriveSyncFileStatusSchema`, `BalanceAnchorSchema`, `ReconcileTransfers*`, `BulkUpsertBudgetConfigsBodySchema`, `GeminiKeyStatusSchema`, `ConsolidateRevolutResultSchema`), Branded Types, constantes Drive, pack français à 2 niveaux, moteurs purs (`budgets.ts`, `budget-table.ts`, `balance-anchors.ts`, `transfers.ts`, `analytics.ts`), arithmétique centimes/FX, `CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0'` et `CLAIRFLUX_BUILD_VERSION = '1.3.1'`. | [./packages/shared/README.md](./packages/shared/README.md) |
 | **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/categories`, `/api/ai/*`, `/api/budgets/*` dont `configs/bulk`, `/api/balance-anchors`, `/api/transfers/*`, `/api/analytics/*`, `/api/transactions`, `/api/rules`, `GET/POST /api/sync/delta` v2, `POST /api/sync/drive`, `/api/apk/*`), persistance Drizzle Neon & migrations Expand (`0001..0005` + initialisation idempotente `account_balance_anchors`). | [./apps/api/README.md](./apps/api/README.md) |
 | **`@clairflux/sync-worker`** | Worker isolé Drive (2 dossiers exclusifs, `Archives`, anti-homonyme & anti-copie MD5) + `pdfjs-dist` isolé + fallback OCR Gemini + catégorisation IA (`gemini-decision-1`), arbitrage virements ambigus (`/internal/ai/transfer-decisions`, IBAN masqués) et Bilan IA Mensuel (`/internal/ai/monthly-brief`) + resolver FX BCE + checkpoints SQL Neon (`backend_net`). | [./apps/sync-worker/README.md](./apps/sync-worker/README.md) |
 | **`@clairflux/web`** | Frontend React 19 + Vite + Recharts (`OverviewAnalyticsPanel`, Sankey pleine largeur, ancrage multi-dates `BalanceAnchorsDialog`, Web Worker `forecast.worker.ts`) + `Budget` (tableau statistique & sliders `+`/`−`, Mois/Année/Personnalisée, Rollover, `Récurrents & Calendrier`) + Grand Livre (`Opérations`, `À réviser (IA)` avec réconciliation virements 1 clic, `Règles`, `Catégories`) + `Synchro` + Offline IndexedDB/Outbox + `ApkDownloadCard`. | [./apps/web/README.md](./apps/web/README.md) |

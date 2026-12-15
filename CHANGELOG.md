@@ -4,6 +4,18 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.3.1] - 2026-12-15 — Clé API Gemini gérable, Synthèse par compte & Consolidation Revolut
+
+### Fiabilité `gemini-decision-1` & Gestion de la clé Gemini (`apps/sync-worker`, `apps/api`, `apps/web`)
+- **Confirmation `gemini-decision-1` & arrêt immédiat sur clé invalide** : vérification que le modèle `gemini-decision-1` (`v1beta/decisions`) est bien appelé en priorité aussi bien lors du rattrapage manuel que juste après l'import d'un relevé PDF ; les erreurs HTTP `401` / `403` déclenchent désormais un arrêt immédiat (`GEMINI_AUTH_INVALID`) sans boucler inutilement sur les modèles de repli ni sur tous les lots restants.
+- **Menu **Paramètres** (clé API Gemini)** : nouvelle table `app_secrets` chiffrée en **AES-256-GCM** côté serveur, routes `/api/settings/gemini-key*` + synchronisation immédiate vers le `sync-worker`, et fenêtre **Paramètres IA & Comptes** pour tester la clé active, la remplacer ou revenir à la configuration serveur sans exposer le secret dans le navigateur ni redéployer.
+
+### Périmètre de la Synthèse & Comptes Revolut (`apps/web`, `apps/api`, `apps/sync-worker`)
+- **Cases à cocher par compte sur la page **Synthèse**** : sélection individuelle des comptes inclus dans les KPIs et tous les graphiques (avec boutons *Tout cocher* / *Tout décocher* et mémorisation locale).
+- **Consolidation des comptes Revolut en doublon** : normalisation automatique des futurs imports Revolut vers des références canoniques stables (*Compte Courant Revolut EUR/USD*, *Pockets*, *Investissement*, *Cassiopée*) sans toucher à BoursoBank, et bouton de fusion en 1 clic (`POST /api/accounts/consolidate-revolut`) conservant vos opérations, notes, règles et soldes de référence.
+
+---
+
 ## [1.3.0] - 2026-12-14 — Provenance bancaire, Ancres de solde, Virements IA & Budget statistique
 
 ### Lot 1 : Provenance bancaire & Cash Flow agrandi

@@ -110,6 +110,7 @@ import {
   type RulesRepository,
   type SessionRepository,
   type SessionTokenPayload,
+  type SettingsService,
   type SyncDeltaRepository,
   type TransactionDetail,
   type TransactionPatchInput,
@@ -349,6 +350,7 @@ export interface AppDependencies {
   readonly balanceAnchorsRepository?: BalanceAnchorsRepository | undefined;
   readonly transferReconciliationRepository?: TransferReconciliationRepository | undefined;
   readonly transferDecisionDispatcher?: TransferDecisionDispatcher | undefined;
+  readonly settingsService?: SettingsService | undefined;
 }
 
 // ============================================================================

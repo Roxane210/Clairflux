@@ -847,3 +847,25 @@ export async function ensureBalanceAnchorsSchema(clients: NeonClients): Promise<
     }
   });
 }
+
+export const APP_SECRETS_DDL_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS app_secrets (
+  key varchar(64) PRIMARY KEY,
+  encrypted_value text NOT NULL,
+  masked_hint varchar(32) NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT chk_app_secrets_key_non_empty CHECK (char_length(trim(key)) > 0),
+  CONSTRAINT chk_app_secrets_value_non_empty CHECK (char_length(trim(encrypted_value)) > 0)
+);`,
+];
+
+/**
+ * Applies the encrypted server secrets DDL (`app_secrets`) idempotently at API startup.
+ */
+export async function ensureAppSecretsSchema(clients: NeonClients): Promise<void> {
+  await clients.poolDb.transaction(async (tx) => {
+    for (const statement of APP_SECRETS_DDL_STATEMENTS) {
+      await tx.execute(sql.raw(statement));
+    }
+  });
+}

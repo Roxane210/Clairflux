@@ -64,6 +64,7 @@ import {
   type Currency,
   type DeltaSyncResponse,
   type DetectedTransferPair,
+  type GeminiKeyStatus,
   type RecurringSeries,
   type RecurringStatus,
   type RuleId,
@@ -88,8 +89,11 @@ import {
 } from 'drizzle-orm';
 import { createApp, type AppDependencies } from './app.js';
 import { EnvValidationError, parseApiEnv, type ApiEnv } from './config/env.js';
+import { encryptSecret, maskApiKey } from './config/secret-crypto.js';
 import { createNeonClients, type NeonClients } from './db/client.js';
+import { consolidateRevolutAccountsInTx } from './db/consolidate-revolut.js';
 import {
+  ensureAppSecretsSchema,
   ensureBalanceAnchorsSchema,
   ensureDriveArchivesSchema,
   ensureLot1CategoriesSchemaAndSeed,
@@ -103,6 +107,7 @@ import {
   aiCategorizationRuns,
   aiMonthlyBriefs,
   aiRuleSuggestions,
+  appSecrets,
   appliedClientMutations,
   budgetConfigs,
   budgetLimits,
@@ -148,6 +153,7 @@ import {
   type RuleEvalTransaction,
   type RuleView,
   type SessionRepository,
+  type SettingsService,
   type TransactionDetail,
   type TransactionPatchInput,
   type TransferDecisionDispatcher,
@@ -2341,6 +2347,177 @@ export function createNeonAppDependencies(
       return {
         accounts: rows.map((row) => mapAccountRow(row, usdRateMicro)),
         latest_revision: latestRevision,
+      };
+    },
+    async consolidateRevolutAccounts() {
+      return clients.poolDb.transaction((tx) => consolidateRevolutAccountsInTx(tx));
+    },
+  };
+
+  const GEMINI_SECRET_KEY = 'gemini_api_key';
+  const WorkerGeminiTestResponseSchema = z.object({
+    ok: z.boolean(),
+    status_code: z.number().int().nullable().optional(),
+    message: z.string().min(1),
+  });
+
+  const callWorkerGeminiKeyTest = async (apiKey?: string): Promise<
+    | { readonly reachable: true; readonly valid: boolean; readonly statusCode: number | null; readonly message: string }
+    | { readonly reachable: false; readonly message: string }
+  > => {
+    try {
+      const response = await fetch(`${env.SYNC_WORKER_URL}/internal/settings/gemini-key/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Token': internalWorkerToken,
+          'X-Internal-Worker-Token': internalWorkerToken,
+        },
+        body: JSON.stringify(apiKey !== undefined ? { api_key: apiKey } : {}),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) {
+        return {
+          reachable: false,
+          message: `Le sync-worker a répondu HTTP ${response.status} lors du test de la clé Gemini.`,
+        };
+      }
+      const parsed = WorkerGeminiTestResponseSchema.safeParse(await response.json());
+      if (!parsed.success) {
+        return {
+          reachable: false,
+          message: 'Réponse invalide reçue du sync-worker lors du test Gemini.',
+        };
+      }
+      return {
+        reachable: true,
+        valid: parsed.data.ok,
+        statusCode: parsed.data.status_code ?? null,
+        message: parsed.data.message,
+      };
+    } catch (err) {
+      return {
+        reachable: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de joindre le sync-worker pour tester la clé Gemini.',
+      };
+    }
+  };
+
+  const callWorkerGeminiKeyReload = async (): Promise<void> => {
+    try {
+      await fetch(`${env.SYNC_WORKER_URL}/internal/settings/gemini-key/reload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Token': internalWorkerToken,
+          'X-Internal-Worker-Token': internalWorkerToken,
+        },
+        body: '{}',
+        signal: AbortSignal.timeout(5_000),
+      });
+    } catch (err) {
+      console.warn(
+        '[api] Notification reload clé Gemini vers sync-worker échouée (sera rafraîchie sous 10s):',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  };
+
+  const settingsService: SettingsService = {
+    async getGeminiKeyStatus(): Promise<GeminiKeyStatus> {
+      const rows = await clients.httpDb
+        .select()
+        .from(appSecrets)
+        .where(eq(appSecrets.key, GEMINI_SECRET_KEY))
+        .limit(1);
+      const row = rows[0];
+      if (row !== undefined) {
+        return {
+          configured: true,
+          source: 'database',
+          masked_hint: row.maskedHint,
+          updated_at: row.updatedAt.toISOString(),
+        };
+      }
+      return {
+        configured: true,
+        source: 'env',
+        masked_hint: null,
+        updated_at: null,
+      };
+    },
+
+    async updateGeminiKey(apiKey: string) {
+      const trimmed = apiKey.trim();
+      const testOutcome = await callWorkerGeminiKeyTest(trimmed);
+      if (!testOutcome.reachable) {
+        return { ok: false, reason: 'worker_unavailable', message: testOutcome.message } as const;
+      }
+      if (!testOutcome.valid) {
+        return { ok: false, reason: 'invalid_key', message: testOutcome.message } as const;
+      }
+
+      const now = new Date();
+      const encryptedValue = encryptSecret(trimmed, internalWorkerToken);
+      const maskedHint = maskApiKey(trimmed);
+
+      await clients.httpDb
+        .insert(appSecrets)
+        .values({
+          key: GEMINI_SECRET_KEY,
+          encryptedValue,
+          maskedHint,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: appSecrets.key,
+          set: {
+            encryptedValue,
+            maskedHint,
+            updatedAt: now,
+          },
+        });
+
+      await callWorkerGeminiKeyReload();
+
+      return {
+        ok: true,
+        status: {
+          configured: true,
+          source: 'database',
+          masked_hint: maskedHint,
+          updated_at: now.toISOString(),
+        },
+      } as const;
+    },
+
+    async resetGeminiKey(): Promise<GeminiKeyStatus> {
+      await clients.httpDb.delete(appSecrets).where(eq(appSecrets.key, GEMINI_SECRET_KEY));
+      await callWorkerGeminiKeyReload();
+      return {
+        configured: true,
+        source: 'env',
+        masked_hint: null,
+        updated_at: null,
+      };
+    },
+
+    async testActiveGeminiKey() {
+      const testOutcome = await callWorkerGeminiKeyTest();
+      if (!testOutcome.reachable) {
+        return {
+          valid: false,
+          message: testOutcome.message,
+          status_code: null,
+        };
+      }
+      return {
+        valid: testOutcome.valid,
+        message: testOutcome.message,
+        status_code: testOutcome.statusCode,
       };
     },
   };
@@ -6299,6 +6476,7 @@ export function createNeonAppDependencies(
     balanceAnchorsRepository,
     transferReconciliationRepository,
     transferDecisionDispatcher,
+    settingsService,
     apk: apkRepository,
   };
 }
@@ -6321,6 +6499,7 @@ export function startServer(
     await ensureLot4AnalyticsRecurringSchema(clients);
     await ensureDriveArchivesSchema(clients);
     await ensureBalanceAnchorsSchema(clients);
+    await ensureAppSecretsSchema(clients);
     try {
       await clients.poolDb
         .update(syncMeta)

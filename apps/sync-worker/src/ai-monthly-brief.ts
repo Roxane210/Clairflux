@@ -345,12 +345,16 @@ async function extractBriefHttpErrorDetail(response: Response): Promise<string> 
 }
 
 export function createHttpGeminiMonthlyBriefClient(options: {
-  readonly apiKey: string;
+  readonly apiKey: string | (() => Promise<string> | string);
   readonly fetchImpl?: FetchLike | undefined;
   readonly timeoutMs?: number | undefined;
 }): GeminiMonthlyBriefClient {
   const fetchImpl: FetchLike = options.fetchImpl ?? globalThis.fetch;
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_MONTHLY_BRIEF_TIMEOUT_MS;
+  const resolveApiKey = async (): Promise<string> => {
+    const raw = typeof options.apiKey === 'function' ? await options.apiKey() : options.apiKey;
+    return raw.trim();
+  };
 
   return {
     async generateBrief(
@@ -358,6 +362,15 @@ export function createHttpGeminiMonthlyBriefClient(options: {
     ): Promise<GeminiMonthlyBriefModelResponse> {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(request.model)}:generateContent`;
       const effectiveTimeoutMs = request.timeoutMs > 0 ? request.timeoutMs : defaultTimeoutMs;
+      const apiKey = await resolveApiKey();
+      if (apiKey.length === 0) {
+        return {
+          ok: false,
+          errorCode: 'GEMINI_AUTH_INVALID',
+          message:
+            'Clé API Gemini absente ou vide. Renseignez une clé valide dans Paramètres > Clé API Gemini.',
+        };
+      }
 
       let response: Response;
       try {
@@ -365,7 +378,7 @@ export function createHttpGeminiMonthlyBriefClient(options: {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-goog-api-key': options.apiKey,
+            'x-goog-api-key': apiKey,
           },
           body: JSON.stringify({
             contents: [{ role: 'user', parts: [{ text: request.prompt }] }],
@@ -383,6 +396,16 @@ export function createHttpGeminiMonthlyBriefClient(options: {
           ok: false,
           errorCode: 'GEMINI_TIMEOUT',
           message: `Timeout ou erreur réseau Gemini (${request.model}) : ${message}`,
+        };
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        const detail = await extractBriefHttpErrorDetail(response);
+        const suffix = detail.length > 0 ? ` — ${detail}` : '';
+        return {
+          ok: false,
+          errorCode: 'GEMINI_AUTH_INVALID',
+          message: `Clé API Gemini invalide ou expirée (HTTP ${response.status} sur ${request.model}${suffix}). Mettez à jour votre clé dans Paramètres > Clé API Gemini.`,
         };
       }
 
@@ -456,7 +479,7 @@ export type GenerateAiMonthlyBriefInput =
     }
   | {
       readonly request: AiMonthlyBriefRequest;
-      readonly apiKey: string;
+      readonly apiKey: string | (() => Promise<string> | string);
       readonly fetchImpl?: FetchLike | undefined;
       readonly timeoutMs?: number | undefined;
     };
@@ -500,6 +523,9 @@ export async function generateAiMonthlyBrief(
         errorCode: response.errorCode,
         message: response.message,
       });
+      if (response.errorCode === 'GEMINI_AUTH_INVALID') {
+        throw new AiMonthlyBriefGenerationError('GEMINI_AUTH_INVALID', response.message, attempts);
+      }
       continue;
     }
 

@@ -66,7 +66,8 @@ export type AiGeminiModelName = AiGeminiDecisionModelName | AiGeminiFallbackMode
 export type AiGeminiErrorCode =
   | 'GEMINI_TIMEOUT'
   | 'GEMINI_QUOTA_EXCEEDED'
-  | 'GEMINI_SCHEMA_INVALID';
+  | 'GEMINI_SCHEMA_INVALID'
+  | 'GEMINI_AUTH_INVALID';
 
 const DEFAULT_AI_GEMINI_TIMEOUT_MS = 60_000;
 const MAX_REGEX_PATTERN_LENGTH = 120;
@@ -1117,12 +1118,24 @@ export function validateAndResolveDecisionAnswers(input: {
   };
 }
 
-const GeminiDecisionAnswerSchema = z.object({
-  type: z.literal('choice').optional(),
-  choice: z.string().trim().min(1).max(64),
-  probabilities: z.record(z.string(), z.number().min(0).max(1)).default({}),
-  confidence: z.number().min(0).max(1),
-});
+const GeminiDecisionAnswerSchema = z.preprocess(
+  (raw) => {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return raw;
+    }
+    const rec = raw as Record<string, unknown>;
+    if (rec['choice'] === undefined && typeof rec['selected'] === 'string') {
+      return { ...rec, choice: rec['selected'] };
+    }
+    return raw;
+  },
+  z.object({
+    type: z.literal('choice').optional(),
+    choice: z.string().trim().min(1).max(64),
+    probabilities: z.record(z.string(), z.number().min(0).max(1)).default({}),
+    confidence: z.number().min(0).max(1),
+  }),
+);
 
 const GeminiDecisionsRestResponseSchema = z.object({
   answers: z.record(z.string(), GeminiDecisionAnswerSchema),
@@ -1132,6 +1145,12 @@ const GeminiDecisionsRestResponseSchema = z.object({
       total_input_tokens: z.number().int().nonnegative().optional(),
       totalTokens: z.number().int().nonnegative().optional(),
       totalInputTokens: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
+  usageMetadata: z
+    .object({
+      totalTokenCount: z.number().int().nonnegative().optional(),
+      inputTokenCount: z.number().int().nonnegative().optional(),
     })
     .optional(),
 });
@@ -1195,12 +1214,16 @@ async function readGeminiErrorDetail(response: Response): Promise<string> {
  * Strictly authenticates via `'x-goog-api-key'` header (never in URL query string).
  */
 export function createHttpGeminiCategorizerClient(options: {
-  readonly apiKey: string;
+  readonly apiKey: string | (() => Promise<string> | string);
   readonly fetchImpl?: FetchLike | undefined;
   readonly timeoutMs?: number | undefined;
 }): GeminiCategorizerClient {
   const fetchImpl: FetchLike = options.fetchImpl ?? globalThis.fetch;
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_AI_GEMINI_TIMEOUT_MS;
+  const resolveApiKey = async (): Promise<string> => {
+    const raw = typeof options.apiKey === 'function' ? await options.apiKey() : options.apiKey;
+    return raw.trim();
+  };
 
   return {
     async categorizeBatch(
@@ -1208,6 +1231,15 @@ export function createHttpGeminiCategorizerClient(options: {
     ): Promise<GeminiCategorizeModelResponse> {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(request.model)}:generateContent`;
       const effectiveTimeoutMs = request.timeoutMs > 0 ? request.timeoutMs : defaultTimeoutMs;
+      const apiKey = await resolveApiKey();
+      if (apiKey.length === 0) {
+        return {
+          ok: false,
+          errorCode: 'GEMINI_AUTH_INVALID',
+          message:
+            'Clé API Gemini absente ou vide. Renseignez une clé valide dans Paramètres > Clé API Gemini.',
+        };
+      }
 
       let response: Response;
       try {
@@ -1215,7 +1247,7 @@ export function createHttpGeminiCategorizerClient(options: {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-goog-api-key': options.apiKey,
+            'x-goog-api-key': apiKey,
           },
           body: JSON.stringify({
             contents: [{ role: 'user', parts: [{ text: request.prompt }] }],
@@ -1233,6 +1265,16 @@ export function createHttpGeminiCategorizerClient(options: {
           ok: false,
           errorCode: 'GEMINI_TIMEOUT',
           message: `Timeout ou erreur réseau Gemini (${request.model}) : ${message}`,
+        };
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        const detail = await readGeminiErrorDetail(response);
+        const suffix = detail.length > 0 ? ` — ${detail}` : '';
+        return {
+          ok: false,
+          errorCode: 'GEMINI_AUTH_INVALID',
+          message: `Clé API Gemini invalide ou expirée (HTTP ${response.status} sur ${request.model}${suffix}). Mettez à jour votre clé dans Paramètres > Clé API Gemini.`,
         };
       }
 
@@ -1305,6 +1347,15 @@ export function createHttpGeminiCategorizerClient(options: {
       request: GeminiDecisionsBatchRequest,
     ): Promise<GeminiDecisionsBatchResponse> {
       const effectiveTimeoutMs = request.timeoutMs > 0 ? request.timeoutMs : defaultTimeoutMs;
+      const apiKey = await resolveApiKey();
+      if (apiKey.length === 0) {
+        return {
+          ok: false,
+          errorCode: 'GEMINI_AUTH_INVALID',
+          message:
+            'Clé API Gemini absente ou vide. Renseignez une clé valide dans Paramètres > Clé API Gemini.',
+        };
+      }
       const serializedBody = JSON.stringify({
         model: request.model,
         input: request.input,
@@ -1317,7 +1368,7 @@ export function createHttpGeminiCategorizerClient(options: {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-goog-api-key': options.apiKey,
+            'x-goog-api-key': apiKey,
           },
           body: serializedBody,
           signal: AbortSignal.timeout(effectiveTimeoutMs),
@@ -1328,6 +1379,16 @@ export function createHttpGeminiCategorizerClient(options: {
           ok: false,
           errorCode: 'GEMINI_TIMEOUT',
           message: `Timeout ou erreur réseau Gemini (${request.model}) : ${message}`,
+        };
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        const detail = await readGeminiErrorDetail(response);
+        const suffix = detail.length > 0 ? ` — ${detail}` : '';
+        return {
+          ok: false,
+          errorCode: 'GEMINI_AUTH_INVALID',
+          message: `Clé API Gemini invalide ou expirée (HTTP ${response.status} sur ${request.model}${suffix}). Mettez à jour votre clé dans Paramètres > Clé API Gemini.`,
         };
       }
 
@@ -1391,7 +1452,9 @@ export function createHttpGeminiCategorizerClient(options: {
         parsed.data.usage?.total_tokens ??
         parsed.data.usage?.totalTokens ??
         parsed.data.usage?.total_input_tokens ??
-        parsed.data.usage?.totalInputTokens;
+        parsed.data.usage?.totalInputTokens ??
+        parsed.data.usageMetadata?.totalTokenCount ??
+        parsed.data.usageMetadata?.inputTokenCount;
       const estimatedTokens =
         reportedTokens !== undefined
           ? reportedTokens
@@ -1421,6 +1484,7 @@ export type CategorizeBatchFallbackResult =
     }
   | {
       readonly ok: false;
+      readonly authInvalid?: boolean | undefined;
       readonly latencyMs: number;
       readonly errorMessage: string;
       readonly attempts: ReadonlyArray<{
@@ -1473,6 +1537,8 @@ export async function categorizeBatchWithFallback(input: {
     readonly message?: string | undefined;
   }> = [];
 
+  const attemptedChain: AiGeminiModelName[] = [];
+
   if (input.client.evaluateDecisionsBatch !== undefined) {
     const decisionCatalog = buildDecisionCategoryCatalog(input.catalog);
     if (decisionCatalog.options.length === 0) {
@@ -1484,6 +1550,7 @@ export async function categorizeBatchWithFallback(input: {
         `[sync-worker][ai-categorizer] Repli vers chaîne générative : reason=catalog_exceeds_254_options options_count=${decisionCatalog.options.length}`,
       );
     } else {
+      attemptedChain.push(AI_GEMINI_DECISION_MODEL);
       const decisionsPayload = buildGeminiDecisionsRequestPayload({
         decisionCatalog,
         items: groups.map((g) => g.item),
@@ -1501,6 +1568,22 @@ export async function categorizeBatchWithFallback(input: {
           errorCode: decisionResponse.errorCode,
           message: decisionResponse.message,
         });
+        if (decisionResponse.errorCode === 'GEMINI_AUTH_INVALID') {
+          const latencyMs = Math.max(0, Date.now() - startedAtMs);
+          return {
+            ok: false,
+            authInvalid: true,
+            latencyMs,
+            errorMessage: decisionResponse.message,
+            attempts: [
+              {
+                model: AI_GEMINI_DECISION_MODEL,
+                errorCode: 'GEMINI_AUTH_INVALID',
+                message: decisionResponse.message,
+              },
+            ],
+          };
+        }
         console.warn(
           `[sync-worker][ai-categorizer] Repli depuis ${AI_GEMINI_DECISION_MODEL} vers chaîne générative : code=${decisionResponse.errorCode} reason=${decisionResponse.message}`,
         );
@@ -1549,6 +1632,7 @@ export async function categorizeBatchWithFallback(input: {
   });
 
   for (const model of AI_GEMINI_FALLBACK_MODELS) {
+    attemptedChain.push(model);
     const response = await input.client.categorizeBatch({
       model,
       prompt,
@@ -1561,6 +1645,21 @@ export async function categorizeBatchWithFallback(input: {
         errorCode: response.errorCode,
         message: response.message,
       });
+      if (response.errorCode === 'GEMINI_AUTH_INVALID') {
+        const latencyMs = Math.max(0, Date.now() - startedAtMs);
+        const failedAttempts = attempts.map((a) => ({
+          model: a.model,
+          errorCode: a.errorCode ?? ('GEMINI_AUTH_INVALID' as const),
+          message: a.message ?? response.message,
+        }));
+        return {
+          ok: false,
+          authInvalid: true,
+          latencyMs,
+          errorMessage: response.message,
+          attempts: failedAttempts,
+        };
+      }
       continue;
     }
 
@@ -1610,6 +1709,8 @@ export async function categorizeBatchWithFallback(input: {
   const summary = failedAttempts
     .map((a) => `${a.model}: ${a.errorCode} (${a.message})`)
     .join(' | ');
+  const chainLabel =
+    attemptedChain.length > 0 ? attemptedChain.join(' -> ') : AI_GEMINI_FALLBACK_MODELS.join(' -> ');
 
   console.warn(
     `[sync-worker][ai-categorizer] Échec complet du lot : latency_ms=${latencyMs} batch_tx=${input.batch.length} summary=${summary}`,
@@ -1618,7 +1719,7 @@ export async function categorizeBatchWithFallback(input: {
   return {
     ok: false,
     latencyMs,
-    errorMessage: `Échec catégorisation IA après fallback [${AI_GEMINI_FALLBACK_MODELS.join(' -> ')}] : ${summary}`,
+    errorMessage: `Échec catégorisation IA après fallback [${chainLabel}] : ${summary}`,
     attempts: failedAttempts,
   };
 }
@@ -1784,6 +1885,23 @@ export async function runAiCategorizationBackfill(
       });
 
       if (!batchOutcome.ok) {
+        if (batchOutcome.authInvalid === true) {
+          processedCount = eligible.length;
+          failedCount = Math.max(0, eligible.length - autoAppliedCount - queuedReviewCount);
+          lastError = batchOutcome.errorMessage.slice(0, 1000);
+          await deps.store.updateRunProgress({
+            runId,
+            cursorTxId,
+            modelUsed,
+            processedCount,
+            autoAppliedCount,
+            queuedReviewCount,
+            failedCount,
+            estimatedTokens,
+            lastError,
+          });
+          break;
+        }
         processedCount += batch.length;
         failedCount += batch.length;
         lastError = batchOutcome.errorMessage.slice(0, 1000);

@@ -9,8 +9,11 @@ import {
   BudgetMonthlyOverrideSchema,
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
   CategorySchema,
+  ConsolidateRevolutResultSchema,
+  GeminiKeyStatusSchema,
   ReconcileTransfersResponseSchema,
   RecurringSeriesSchema,
+  TestGeminiKeyResponseSchema,
   parseRuleId,
   toSyncRevision,
   type AccountId,
@@ -28,17 +31,21 @@ import {
   type CategorizationRule,
   type Category,
   type CategoryId,
+  type ConsolidateRevolutResult,
   type CreateRecurringSeriesBody,
   type DetectedTransferPair,
   type DriveSyncRunSummary,
+  type GeminiKeyStatus,
   type GenerateAiMonthlyBriefBody,
   type RecurringSeries,
   type ResolveAiReviewDecision,
   type ResolveTransferPairBody,
   type RuleId,
+  type TestGeminiKeyResponse,
   type Transaction,
   type TransactionId,
   type TransactionNote,
+  type UpdateGeminiKeyBody,
   type UpdateRecurringSeriesBody,
   type UpsertBalanceAnchorBody,
   type UpsertBudgetConfigBody,
@@ -90,6 +97,12 @@ export const BALANCE_ANCHOR_OFFLINE_MESSAGE =
 export const TRANSFER_OFFLINE_MESSAGE =
   'La réconciliation des virements inter-comptes nécessite une connexion active.' as const;
 
+export const SETTINGS_OFFLINE_MESSAGE =
+  'La configuration de la clé IA nécessite une connexion active.' as const;
+
+export const REVOLUT_CONSOLIDATION_OFFLINE_MESSAGE =
+  'La consolidation des comptes Revolut nécessite une connexion active.' as const;
+
 export interface AiBackfillStatusSummary {
   readonly run: AiCategorizationRun | null;
   readonly pending_review_count: number;
@@ -123,6 +136,18 @@ export type AiBriefActionResult =
       readonly brief: AiMonthlyBrief;
       readonly cached: boolean;
     }
+  | { readonly ok: false; readonly message: string };
+
+export type GeminiKeyActionResult =
+  | { readonly ok: true; readonly status: GeminiKeyStatus; readonly message: string }
+  | { readonly ok: false; readonly message: string };
+
+export type TestGeminiKeyActionResult =
+  | { readonly ok: true; readonly result: TestGeminiKeyResponse }
+  | { readonly ok: false; readonly message: string };
+
+export type ConsolidateRevolutActionResult =
+  | { readonly ok: true; readonly result: ConsolidateRevolutResult; message: string }
   | { readonly ok: false; readonly message: string };
 
 export interface CreateCategoryInput {
@@ -235,6 +260,11 @@ export interface OfflineStoreApi {
   readonly generateAiMonthlyBrief: (
     payload: GenerateAiMonthlyBriefBody,
   ) => Promise<AiBriefActionResult>;
+  readonly getGeminiKeyStatus: () => Promise<GeminiKeyActionResult>;
+  readonly updateGeminiKey: (payload: UpdateGeminiKeyBody) => Promise<GeminiKeyActionResult>;
+  readonly resetGeminiKey: () => Promise<GeminiKeyActionResult>;
+  readonly testGeminiKey: () => Promise<TestGeminiKeyActionResult>;
+  readonly consolidateRevolutAccounts: () => Promise<ConsolidateRevolutActionResult>;
   readonly syncFromServer: () => Promise<void>;
   readonly flushNow: () => Promise<void>;
 }
@@ -313,6 +343,11 @@ export interface OfflineController {
   resolveTransferPair(payload: ResolveTransferPairBody): Promise<TransferActionResult>;
   unmarkTransferGroup(transferGroupId: string): Promise<TransferActionResult>;
   generateAiMonthlyBrief(payload: GenerateAiMonthlyBriefBody): Promise<AiBriefActionResult>;
+  getGeminiKeyStatus(): Promise<GeminiKeyActionResult>;
+  updateGeminiKey(payload: UpdateGeminiKeyBody): Promise<GeminiKeyActionResult>;
+  resetGeminiKey(): Promise<GeminiKeyActionResult>;
+  testGeminiKey(): Promise<TestGeminiKeyActionResult>;
+  consolidateRevolutAccounts(): Promise<ConsolidateRevolutActionResult>;
   syncFromServer(): Promise<void>;
   flushNow(): Promise<void>;
 }
@@ -1624,6 +1659,115 @@ export function createOfflineController(
       return { ok: true, message };
     }
 
+    async function getGeminiKeyStatus(): Promise<GeminiKeyActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/settings/gemini-key',
+        'GET',
+        null,
+        'Impossible de lire le statut de la clé IA',
+        SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = GeminiKeyStatusSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        const msg = 'Réponse statut clé IA non conforme au contrat Zod.';
+        return { ok: false, message: msg };
+      }
+      return { ok: true, status: parsed.data, message: 'Statut clé IA récupéré.' };
+    }
+
+    async function updateGeminiKey(
+      payload: UpdateGeminiKeyBody,
+    ): Promise<GeminiKeyActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/settings/gemini-key',
+        'PUT',
+        { ...payload },
+        'Impossible d’enregistrer la nouvelle clé IA',
+        SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = GeminiKeyStatusSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        const msg = 'Réponse mise à jour clé IA non conforme au contrat Zod.';
+        return { ok: false, message: msg };
+      }
+      const message = 'Clé IA mise à jour et vérifiée avec succès.';
+      emit({ syncMessage: message });
+      return { ok: true, status: parsed.data, message };
+    }
+
+    async function resetGeminiKey(): Promise<GeminiKeyActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/settings/gemini-key',
+        'DELETE',
+        null,
+        'Impossible de réinitialiser la clé IA',
+        SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = GeminiKeyStatusSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        const msg = 'Réponse réinitialisation clé IA non conforme au contrat Zod.';
+        return { ok: false, message: msg };
+      }
+      const message = 'Clé IA personnalisée supprimée (retour à la configuration serveur).';
+      emit({ syncMessage: message });
+      return { ok: true, status: parsed.data, message };
+    }
+
+    async function testGeminiKey(): Promise<TestGeminiKeyActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/settings/gemini-key/test',
+        'POST',
+        {},
+        'Impossible de tester la clé IA active',
+        SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = TestGeminiKeyResponseSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        return { ok: false, message: 'Réponse test clé IA non conforme au contrat Zod.' };
+      }
+      return { ok: true, result: parsed.data };
+    }
+
+    async function consolidateRevolutAccounts(): Promise<ConsolidateRevolutActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/accounts/consolidate-revolut',
+        'POST',
+        {},
+        'Impossible de consolider les comptes Revolut',
+        REVOLUT_CONSOLIDATION_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = ConsolidateRevolutResultSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        const msg = 'Réponse consolidation Revolut non conforme au contrat Zod.';
+        emit({ syncMessage: msg });
+        return { ok: false, message: msg };
+      }
+
+      await syncFromServer();
+      const summary = parsed.data;
+      const message =
+        summary.merged_accounts_count > 0
+          ? `Comptes Revolut consolidés : ${summary.merged_accounts_count} doublon(s) fusionné(s), ${summary.deduplicated_transactions_count} doublon(s) d’opération supprimé(s) — ${summary.remaining_revolut_accounts} compte(s) Revolut restant(s).`
+          : 'Aucun doublon de compte Revolut à fusionner.';
+      emit({ syncMessage: message });
+      return { ok: true, result: summary, message };
+    }
+
     return {
       getState(): OfflineStoreState {
       return state;
@@ -2070,6 +2214,11 @@ export function createOfflineController(
     resolveTransferPair,
     unmarkTransferGroup,
     generateAiMonthlyBrief,
+    getGeminiKeyStatus,
+    updateGeminiKey,
+    resetGeminiKey,
+    testGeminiKey,
+    consolidateRevolutAccounts,
     syncFromServer,
     flushNow,
   };
@@ -2270,6 +2419,26 @@ export function useOfflineStore(
     (payload: GenerateAiMonthlyBriefBody) => controller.generateAiMonthlyBrief(payload),
     [controller],
   );
+  const getGeminiKeyStatus = useCallback(
+    () => controller.getGeminiKeyStatus(),
+    [controller],
+  );
+  const updateGeminiKey = useCallback(
+    (payload: UpdateGeminiKeyBody) => controller.updateGeminiKey(payload),
+    [controller],
+  );
+  const resetGeminiKey = useCallback(
+    () => controller.resetGeminiKey(),
+    [controller],
+  );
+  const testGeminiKey = useCallback(
+    () => controller.testGeminiKey(),
+    [controller],
+  );
+  const consolidateRevolutAccounts = useCallback(
+    () => controller.consolidateRevolutAccounts(),
+    [controller],
+  );
   const syncFromServer = useCallback(() => controller.syncFromServer(), [controller]);
   const flushNow = useCallback(() => controller.flushNow(), [controller]);
 
@@ -2315,6 +2484,11 @@ export function useOfflineStore(
     resolveTransferPair,
     unmarkTransferGroup,
     generateAiMonthlyBrief,
+    getGeminiKeyStatus,
+    updateGeminiKey,
+    resetGeminiKey,
+    testGeminiKey,
+    consolidateRevolutAccounts,
     syncFromServer,
     flushNow,
   };
