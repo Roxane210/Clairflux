@@ -2,12 +2,21 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.3.1` (Gestion à chaud de la clé API Gemini, fail-fast `gemini-decision-1`, cases à cocher par compte en Synthèse & consolidation Revolut)
+- **Version active** : `v1.4.0` (Lot 1 — Gouvernance & fusion multi-comptes, objectif d'épargne mensuel, Vue Année éditable Desktop/Mobile & navigation croisée)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.4.0`
+
+- **Validation obligatoire avant création de compte PDF (`pending_account_approvals`, `account_aliases`)** : tout compte inconnu détecté dans un relevé BoursoBank ou Revolut met le checkpoint en pause (`awaiting_account_approval`) sans archiver le PDF ni rappeler Gemini ; les écrans **Synchro**, **Paramètres** et le bandeau d'alerte affichent les métadonnées du PDF (*fichier*, *dates début → fin*, *devise*, *type*, *nb d'opérations*, *solde* et *3 aperçus*) avec 3 actions simultanées (**Joindre à un compte existant**, **Créer ce nouveau compte**, **Ignorer** sans résurrection) et reprise atomique côté worker (`POST /internal/checkpoints/:checkpointId/resume-commit`).
+- **Fusion manuelle multi-comptes (`POST /api/accounts/merge`)** : regroupement dans **Paramètres** de plusieurs comptes de même banque et même devise vers un compte cible avec prévisualisation `dry_run`, choix du calcul de solde (*relevé le plus récent* par défaut ou *additionner les soldes*), déduplication en deux passes sur `dedup_hash`, préservation des transferts internes et purge locale de `clairflux_overview_excluded_accounts_v1`.
+- **Objectif d'épargne mensuel (`budget_settings`, `/api/budgets/settings`)** : saisie et synchronisation Delta Sync v2 d'un objectif mensuel en EUR comparé au *Reste à épargner* en vue **Mois** (`×1`), **Année** (`×12`) et **Personnalisée** (rappel de référence + prorata indicatif sur `N` jours).
+- **Vue Année éditable Desktop / Mobile, Navigation croisée & Alertes Synthèse réelles** : édition directe par cellule `(catégorie × mois)` sur ordinateur et via fiches `<details>` tactiles sur mobile (`@container < 768 px`, `>= 44×44 px`), bascule directe `Budget / Synthèse Alertes → Transactions > Opérations` 100 % fonctionnelle hors-ligne avec bandeau retour, et vrai rythme du mois dans `BudgetAlertsPanel`.
 
 ---
 
@@ -151,12 +160,12 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 
 ## Index des packages (EGM Blueprint)
 
-| Workspace / Artefact | Rôle (`v1.3.1`) | Documentation EGM |
+| Workspace / Artefact | Rôle (`v1.4.0`) | Documentation EGM |
 | :--- | :--- | :--- |
-| **`@clairflux/shared`** | Contrats Zod partagés (`ArchiveStatusSchema`, `DriveSyncFileStatusSchema`, `BalanceAnchorSchema`, `ReconcileTransfers*`, `BulkUpsertBudgetConfigsBodySchema`, `GeminiKeyStatusSchema`, `ConsolidateRevolutResultSchema`), Branded Types, constantes Drive, pack français à 2 niveaux, moteurs purs (`budgets.ts`, `budget-table.ts`, `balance-anchors.ts`, `transfers.ts`, `analytics.ts`), arithmétique centimes/FX, `CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0'` et `CLAIRFLUX_BUILD_VERSION = '1.3.1'`. | [./packages/shared/README.md](./packages/shared/README.md) |
-| **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/categories`, `/api/ai/*`, `/api/budgets/*` dont `configs/bulk`, `/api/balance-anchors`, `/api/transfers/*`, `/api/analytics/*`, `/api/transactions`, `/api/rules`, `GET/POST /api/sync/delta` v2, `POST /api/sync/drive`, `/api/apk/*`), persistance Drizzle Neon & migrations Expand (`0001..0005` + initialisation idempotente `account_balance_anchors`). | [./apps/api/README.md](./apps/api/README.md) |
-| **`@clairflux/sync-worker`** | Worker isolé Drive (2 dossiers exclusifs, `Archives`, anti-homonyme & anti-copie MD5) + `pdfjs-dist` isolé + fallback OCR Gemini + catégorisation IA (`gemini-decision-1`), arbitrage virements ambigus (`/internal/ai/transfer-decisions`, IBAN masqués) et Bilan IA Mensuel (`/internal/ai/monthly-brief`) + resolver FX BCE + checkpoints SQL Neon (`backend_net`). | [./apps/sync-worker/README.md](./apps/sync-worker/README.md) |
-| **`@clairflux/web`** | Frontend React 19 + Vite + Recharts (`OverviewAnalyticsPanel`, Sankey pleine largeur, ancrage multi-dates `BalanceAnchorsDialog`, Web Worker `forecast.worker.ts`) + `Budget` (tableau statistique & sliders `+`/`−`, Mois/Année/Personnalisée, Rollover, `Récurrents & Calendrier`) + Grand Livre (`Opérations`, `À réviser (IA)` avec réconciliation virements 1 clic, `Règles`, `Catégories`) + `Synchro` + Offline IndexedDB/Outbox + `ApkDownloadCard`. | [./apps/web/README.md](./apps/web/README.md) |
+| **`@clairflux/shared`** | Contrats Zod partagés (`MergeAccounts*`, `PendingAccountApproval*`, `BudgetSettings*`, `ArchiveStatusSchema`, `DriveSyncFileStatusSchema`, `BalanceAnchorSchema`, `ReconcileTransfers*`, `BulkUpsertBudgetConfigsBodySchema`, `GeminiKeyStatusSchema`, `ConsolidateRevolutResultSchema`), Branded Types, constantes Drive, pack français à 2 niveaux, moteurs purs (`budgets.ts`, `budget-table.ts`, `balance-anchors.ts`, `transfers.ts`, `analytics.ts`), arithmétique centimes/FX, `CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0'` et `CLAIRFLUX_BUILD_VERSION = '1.4.0'`. | [./packages/shared/README.md](./packages/shared/README.md) |
+| **`@clairflux/api`** | API HTTP Node 22 (`Hono` + `apps/api/src/server.ts`), auth Argon2id/HMAC-SHA256 + CSRF fail-closed, routes métier (`/api/accounts/merge`, `/api/accounts/pending-approvals*`, `/api/categories`, `/api/ai/*`, `/api/budgets/*` dont `settings` et `configs/bulk`, `/api/balance-anchors`, `/api/transfers/*`, `/api/analytics/*`, `/api/transactions`, `/api/rules`, `GET/POST /api/sync/delta` v2, `POST /api/sync/drive`, `/api/apk/*`), persistance Drizzle Neon (`account_aliases`, `pending_account_approvals`, `budget_settings`, `ensureGovernanceAndBudgetSettingsSchema`). | [./apps/api/README.md](./apps/api/README.md) |
+| **`@clairflux/sync-worker`** | Worker isolé Drive (2 dossiers exclusifs, `Archives`, anti-homonyme & anti-copie MD5, résolution `account_aliases`, pause `awaiting_account_approval` et reprise idempotente `POST /internal/checkpoints/:checkpointId/resume-commit`) + `pdfjs-dist` isolé + fallback OCR Gemini + catégorisation IA (`gemini-decision-1`), arbitrage virements ambigus (`/internal/ai/transfer-decisions`) et Bilan IA Mensuel (`/internal/ai/monthly-brief`) + resolver FX BCE + checkpoints SQL Neon (`backend_net`). | [./apps/sync-worker/README.md](./apps/sync-worker/README.md) |
+| **`@clairflux/web`** | Frontend React 19 + Vite + Recharts (`OverviewAnalyticsPanel`, `BudgetAlertsPanel` alimenté sur plans réels, ancrage multi-dates `BalanceAnchorsDialog`, Web Worker `forecast.worker.ts`) + `Budget` (objectif d'épargne mensuel, Vue Année Desktop/Mobile éditable, tableau statistique & sliders `+`/`−`, Rollover, `Récurrents & Calendrier`) + `SettingsDialog` (`PendingAccountApprovalsList`, fusion multi-comptes) + Grand Livre (`Opérations`, navigation croisée hors-ligne, `À réviser (IA)`, `Règles`, `Catégories`) + `Synchro` + Offline IndexedDB/Outbox + `ApkDownloadCard`. | [./apps/web/README.md](./apps/web/README.md) |
 
 ---
 
@@ -165,6 +174,7 @@ Application personnelle de suivi financier multi-banques et multi-comptes (**Bou
 - [Mode d'emploi ClairFlux (`docs/USER_GUIDE.md`)](./docs/USER_GUIDE.md)
 - [Journal des versions (`CHANGELOG.md`)](./CHANGELOG.md)
 - [Guide de Mise en Production (`PRODUCTION_DEPLOY.md`)](./PRODUCTION_DEPLOY.md)
+- [Design Draft EGM v1.4.0 — Gouvernance Comptes, Budget & Navigation](./docs/architecture/design_draft_v1_4_budget_ergonomie_comptes.md)
 - [Design Draft EGM — Archivage Drive (`Archives`) & Déduplication MD5](./docs/architecture/design_draft_drive_archives_and_md5_dedup.md)
 - [Design Draft EGM v2 — Catégories IA, Budget Monarch & Pack Analytique](./docs/architecture/design_draft_ai_budget_analytics.md)
 - [Audit de compatibilité Baseline & WebView Android v2](./docs/architecture/audit_baseline_modern_web_v2.md)
