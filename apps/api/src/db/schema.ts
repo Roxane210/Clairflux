@@ -531,9 +531,14 @@ export const transactions = pgTable(
     index('idx_tx_ai_review_queue')
       .on(t.aiReviewStatus, t.aiConfidenceBp.desc(), t.bookingDate.desc())
       .where(sql`ai_review_status = 'pending_review' AND deleted_at IS NULL`),
-    index('idx_tx_ai_review_status_pending')
-      .on(t.aiReviewStatus)
-      .where(sql`ai_review_status = 'pending_review' AND deleted_at IS NULL`),
+    index('idx_tx_ai_eligible')
+      .on(t.bookingDate)
+      .where(
+        sql`deleted_at IS NULL AND is_manual_category = false AND is_internal_transfer = false AND matched_rule_id IS NULL`,
+      ),
+    index('idx_tx_matched_rule')
+      .on(t.matchedRuleId)
+      .where(sql`matched_rule_id IS NOT NULL AND deleted_at IS NULL`),
     index('idx_tx_recurring_series')
       .on(t.recurringSeriesId, t.bookingDate.desc())
       .where(sql`recurring_series_id IS NOT NULL AND deleted_at IS NULL`),
@@ -958,7 +963,18 @@ export const pendingAccountApprovals = pgTable(
     index('idx_pending_approvals_identity')
       .on(t.bank, t.externalRefMasked, t.currency)
       .where(sql`status = 'pending'`),
+    index('idx_pending_approvals_revision').on(t.revision),
   ],
+);
+
+export const revokedSessions = pgTable(
+  'revoked_sessions',
+  {
+    jti: varchar('jti', { length: 64 }).primaryKey(),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+  },
+  (t) => [index('idx_revoked_sessions_expires_at').on(t.expiresAt)],
 );
 
 export const budgetSettings = pgTable(

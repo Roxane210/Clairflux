@@ -59,6 +59,50 @@ export const ApiEnvSchema = z.object({
     emptyStringToUndefined,
     z.string().url('SYNC_WORKER_URL doit être une URL valide.').default('http://sync-worker:4001'),
   ),
+  APP_SECRETS_ENCRYPTION_KEY: z.preprocess(
+    emptyStringToUndefined,
+    z
+      .string()
+      .trim()
+      .min(32, 'APP_SECRETS_ENCRYPTION_KEY doit contenir au moins 32 caractères.')
+      .optional(),
+  ),
+}).superRefine((env, ctx) => {
+  if (env.NODE_ENV !== 'production') {
+    return;
+  }
+  if (env.CLAIRFLUX_SESSION_SECRET.toUpperCase().includes('CHANGE_ME')) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CLAIRFLUX_SESSION_SECRET'],
+      message: 'CLAIRFLUX_SESSION_SECRET ne peut pas contenir un placeholder CHANGE_ME en production.',
+    });
+  }
+  if (env.CLAIRFLUX_ACCESS_SECRET_HASH.toUpperCase().includes('CHANGE_ME')) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CLAIRFLUX_ACCESS_SECRET_HASH'],
+      message: 'CLAIRFLUX_ACCESS_SECRET_HASH ne peut pas contenir un placeholder CHANGE_ME en production.',
+    });
+  }
+  if (env.APP_SECRETS_ENCRYPTION_KEY?.toUpperCase().includes('CHANGE_ME')) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['APP_SECRETS_ENCRYPTION_KEY'],
+      message: 'APP_SECRETS_ENCRYPTION_KEY ne peut pas contenir un placeholder CHANGE_ME en production.',
+    });
+  }
+  if (
+    !env.CLAIRFLUX_ACCESS_SECRET_HASH.startsWith('$argon2id$') &&
+    !env.CLAIRFLUX_ACCESS_SECRET_HASH.startsWith('$scrypt$')
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CLAIRFLUX_ACCESS_SECRET_HASH'],
+      message:
+        'En production, CLAIRFLUX_ACCESS_SECRET_HASH doit utiliser Argon2id ($argon2id$...) ou scrypt ($scrypt$...).',
+    });
+  }
 });
 
 export type ApiEnv = Readonly<z.infer<typeof ApiEnvSchema>>;

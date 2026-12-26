@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
   convertToEurCents,
+  normalizeRevolutTxLabel,
   parseAccountId,
+  selectBestTransactionIndex,
   toCents,
   toFxRateMicro,
   toSyncRevision,
@@ -12,11 +14,6 @@ import {
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { NeonClients } from './client.js';
 import {
-  computeRevolutDedupHash,
-  normalizeRevolutTxLabel,
-  selectBestTransactionIndex,
-} from './consolidate-revolut.js';
-import {
   accountAliases,
   accountBalanceAnchors,
   accounts,
@@ -25,6 +22,20 @@ import {
   transactionNotes,
   transactions,
 } from './schema.js';
+
+export function computeRevolutDedupHash(input: {
+  readonly accountId: string;
+  readonly currency: Currency;
+  readonly bookingDate: string;
+  readonly amountCents: number;
+  readonly rawLabel: string;
+  readonly occurrenceIndex: number;
+}): string {
+  const normalizedLabel = normalizeRevolutTxLabel(input.rawLabel);
+  const safeLabel = normalizedLabel.length > 0 ? normalizedLabel : 'operation';
+  const canonical = `${input.accountId}|${input.currency}|${input.bookingDate}|${input.amountCents}|${safeLabel}|${input.occurrenceIndex}`;
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
 
 type NeonTx = Parameters<Parameters<NeonClients['poolDb']['transaction']>[0]>[0];
 type AccountDbRow = typeof accounts.$inferSelect;
@@ -514,31 +525,30 @@ export async function mergeAccountsInTx(
     plannedUpdates.push({ row, occIndex, canonicalHash, needsUpdate });
   }
 
-  // Pass 1: temporary non-colliding dedup_hash for ALL rows whose hash or account changes
-  for (const item of plannedUpdates) {
-    if (item.needsUpdate) {
-      await tx
-        .update(transactions)
-        .set({ dedupHash: `tmp_${item.row.id}`.slice(0, 64) })
-        .where(eq(transactions.id, item.row.id));
-    }
-  }
+  // Pass 1 & 2: bulk SQL updates in chunks of 400 to prevent transient UNIQUE collisions & N+1 latency
+  const pendingMoves = plannedUpdates.filter((item) => item.needsUpdate);
+  const CHUNK_SIZE = 400;
+  for (let start = 0; start < pendingMoves.length; start += CHUNK_SIZE) {
+    const slice = pendingMoves.slice(start, start + CHUNK_SIZE);
+    const tmpValues = slice.map(
+      (item) => sql`(${item.row.id}::uuid, ${`tmp_${item.row.id}`.slice(0, 64)})`,
+    );
+    await tx.execute(
+      sql`UPDATE transactions AS t SET dedup_hash = v.tmp_hash FROM (VALUES ${sql.join(tmpValues, sql`, `)}) AS v(id, tmp_hash) WHERE t.id = v.id`,
+    );
 
-  // Pass 2: assign final canonical 1-based dedup_hash on target_account_id
-  for (const item of plannedUpdates) {
-    if (item.needsUpdate) {
-      const txRev = await allocateRevisionInTx(tx);
-      latestRevision = txRev;
-      await tx
-        .update(transactions)
-        .set({
-          accountId: target.id,
-          statementOccurrenceIndex: item.occIndex,
-          dedupHash: item.canonicalHash,
-          updatedAt: now,
-          revision: txRev,
-        })
-        .where(eq(transactions.id, item.row.id));
+    const finalValues = slice.map(
+      (item) =>
+        sql`(${item.row.id}::uuid, ${target.id}::uuid, ${item.occIndex}::integer, ${item.canonicalHash})`,
+    );
+    const revRes = await tx.execute(
+      sql`UPDATE transactions AS t SET account_id = v.target_id, statement_occurrence_index = v.occ_index, dedup_hash = v.canonical_hash, updated_at = ${now}, revision = nextval('sync_revision_seq') FROM (VALUES ${sql.join(finalValues, sql`, `)}) AS v(id, target_id, occ_index, canonical_hash) WHERE t.id = v.id RETURNING t.revision`,
+    );
+    for (const r of revRes.rows) {
+      const revNum = typeof r['revision'] === 'number' ? r['revision'] : Number(r['revision']);
+      if (Number.isSafeInteger(revNum) && revNum > latestRevision) {
+        latestRevision = revNum;
+      }
     }
   }
 
@@ -578,6 +588,7 @@ export async function mergeAccountsInTx(
         .update(transactions)
         .set({
           transferGroupId: null,
+          isManualTransferOverride: true,
           updatedAt: now,
           revision: dissolveRev,
         })

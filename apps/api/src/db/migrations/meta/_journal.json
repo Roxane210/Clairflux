@@ -1,0 +1,48 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1732492800000,
+      "tag": "0001_lot1_categories_expand",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1732579200000,
+      "tag": "0002_lot2_ai_categorization_expand",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1732665600000,
+      "tag": "0003_lot3_budget_monarch_expand",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1732752000000,
+      "tag": "0004_lot4_analytics_recurring_expand",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1733270400000,
+      "tag": "0005_drive_archives_md5_expand",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1735150000000,
+      "tag": "0006_v13_v14_anchors_secrets_governance_expand",
+      "breakpoints": true
+    }
+  ]
+}

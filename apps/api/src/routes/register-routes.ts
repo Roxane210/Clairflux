@@ -2837,6 +2837,29 @@ export function registerDomainRoutes(
   });
 
   app.get('/api/apk/download', async (c) => {
+    if (apkRepo.openStream !== undefined) {
+      const streamed = await apkRepo.openStream();
+      if (streamed === null) {
+        return errorResponse(
+          c,
+          404,
+          'RESOURCE_NOT_FOUND',
+          'APK ClairFlux non encore compilé.',
+        );
+      }
+      const safeFilename =
+        streamed.filename.replace(/["\\\r\n]/g, '').trim() || 'clairflux-release.apk';
+      return new Response(streamed.stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Disposition': `attachment; filename="${safeFilename}"`,
+          'Content-Length': String(streamed.sizeBytes),
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
     const artifact = await apkRepo.readBinary();
     if (artifact === null) {
       return errorResponse(

@@ -540,9 +540,13 @@ END $$;`,
   ON ai_rule_suggestions (status, sample_count DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_ai_rule_suggestions_revision
   ON ai_rule_suggestions (revision);`,
-  `CREATE INDEX IF NOT EXISTS idx_tx_ai_review_status_pending
-  ON transactions (ai_review_status)
-  WHERE ai_review_status = 'pending_review' AND deleted_at IS NULL;`,
+  `DROP INDEX IF EXISTS idx_tx_ai_review_status_pending;`,
+  `CREATE INDEX IF NOT EXISTS idx_tx_ai_eligible
+  ON transactions (booking_date)
+  WHERE deleted_at IS NULL AND is_manual_category = false AND is_internal_transfer = false AND matched_rule_id IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_tx_matched_rule
+  ON transactions (matched_rule_id)
+  WHERE matched_rule_id IS NOT NULL AND deleted_at IS NULL;`,
 ];
 
 /**
@@ -915,6 +919,8 @@ export const GOVERNANCE_AND_BUDGET_SETTINGS_DDL_STATEMENTS: readonly string[] = 
   `CREATE INDEX IF NOT EXISTS idx_pending_approvals_identity
   ON pending_account_approvals (bank, external_ref_masked, currency)
   WHERE status = 'pending';`,
+  `CREATE INDEX IF NOT EXISTS idx_pending_approvals_revision
+  ON pending_account_approvals (revision);`,
   `CREATE TABLE IF NOT EXISTS budget_settings (
   id varchar(32) PRIMARY KEY DEFAULT 'default',
   monthly_savings_goal_cents bigint,
@@ -922,6 +928,13 @@ export const GOVERNANCE_AND_BUDGET_SETTINGS_DDL_STATEMENTS: readonly string[] = 
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT chk_budget_settings_goal_non_negative CHECK (monthly_savings_goal_cents IS NULL OR monthly_savings_goal_cents >= 0)
 );`,
+  `CREATE TABLE IF NOT EXISTS revoked_sessions (
+  jti varchar(64) PRIMARY KEY,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz NOT NULL DEFAULT now()
+);`,
+  `CREATE INDEX IF NOT EXISTS idx_revoked_sessions_expires_at
+  ON revoked_sessions (expires_at);`,
 ];
 
 /**

@@ -179,7 +179,7 @@ export function resolveRequestId(c: Context<AppEnv>): string {
     return existing;
   }
   const incoming = c.req.header('X-Request-Id')?.trim();
-  if (incoming !== undefined && incoming.length > 0 && incoming.length <= 64) {
+  if (incoming !== undefined && /^[A-Za-z0-9._-]{1,64}$/u.test(incoming)) {
     return incoming;
   }
   return randomUUID();
@@ -1180,9 +1180,16 @@ export interface ApkBinaryArtifact {
   readonly filename: string;
 }
 
+export interface ApkStreamArtifact {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly sizeBytes: number;
+  readonly filename: string;
+}
+
 export interface ApkArtifactRepository {
   getStatus(): Promise<ApkStatus>;
   readBinary(): Promise<ApkBinaryArtifact | null>;
+  openStream?(): Promise<ApkStreamArtifact | null>;
 }
 
 // ============================================================================

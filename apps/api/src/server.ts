@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { serve, type ServerType } from '@hono/node-server';
 import { z } from 'zod';
@@ -84,6 +85,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  lt,
   lte,
   ne,
   or,
@@ -126,6 +128,7 @@ import {
   pdfIngestionCheckpoints,
   pendingAccountApprovals,
   recurringSeries,
+  revokedSessions,
   syncMeta,
   transactionNotes,
   transactions,
@@ -485,6 +488,24 @@ export function createFilesystemApkRepository(
         return null;
       }
     },
+
+    async openStream() {
+      try {
+        const fileStat = await stat(apkPath);
+        if (!fileStat.isFile()) {
+          return null;
+        }
+        const nodeStream = createReadStream(apkPath);
+        const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
+        return {
+          stream: webStream,
+          sizeBytes: fileStat.size,
+          filename: APK_DOWNLOAD_FILENAME,
+        };
+      } catch {
+        return null;
+      }
+    },
   };
 }
 
@@ -601,6 +622,78 @@ export function createInMemorySessionRepository(): SessionRepository {
         revokedBeforeEpochSeconds === null
           ? beforeEpochSeconds
           : Math.max(revokedBeforeEpochSeconds, beforeEpochSeconds);
+    },
+  };
+}
+
+const REVOKED_ALL_SENTINEL_JTI = '__revoked_before__';
+const REVOKED_SESSION_RETENTION_MS = 8 * 86_400_000;
+
+export function createNeonSessionRepository(clients: NeonClients): SessionRepository {
+  return {
+    async isSessionRevoked(jti: string, iat?: number): Promise<boolean> {
+      const rows = await clients.httpDb
+        .select({ jti: revokedSessions.jti, expiresAt: revokedSessions.expiresAt })
+        .from(revokedSessions)
+        .where(
+          or(
+            eq(revokedSessions.jti, jti),
+            eq(revokedSessions.jti, REVOKED_ALL_SENTINEL_JTI),
+          ),
+        );
+
+      for (const row of rows) {
+        if (row.jti === jti) {
+          return true;
+        }
+        if (
+          row.jti === REVOKED_ALL_SENTINEL_JTI &&
+          iat !== undefined &&
+          iat <= Math.floor(row.expiresAt.getTime() / 1000)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    async revokeSession(jti: string): Promise<void> {
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + REVOKED_SESSION_RETENTION_MS);
+      await clients.httpDb
+        .insert(revokedSessions)
+        .values({ jti, expiresAt, revokedAt: now })
+        .onConflictDoNothing({ target: revokedSessions.jti });
+
+      try {
+        await clients.httpDb
+          .delete(revokedSessions)
+          .where(
+            and(
+              ne(revokedSessions.jti, REVOKED_ALL_SENTINEL_JTI),
+              lt(revokedSessions.expiresAt, now),
+            ),
+          );
+      } catch {
+        // Non-critical housekeeping of expired JTIs
+      }
+    },
+    async revokeAllSessions(beforeEpochSeconds: number): Promise<void> {
+      const now = new Date();
+      const cutoffDate = new Date(beforeEpochSeconds * 1000);
+      await clients.httpDb
+        .insert(revokedSessions)
+        .values({
+          jti: REVOKED_ALL_SENTINEL_JTI,
+          expiresAt: cutoffDate,
+          revokedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: revokedSessions.jti,
+          set: {
+            expiresAt: sql`GREATEST(${revokedSessions.expiresAt}, ${cutoffDate})`,
+            revokedAt: now,
+          },
+        });
     },
   };
 }
@@ -742,6 +835,7 @@ export function createResilientDriveSyncService(options: {
             'X-Internal-Worker-Token': options.internalWorkerToken,
           },
           body: JSON.stringify({ run_id: createdRun.id }),
+          signal: AbortSignal.timeout(10_000),
         });
 
         if (response.status === 409) {
@@ -2357,9 +2451,13 @@ export function createNeonAppDependencies(
   clients: NeonClients,
   internalWorkerToken: string = parseInternalWorkerToken(),
   apkRepository: ApkArtifactRepository = createFilesystemApkRepository(),
+  options?: { readonly isSchemaReady?: () => boolean },
 ): AppDependencies & { readonly apk: ApkArtifactRepository } {
   const healthRepository: AppDependencies['healthRepository'] = {
     async ping(): Promise<boolean> {
+      if (options?.isSchemaReady !== undefined && !options.isSchemaReady()) {
+        return false;
+      }
       try {
         await clients.httpDb.execute(sql`SELECT 1`);
         return true;
@@ -2381,7 +2479,7 @@ export function createNeonAppDependencies(
             'X-Internal-Worker-Token': internalWorkerToken,
           },
           body: '{}',
-          signal: AbortSignal.timeout(30_000),
+          signal: AbortSignal.timeout(15_000),
         },
       );
       return response.ok;
@@ -2712,10 +2810,12 @@ export function createNeonAppDependencies(
         return txResult;
       }
 
+      const resumeResults = await Promise.all(
+        txResult.checkpointsReadyToResume.map((cpId) => callWorkerResumeCheckpoint(cpId)),
+      );
       let resumedCheckpointsCount = 0;
       let workerResumePending = false;
-      for (const cpId of txResult.checkpointsReadyToResume) {
-        const ok = await callWorkerResumeCheckpoint(cpId);
+      for (const ok of resumeResults) {
         if (ok) {
           resumedCheckpointsCount += 1;
         } else {
@@ -2847,7 +2947,8 @@ export function createNeonAppDependencies(
       }
 
       const now = new Date();
-      const encryptedValue = encryptSecret(trimmed, internalWorkerToken);
+      const encryptionSecret = env.APP_SECRETS_ENCRYPTION_KEY ?? internalWorkerToken;
+      const encryptedValue = encryptSecret(trimmed, encryptionSecret, { aad: GEMINI_SECRET_KEY });
       const maskedHint = maskApiKey(trimmed);
 
       await clients.httpDb
@@ -3144,6 +3245,11 @@ export function createNeonAppDependencies(
       let latestRev = toSyncRevision(0);
 
       await clients.poolDb.transaction(async (dbTx) => {
+        const bulkUpdates: Array<{
+          readonly txId: string;
+          readonly groupId: string;
+          readonly updateCategory: boolean;
+        }> = [];
         for (const pair of allToCommit) {
           const debitRow = rowById.get(pair.debit_tx_id);
           const creditRow = rowById.get(pair.credit_tx_id);
@@ -3151,28 +3257,43 @@ export function createNeonAppDependencies(
             continue;
           }
           const groupId = randomUUID();
-          for (const row of [debitRow, creditRow]) {
-            const rev = await allocateNextRevision(dbTx);
-            latestRev = toSyncRevision(Math.max(latestRev, rev));
-            await dbTx
-              .update(transactions)
-              .set({
-                isInternalTransfer: true,
-                isManualTransferOverride: false,
-                transferGroupId: groupId,
-                ...(row.isManualCategory
-                  ? {}
-                  : {
-                      category: 'Transfert interne',
-                      categoryId: TRANSFERS_ROOT_CATEGORY_ID,
-                      subcategoryId: INTERNAL_TRANSFER_SUBCATEGORY_ID,
-                      categorySource: 'rule',
-                      aiReviewStatus: 'none',
-                    }),
-                revision: rev,
-                updatedAt: now,
-              })
-              .where(eq(transactions.id, row.id));
+          bulkUpdates.push(
+            { txId: debitRow.id, groupId, updateCategory: !debitRow.isManualCategory },
+            { txId: creditRow.id, groupId, updateCategory: !creditRow.isManualCategory },
+          );
+        }
+
+        const CHUNK_SIZE = 200;
+        for (let offset = 0; offset < bulkUpdates.length; offset += CHUNK_SIZE) {
+          const chunk = bulkUpdates.slice(offset, offset + CHUNK_SIZE);
+          const valueRows = sql.join(
+            chunk.map(
+              (u) => sql`(${u.txId}::uuid, ${u.groupId}::uuid, ${u.updateCategory}::boolean)`,
+            ),
+            sql`, `,
+          );
+          const res = await dbTx.execute(sql`
+            UPDATE transactions AS t
+            SET
+              is_internal_transfer = true,
+              is_manual_transfer_override = false,
+              transfer_group_id = v.group_id,
+              category = CASE WHEN v.update_cat THEN 'Transfert interne' ELSE t.category END,
+              category_id = CASE WHEN v.update_cat THEN ${TRANSFERS_ROOT_CATEGORY_ID}::uuid ELSE t.category_id END,
+              subcategory_id = CASE WHEN v.update_cat THEN ${INTERNAL_TRANSFER_SUBCATEGORY_ID}::uuid ELSE t.subcategory_id END,
+              category_source = CASE WHEN v.update_cat THEN 'rule'::category_source_enum ELSE t.category_source END,
+              ai_review_status = CASE WHEN v.update_cat THEN 'none'::ai_review_status_enum ELSE t.ai_review_status END,
+              revision = nextval('sync_revision_seq'),
+              updated_at = ${now}
+            FROM (VALUES ${valueRows}) AS v(tx_id, group_id, update_cat)
+            WHERE t.id = v.tx_id
+            RETURNING t.revision
+          `);
+          for (const row of res.rows) {
+            const revVal = Number((row as { revision?: number | string }).revision ?? 0);
+            if (Number.isFinite(revVal) && revVal > latestRev) {
+              latestRev = toSyncRevision(revVal);
+            }
           }
         }
       });
@@ -3624,7 +3745,8 @@ export function createNeonAppDependencies(
         }
       }
       if (filter.search !== undefined) {
-        const pattern = `%${filter.search}%`;
+        const escaped = filter.search.replace(/[\\%_]/gu, '\\$&');
+        const pattern = `%${escaped}%`;
         const searchCond = or(
           ilike(transactions.cleanLabel, pattern),
           ilike(transactions.rawLabel, pattern),
@@ -3761,33 +3883,67 @@ export function createNeonAppDependencies(
       transfer_group_id: t.transferGroupId,
       deleted_at: t.deletedAt,
     }));
+    const pendingReviewTxIds = new Set(
+      txRows
+        .filter(({ tx: t }) => t.aiReviewStatus === 'pending_review')
+        .map(({ tx: t }) => t.id),
+    );
 
     const plan = computeRuleReapplication(evalRules, evalTxs);
     const now = new Date();
     let latestRevision: SyncRevision | null = null;
 
-    for (const change of plan.changes) {
-      const nextRev = await allocateNextRevision(tx);
-      latestRevision = nextRev;
-      const nextCategoryId =
-        change.nextMatchedRuleId !== null
-          ? (change.nextTargetCategoryId ?? null)
-          : UNCATEGORIZED_CATEGORY_ID;
-      const nextSubcategoryId =
-        change.nextMatchedRuleId !== null ? (change.nextTargetSubcategoryId ?? null) : null;
-      await tx
-        .update(transactions)
-        .set({
-          category: change.nextCategory,
-          categoryId: nextCategoryId,
-          subcategoryId: nextSubcategoryId,
-          categorySource: change.nextMatchedRuleId !== null ? 'rule' : 'uncategorized',
-          matchedRuleId: change.nextMatchedRuleId,
-          isInternalTransfer: change.nextIsInternalTransfer,
-          revision: nextRev,
-          updatedAt: now,
-        })
-        .where(eq(transactions.id, change.transactionId));
+    const CHUNK_SIZE = 400;
+    for (let offset = 0; offset < plan.changes.length; offset += CHUNK_SIZE) {
+      const chunk = plan.changes.slice(offset, offset + CHUNK_SIZE);
+      const valueRows = sql.join(
+        chunk.map((change) => {
+          const nextCategoryId =
+            change.nextMatchedRuleId !== null
+              ? (change.nextTargetCategoryId ?? null)
+              : UNCATEGORIZED_CATEGORY_ID;
+          const nextSubcategoryId =
+            change.nextMatchedRuleId !== null ? (change.nextTargetSubcategoryId ?? null) : null;
+          const nextCategorySource =
+            change.nextMatchedRuleId !== null ? 'rule' : 'uncategorized';
+          const shouldClearPendingReview =
+            change.nextMatchedRuleId !== null && pendingReviewTxIds.has(change.transactionId);
+          return sql`(${change.transactionId}::uuid, ${change.nextCategory}::text, ${nextCategoryId}::uuid, ${nextSubcategoryId}::uuid, ${nextCategorySource}::category_source_enum, ${change.nextMatchedRuleId}::uuid, ${change.nextIsInternalTransfer}::boolean, ${shouldClearPendingReview}::boolean)`;
+        }),
+        sql`, `,
+      );
+
+      const res = await tx.execute(sql`
+        UPDATE transactions AS t
+        SET
+          category = v.next_category,
+          category_id = v.next_category_id,
+          subcategory_id = v.next_subcategory_id,
+          category_source = v.next_category_source,
+          matched_rule_id = v.next_matched_rule_id,
+          is_internal_transfer = v.next_is_internal_transfer,
+          ai_review_status = CASE WHEN v.clear_pending_review THEN 'accepted'::ai_review_status_enum ELSE t.ai_review_status END,
+          revision = nextval('sync_revision_seq'),
+          updated_at = ${now}
+        FROM (VALUES ${valueRows}) AS v(
+          tx_id,
+          next_category,
+          next_category_id,
+          next_subcategory_id,
+          next_category_source,
+          next_matched_rule_id,
+          next_is_internal_transfer,
+          clear_pending_review
+        )
+        WHERE t.id = v.tx_id
+        RETURNING t.revision
+      `);
+      for (const row of res.rows) {
+        const revVal = Number((row as { revision?: number | string }).revision ?? 0);
+        if (Number.isFinite(revVal) && (latestRevision === null || revVal > latestRevision)) {
+          latestRevision = toSyncRevision(revVal);
+        }
+      }
     }
 
     return {
@@ -4213,14 +4369,13 @@ export function createNeonAppDependencies(
       .where(txCond);
 
     if (matchingTxs.length > 0) {
-      const txRev = await allocateNextRevision(tx);
       await tx
         .update(transactions)
         .set({
           category: target.label,
           categoryId: target.categoryId,
           subcategoryId: target.subcategoryId,
-          revision: txRev,
+          revision: sql<number>`nextval('sync_revision_seq')`,
           updatedAt: now,
         })
         .where(txCond);
@@ -4523,12 +4678,15 @@ export function createNeonAppDependencies(
             .where(txCond);
 
           if (matchingTxs.length > 0) {
-            const txRev = await allocateNextRevision(tx);
-            latestRevision = txRev;
             await tx
               .update(transactions)
-              .set({ category: updated.name, revision: txRev, updatedAt: now })
+              .set({
+                category: updated.name,
+                revision: sql<number>`nextval('sync_revision_seq')`,
+                updatedAt: now,
+              })
               .where(txCond);
+            latestRevision = await allocateNextRevision(tx);
             updatedTxCount = matchingTxs.length;
           }
 
@@ -6282,6 +6440,77 @@ export function createNeonAppDependencies(
         !fullResyncRequired && query.since_timestamp !== undefined
           ? new Date(query.since_timestamp)
           : null;
+
+      if (!fullResyncRequired && effectiveSince === latestRevision && sinceDate === null) {
+        const [pendingReviewRows, latestRunRows, latestAiBriefRows] = await Promise.all([
+          clients.httpDb
+            .select({ count: sql<number>`count(*)::int` })
+            .from(transactions)
+            .where(
+              and(
+                isNull(transactions.deletedAt),
+                eq(transactions.aiReviewStatus, 'pending_review'),
+              ),
+            ),
+          clients.httpDb
+            .select()
+            .from(driveSyncRuns)
+            .orderBy(desc(driveSyncRuns.startedAt))
+            .limit(1),
+          clients.httpDb
+            .select()
+            .from(aiMonthlyBriefs)
+            .where(eq(aiMonthlyBriefs.scopeKey, 'all_eur'))
+            .orderBy(desc(aiMonthlyBriefs.month), desc(aiMonthlyBriefs.generatedAt))
+            .limit(1),
+        ]);
+        const lastRunRow = latestRunRows[0];
+        const latestBriefRow = latestAiBriefRows[0];
+        return {
+          schema_version: CLAIRFLUX_DELTA_SCHEMA_VERSION,
+          since_revision: query.since,
+          batch_end_revision: latestRevision,
+          latest_revision: latestRevision,
+          has_more: false,
+          full_resync_required: false,
+          server_time: new Date().toISOString(),
+          accounts: { upserted: [], deleted_ids: [] },
+          transactions: { upserted: [], deleted_ids: [] },
+          transaction_notes: { upserted: [], deleted_transaction_ids: [] },
+          categorization_rules: { upserted: [], deleted_ids: [] },
+          categories: { upserted: [], deleted_ids: [] },
+          budget_configs: { upserted: [], deleted_ids: [] },
+          budget_monthly_overrides: { upserted: [], deleted_ids: [] },
+          ai_rule_suggestions: [],
+          pending_ai_review_count: pendingReviewRows[0]?.count ?? 0,
+          recurring_series: { upserted: [], deleted_ids: [] },
+          balance_anchors: { upserted: [], deleted_ids: [] },
+          latest_ai_brief:
+            latestBriefRow !== undefined ? mapAiMonthlyBriefRow(latestBriefRow) : null,
+          pending_account_approvals: [],
+          drive_sync_status: {
+            last_run:
+              lastRunRow !== undefined
+                ? {
+                    id: lastRunRow.id,
+                    status: lastRunRow.status,
+                    trigger_mode: lastRunRow.triggerMode,
+                    started_at: lastRunRow.startedAt.toISOString(),
+                    finished_at:
+                      lastRunRow.finishedAt !== null ? lastRunRow.finishedAt.toISOString() : null,
+                    total_files_discovered: lastRunRow.totalFilesDiscovered,
+                    files_committed: lastRunRow.filesCommitted,
+                    files_skipped_unchanged: lastRunRow.filesSkippedUnchanged,
+                    files_failed: lastRunRow.filesFailed,
+                    error_summary: lastRunRow.errorSummary,
+                  }
+                : null,
+            files: [],
+          },
+          aggregates_snapshot: null,
+        };
+      }
+
       const usdRateMicro = await fetchLatestUsdToEurMicro(clients);
 
       const accountFilter =
@@ -6349,25 +6578,7 @@ export function createNeonAppDependencies(
             )
           : gt(accountBalanceAnchors.revision, effectiveSince);
 
-      const [
-        accRows,
-        txRows,
-        noteRows,
-        ruleRows,
-        categoryRows,
-        budgetConfigRows,
-        budgetOverrideRows,
-        recurringSeriesRows,
-        balanceAnchorRows,
-        latestAiBriefRows,
-        allActiveCategoryNames,
-        aiSuggestionRows,
-        pendingReviewRows,
-        latestRunRows,
-        fileRows,
-        budgetSettingsRows,
-        pendingApprovalDeltaRows,
-      ] = await Promise.all([
+      const deltaQueries = [
         clients.httpDb.select().from(accounts).where(accountFilter),
         clients.httpDb
           .select({ tx: transactions, account: accounts })
@@ -6453,10 +6664,91 @@ export function createNeonAppDependencies(
           .innerJoin(driveFiles, eq(pendingAccountApprovals.driveFileRecordId, driveFiles.id))
           .where(gt(pendingAccountApprovals.revision, effectiveSince))
           .orderBy(asc(pendingAccountApprovals.revision)),
-      ]);
+      ] as const;
 
-      const hasMore = txRows.length > query.limit;
-      const pageTxRows = hasMore ? txRows.slice(0, query.limit) : txRows;
+      const batchCandidate = (
+        clients.httpDb as unknown as {
+          readonly batch?: (queries: readonly unknown[]) => Promise<readonly unknown[]>;
+        }
+      ).batch;
+
+      const [
+        accRows,
+        txRows,
+        noteRows,
+        ruleRows,
+        categoryRows,
+        budgetConfigRows,
+        budgetOverrideRows,
+        recurringSeriesRows,
+        balanceAnchorRows,
+        latestAiBriefRows,
+        allActiveCategoryNames,
+        aiSuggestionRows,
+        pendingReviewRows,
+        latestRunRows,
+        fileRows,
+        budgetSettingsRows,
+        pendingApprovalDeltaRows,
+      ] = (
+        typeof batchCandidate === 'function'
+          ? await batchCandidate.call(clients.httpDb, deltaQueries)
+          : await Promise.all(deltaQueries)
+      ) as [
+        Awaited<ReturnType<(typeof deltaQueries)[0]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[1]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[2]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[3]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[4]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[5]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[6]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[7]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[8]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[9]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[10]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[11]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[12]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[13]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[14]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[15]['execute']>>,
+        Awaited<ReturnType<(typeof deltaQueries)[16]['execute']>>,
+      ];
+
+      let hasMore = txRows.length > query.limit;
+      let pageTxRows = hasMore ? txRows.slice(0, query.limit) : txRows;
+      if (hasMore && pageTxRows.length > 0) {
+        const cutRow = pageTxRows[pageTxRows.length - 1];
+        const nextRow = txRows[query.limit];
+        if (
+          cutRow !== undefined &&
+          nextRow !== undefined &&
+          cutRow.tx.revision === nextRow.tx.revision
+        ) {
+          const splitRev = cutRow.tx.revision;
+          const trimmed = pageTxRows.filter((row) => row.tx.revision < splitRev);
+          if (trimmed.length > 0) {
+            pageTxRows = trimmed;
+          } else {
+            const overflowSameRev = await clients.httpDb
+              .select({ tx: transactions, account: accounts })
+              .from(transactions)
+              .innerJoin(accounts, eq(transactions.accountId, accounts.id))
+              .where(and(txFilter, eq(transactions.revision, splitRev)))
+              .orderBy(asc(transactions.id));
+            const existingIds = new Set(pageTxRows.map((row) => row.tx.id));
+            const extraRows = overflowSameRev.filter((row) => !existingIds.has(row.tx.id));
+            if (extraRows.length > 0) {
+              pageTxRows = [...pageTxRows, ...extraRows];
+            }
+            const anyBeyondSplitRows = await clients.httpDb
+              .select({ id: transactions.id })
+              .from(transactions)
+              .where(and(txFilter, gt(transactions.revision, splitRev)))
+              .limit(1);
+            hasMore = anyBeyondSplitRows.length > 0;
+          }
+        }
+      }
 
       const upsertedAccounts: Account[] = [];
       const deletedAccountIds: AccountId[] = [];
@@ -6470,9 +6762,11 @@ export function createNeonAppDependencies(
 
       const upsertedTxs: DeltaSyncResponse['transactions']['upserted'] = [];
       const deletedTxIds: TransactionId[] = [];
+      let txMaxRev: number = effectiveSince;
       let maxPageRev: number = effectiveSince;
 
       for (const { tx, account } of pageTxRows) {
+        txMaxRev = Math.max(txMaxRev, tx.revision);
         maxPageRev = Math.max(maxPageRev, tx.revision);
         if (tx.deletedAt !== null) {
           deletedTxIds.push(parseTransactionId(tx.id));
@@ -6686,7 +6980,7 @@ export function createNeonAppDependencies(
       }
 
       const batchEndRevision = hasMore
-        ? toSyncRevision(maxPageRev)
+        ? toSyncRevision(txMaxRev)
         : toSyncRevision(Math.max(latestRevision, maxPageRev));
 
       return {
@@ -6945,7 +7239,7 @@ export function createNeonAppDependencies(
     sessionSecret: env.CLAIRFLUX_SESSION_SECRET,
     allowedWebOrigin: env.CLAIRFLUX_WEB_ORIGIN,
     accessSecretHash: env.CLAIRFLUX_ACCESS_SECRET_HASH,
-    sessionRepository: createInMemorySessionRepository(),
+    sessionRepository: createNeonSessionRepository(clients),
     getLatestRevision: () => fetchLatestSyncRevision(clients),
     healthRepository,
     accountsRepository,
@@ -6973,6 +7267,25 @@ export function createNeonAppDependencies(
 export interface RunningApiServer {
   readonly server: ServerType;
   readonly shutdown: () => Promise<void>;
+  readonly ready: Promise<void>;
+}
+
+async function ensureAllStartupSchemas(clients: NeonClients): Promise<void> {
+  await ensureLot1CategoriesSchemaAndSeed(clients);
+  await ensureLot2AiSchema(clients);
+  await ensureLot3BudgetMonarchSchema(clients);
+  await ensureLot4AnalyticsRecurringSchema(clients);
+  await ensureDriveArchivesSchema(clients);
+  await ensureBalanceAnchorsSchema(clients);
+  await ensureAppSecretsSchema(clients);
+  await ensureGovernanceAndBudgetSettingsSchema(clients);
+  try {
+    await clients.poolDb
+      .update(syncMeta)
+      .set({ schemaVersion: CLAIRFLUX_DELTA_SCHEMA_VERSION, updatedAt: new Date() });
+  } catch {
+    // sync_meta table may not be present in minimal test databases
+  }
 }
 
 export function startServer(
@@ -6981,34 +7294,58 @@ export function startServer(
   const env = parseApiEnv(rawEnv);
   const internalWorkerToken = parseInternalWorkerToken(rawEnv);
   const clients = createNeonClients(env.DATABASE_URL);
-  void (async () => {
-    await ensureLot1CategoriesSchemaAndSeed(clients);
-    await ensureLot2AiSchema(clients);
-    await ensureLot3BudgetMonarchSchema(clients);
-    await ensureLot4AnalyticsRecurringSchema(clients);
-    await ensureDriveArchivesSchema(clients);
-    await ensureBalanceAnchorsSchema(clients);
-    await ensureAppSecretsSchema(clients);
-    await ensureGovernanceAndBudgetSettingsSchema(clients);
-    try {
-      await clients.poolDb
-        .update(syncMeta)
-        .set({ schemaVersion: CLAIRFLUX_DELTA_SCHEMA_VERSION, updatedAt: new Date() });
-    } catch {
-      // sync_meta table may not be present in minimal test databases
-    }
-  })().catch((err: unknown) => {
-    const errName = err instanceof Error ? err.name : 'UnknownError';
-    console.error(`[api] Échec initialisation schéma Lot 1/2/3/4 (${errName}).`);
-  });
-  const deps = createNeonAppDependencies(env, clients, internalWorkerToken);
+  let schemaReady = false;
+  const ready = ensureAllStartupSchemas(clients)
+    .then(() => {
+      schemaReady = true;
+    })
+    .catch((err: unknown) => {
+      const errName = err instanceof Error ? err.name : 'UnknownError';
+      const errMessage = err instanceof Error ? err.message : String(err);
+      console.error(`[api] Échec critique initialisation schéma (${errName}): ${errMessage}`);
+    });
+
+  const deps = createNeonAppDependencies(
+    env,
+    clients,
+    internalWorkerToken,
+    createFilesystemApkRepository(),
+    { isSchemaReady: () => schemaReady },
+  );
   const app = createApp(deps);
 
   const server = serve({
-    fetch: app.fetch,
+    fetch: async (request, envInfo) => {
+      const pathname = new URL(request.url, 'http://localhost').pathname;
+      if (
+        pathname !== '/healthz' &&
+        pathname !== '/api/healthz' &&
+        pathname !== '/readyz' &&
+        pathname !== '/api/readyz'
+      ) {
+        await ready;
+        if (!schemaReady) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 'DATABASE_UNAVAILABLE',
+                message: 'Initialisation du schéma SQL en échec ou incomplète.',
+                retryable: true,
+                request_id: 'startup',
+              },
+            }),
+            {
+              status: 503,
+              headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            },
+          );
+        }
+      }
+      return app.fetch(request, envInfo);
+    },
     port: env.PORT,
   });
-  console.info(`[api] ClairFlux API v${CLAIRFLUX_BUILD_VERSION} prête sur le port ${env.PORT}.`);
+  console.info(`[api] ClairFlux API v${CLAIRFLUX_BUILD_VERSION} démarrée sur le port ${env.PORT}.`);
 
   let shutdownPromise: Promise<void> | null = null;
 
@@ -7041,7 +7378,7 @@ export function startServer(
   process.on('SIGTERM', handleSignal);
   process.on('SIGINT', handleSignal);
 
-  return { server, shutdown };
+  return { server, shutdown, ready };
 }
 
 const isMainModule =

@@ -73,7 +73,12 @@ export function createNeonClients(databaseUrl: string): NeonClients {
   const sqlClient = neon(validatedUrl);
   const httpDb = drizzleHttp(sqlClient, { schema });
 
-  const pool = new Pool({ connectionString: validatedUrl });
+  const pool = new Pool({
+    connectionString: validatedUrl,
+    max: 5,
+    idleTimeoutMillis: 20_000,
+    connectionTimeoutMillis: 10_000,
+  });
   pool.on('error', (err: unknown) => {
     console.error('[api] Erreur Neon Pool (non bloquante):', err);
   });

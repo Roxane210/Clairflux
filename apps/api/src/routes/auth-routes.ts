@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import { deleteCookie, setCookie } from 'hono/cookie';
 import { toSyncRevision, type SyncRevision } from '@clairflux/shared';
-import { verifyAccessSecret } from '../auth/password.js';
+import { verifyAccessSecretAsync } from '../auth/password.js';
 import { createLoginRateLimiter, type LoginRateLimiter } from '../auth/rate-limit.js';
 import {
   LoginBodySchema,
@@ -42,6 +42,11 @@ export function isHttpsTransport(
   c: Context<AppEnv>,
   allowedWebOrigin: string | undefined,
 ): boolean {
+  const normalizedOrigin = normalizeOrigin(allowedWebOrigin);
+  if (normalizedOrigin !== undefined && normalizedOrigin.toLowerCase().startsWith('https://')) {
+    return true;
+  }
+
   const forwardedProto = c.req.header('X-Forwarded-Proto');
   if (forwardedProto !== undefined) {
     const firstProto = forwardedProto.split(',')[0]?.trim().toLowerCase();
@@ -53,25 +58,24 @@ export function isHttpsTransport(
     }
   }
 
-  if (c.req.url.toLowerCase().startsWith('https://')) {
-    return true;
-  }
-
-  const normalizedOrigin = normalizeOrigin(allowedWebOrigin);
-  return normalizedOrigin !== undefined && normalizedOrigin.toLowerCase().startsWith('https://');
+  return c.req.url.toLowerCase().startsWith('https://');
 }
 
 function extractClientIp(c: Context<AppEnv>): string {
-  const forwardedFor = c.req.header('X-Forwarded-For');
-  if (forwardedFor !== undefined) {
-    const first = forwardedFor.split(',')[0]?.trim();
-    if (first !== undefined && first.length > 0) {
-      return first;
-    }
-  }
   const realIp = c.req.header('X-Real-IP')?.trim();
   if (realIp !== undefined && realIp.length > 0) {
     return realIp;
+  }
+  const forwardedFor = c.req.header('X-Forwarded-For');
+  if (forwardedFor !== undefined) {
+    const parts = forwardedFor
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    const last = parts[parts.length - 1];
+    if (last !== undefined) {
+      return last;
+    }
   }
   return 'direct';
 }
@@ -119,7 +123,9 @@ export function registerAuthRoutes(
 
     const isValid =
       deps.accessSecretHash !== undefined &&
-      verifyAccessSecret(parsedBody.data.secret, deps.accessSecretHash);
+      (await verifyAccessSecretAsync(parsedBody.data.secret, deps.accessSecretHash, {
+        allowLegacySha256: process.env['NODE_ENV'] !== 'production',
+      }));
 
     if (!isValid) {
       rateLimiter.recordFailure(clientIp);

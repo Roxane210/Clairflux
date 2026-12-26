@@ -2,6 +2,8 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
+import { bodyLimit } from 'hono/body-limit';
+import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import type { SyncRevision } from '@clairflux/shared';
 import type { LoginRateLimiter } from './auth/rate-limit.js';
@@ -413,6 +415,29 @@ export function createApp(deps: AppDependencies): Hono<AppEnv> {
     c.header('X-Request-Id', requestId);
   });
 
+  const compressMiddleware = compress();
+  app.use('/api/*', async (c, next) => {
+    if (c.req.path === '/api/apk/download') {
+      await next();
+      return;
+    }
+    return compressMiddleware(c, next);
+  });
+
+  app.use(
+    '/api/*',
+    bodyLimit({
+      maxSize: 1024 * 1024,
+      onError: (c) =>
+        errorResponse(
+          c,
+          400,
+          'BAD_REQUEST',
+          'Corps de requête trop volumineux (limite 1 Mo).',
+        ),
+    }),
+  );
+
   // Public Docker healthcheck & readiness probes (root and /api aliases)
   const handleHealthz = (c: Context<AppEnv>): Response => {
     return c.json({ status: 'ok' as const }, 200);
@@ -555,7 +580,11 @@ export function createApp(deps: AppDependencies): Hono<AppEnv> {
     return errorResponse(c, 404, 'RESOURCE_NOT_FOUND', 'Route API introuvable.');
   });
 
-  app.onError((_err, c) => {
+  app.onError((err, c) => {
+    const requestId = c.get('requestId');
+    const errName = err instanceof Error ? err.name : 'UnknownError';
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error(`[api] HTTP 500 request_id=${requestId} method=${c.req.method} path=${c.req.path} ${errName}: ${errMsg}`);
     return errorResponse(
       c,
       500,
