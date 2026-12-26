@@ -8,7 +8,7 @@ ARG GRADLE_VERSION=8.11.1
 ARG ANDROID_CMDLINE_TOOLS_VERSION=11076708
 ARG ANDROID_COMPILE_SDK=35
 ARG ANDROID_BUILD_TOOLS=35.0.0
-ARG CAPACITOR_VERSION_RANGE=^7.0.0
+ARG CAPACITOR_VERSION=7.4.3
 
 ENV JAVA_HOME=/opt/java/openjdk \
     ANDROID_HOME=/opt/android-sdk \
@@ -55,16 +55,16 @@ RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" \
       "platforms;android-${ANDROID_COMPILE_SDK}" \
       "build-tools;${ANDROID_BUILD_TOOLS}"
 
-# Capacitor CLI, Core et Android (pré-installés globalement + sous /opt/capacitor sans modifier package.json)
-RUN npm install -g --no-audit --no-fund \
-      "@capacitor/cli@${CAPACITOR_VERSION_RANGE}" \
-      "@capacitor/core@${CAPACITOR_VERSION_RANGE}" \
-      "@capacitor/android@${CAPACITOR_VERSION_RANGE}" \
+# Capacitor CLI, Core et Android (pré-installés en version exacte sans scripts post-install)
+RUN npm install -g --ignore-scripts --no-audit --no-fund \
+      "@capacitor/cli@${CAPACITOR_VERSION}" \
+      "@capacitor/core@${CAPACITOR_VERSION}" \
+      "@capacitor/android@${CAPACITOR_VERSION}" \
     && mkdir -p /opt/capacitor \
-    && npm install --prefix /opt/capacitor --no-save --no-package-lock --no-audit --no-fund \
-      "@capacitor/cli@${CAPACITOR_VERSION_RANGE}" \
-      "@capacitor/core@${CAPACITOR_VERSION_RANGE}" \
-      "@capacitor/android@${CAPACITOR_VERSION_RANGE}" \
+    && npm install --prefix /opt/capacitor --ignore-scripts --no-save --no-package-lock --no-audit --no-fund \
+      "@capacitor/cli@${CAPACITOR_VERSION}" \
+      "@capacitor/core@${CAPACITOR_VERSION}" \
+      "@capacitor/android@${CAPACITOR_VERSION}" \
     && npm cache clean --force
 
 WORKDIR /app
@@ -76,15 +76,19 @@ COPY apps/web/package.json ./apps/web/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/sync-worker/package.json ./apps/sync-worker/package.json
 
-RUN npm ci --ignore-scripts --workspace=@clairflux/web --workspace=@clairflux/shared --include-workspace-root \
-    || npm install --ignore-scripts --no-audit --no-fund --workspace=@clairflux/web --workspace=@clairflux/shared --include-workspace-root
+RUN npm ci --ignore-scripts --workspace=@clairflux/web --workspace=@clairflux/shared --include-workspace-root
 
 COPY packages/shared ./packages/shared
 COPY apps/web ./apps/web
 COPY scripts/build-apk.sh ./scripts/build-apk.sh
 
 RUN chmod +x /app/scripts/build-apk.sh \
-    && mkdir -p /shared-apk "${GRADLE_USER_HOME}"
+    && mkdir -p /shared-apk "${GRADLE_USER_HOME}" \
+    && groupadd --system builder \
+    && useradd --system --gid builder --create-home builder \
+    && chown -R builder:builder /app /shared-apk "${GRADLE_USER_HOME}" /opt/capacitor
+
+USER builder
 
 VOLUME ["/shared-apk"]
 

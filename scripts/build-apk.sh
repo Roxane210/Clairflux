@@ -13,9 +13,9 @@ FINAL_APK_NAME="clairflux-release.apk"
 FINAL_APK_PATH="${APK_OUTPUT_DIR}/${FINAL_APK_NAME}"
 FINAL_SHA_PATH="${FINAL_APK_PATH}.sha256"
 
-CAPACITOR_CLI_VERSION="${CAPACITOR_CLI_VERSION:-^7.0.0}"
-CAPACITOR_CORE_VERSION="${CAPACITOR_CORE_VERSION:-^7.0.0}"
-CAPACITOR_ANDROID_VERSION="${CAPACITOR_ANDROID_VERSION:-^7.0.0}"
+CAPACITOR_CLI_VERSION="${CAPACITOR_CLI_VERSION:-7.4.3}"
+CAPACITOR_CORE_VERSION="${CAPACITOR_CORE_VERSION:-7.4.3}"
+CAPACITOR_ANDROID_VERSION="${CAPACITOR_ANDROID_VERSION:-7.4.3}"
 
 WORK_TMP_DIR="$(mktemp -d)"
 LINKED_CAP_DIR=""
@@ -82,6 +82,7 @@ ensure_capacitor_packages() {
     mkdir -p "${WORK_TMP_DIR}/capacitor"
     npm install \
       --prefix "${WORK_TMP_DIR}/capacitor" \
+      --ignore-scripts \
       --no-save \
       --no-package-lock \
       --no-audit \
@@ -125,13 +126,12 @@ const expectedConfigChanges =
   'orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode';
 
 let manifest = fs.readFileSync(manifestPath, 'utf8');
-const activityMatch = /<activity\b[\s\S]*?>/.exec(manifest);
-if (!activityMatch) {
-  throw new Error(`Balise <activity> introuvable dans ${manifestPath}`);
+const applicationMatch = /<application\b[\s\S]*?>/.exec(manifest);
+if (!applicationMatch) {
+  throw new Error(`Balise <application> introuvable dans ${manifestPath}`);
 }
 
-let activityTag = activityMatch[0];
-const upsertActivityAttr = (tag, attrName, attrValue) => {
+const upsertXmlAttr = (tag, attrName, attrValue) => {
   const attrRegex = new RegExp(`\\b${attrName}\\s*=\\s*"[^"]*"`);
   if (attrRegex.test(tag)) {
     return tag.replace(attrRegex, `${attrName}="${attrValue}"`);
@@ -142,9 +142,23 @@ const upsertActivityAttr = (tag, attrName, attrValue) => {
   return `${tag.slice(0, -1)} ${attrName}="${attrValue}">`;
 };
 
-activityTag = upsertActivityAttr(activityTag, 'android:screenOrientation', 'fullUser');
-activityTag = upsertActivityAttr(activityTag, 'android:configChanges', expectedConfigChanges);
-activityTag = upsertActivityAttr(activityTag, 'android:windowSoftInputMode', 'adjustResize');
+let applicationTag = applicationMatch[0];
+applicationTag = upsertXmlAttr(applicationTag, 'android:allowBackup', 'false');
+applicationTag = upsertXmlAttr(applicationTag, 'android:usesCleartextTraffic', 'false');
+manifest =
+  manifest.slice(0, applicationMatch.index) +
+  applicationTag +
+  manifest.slice(applicationMatch.index + applicationMatch[0].length);
+
+const activityMatch = /<activity\b[\s\S]*?>/.exec(manifest);
+if (!activityMatch) {
+  throw new Error(`Balise <activity> introuvable dans ${manifestPath}`);
+}
+
+let activityTag = activityMatch[0];
+activityTag = upsertXmlAttr(activityTag, 'android:screenOrientation', 'fullUser');
+activityTag = upsertXmlAttr(activityTag, 'android:configChanges', expectedConfigChanges);
+activityTag = upsertXmlAttr(activityTag, 'android:windowSoftInputMode', 'adjustResize');
 manifest =
   manifest.slice(0, activityMatch.index) +
   activityTag +

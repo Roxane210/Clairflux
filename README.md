@@ -2,12 +2,20 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.4.0` (Lot 1 — Gouvernance & fusion multi-comptes, objectif d'épargne mensuel, Vue Année éditable Desktop/Mobile & navigation croisée)
+- **Version active** : `v1.5.0` (Consolidation Sécurité IA/Auth, Accessibilité WCAG 2.1 AA, Scalabilité UI/Sync & Durcissement Docker/APK)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.5.0`
+
+- **Sécurité & Confidentialité IA (`P0`/`P1`)** : masquage complet des IBAN, BIC, PAN et références longues avant envoi Gemini, repli OCR binaire désactivé par défaut (`ALLOW_RAW_PDF_GEMINI_OCR=false`), révocation de sessions persistée dans `revoked_sessions` (Neon), clé de chiffrement dédiée `APP_SECRETS_ENCRYPTION_KEY` (AES-256-GCM AAD `v2`), limitation IP anti-spoof et CI GitHub Actions (`ci.yml`).
+- **Fiabilité Sync, Règles & Calculs (`P0`/`P1`)** : pagination Delta Sync `batch_end_revision`, persistance serveur complète des règles (`Valider + Règle` / `Appliquer + Règle`), outbox Offline-First avec reprise `'syncing' -> 'pending'`, mutex de synchro, token Android persisté (`Preferences`), appariement de transferts $O(N \log N)$ et SQL bulk.
+- **Accessibilité WCAG 2.1 AA & Performance (`P2`/`P3`)** : CSS externalisé (`apps/web/src/styles/app.css`), mode Contraste Élevé (`forced-colors`), skip-link, navigation clavier complète des modales/onglets/tableaux, polices `@fontsource` `latin`/`latin-ext`, fenêtrage 150 lignes du Grand Livre, `BudgetYearMatrix`, courbe 6M par préfixes chronologiques et durcissement Docker / Android APK (`cap_drop: [ALL]`, `allowBackup="false"`, `usesCleartextTraffic="false"`).
 
 ---
 

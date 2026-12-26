@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.4.0`)
+# Mode d'emploi ClairFlux (`v1.5.0`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -260,9 +260,9 @@ Concrètement :
 
 Sur chaque opération à réviser, vous disposez de 4 gestes simples :
 1. **Valider en 1 clic** : confirme la proposition de l'IA et la verrouille comme choix validé.
-2. **Corriger sur 2 niveaux** : choisissez directement la bonne **Catégorie** et **Sous-catégorie** dans le menu à 2 niveaux.
+2. **Corriger sur 2 niveaux (et « Appliquer + Règle »)** : choisissez directement la bonne **Catégorie** et **Sous-catégorie** dans le menu à 2 niveaux, puis cliquez sur **Appliquer** ou sur **Appliquer + Règle** pour créer la règle associée et solder toutes les opérations similaires en attente.
 3. **Ignorer** : écarte la proposition sans classer l'opération pour l'instant.
-4. **Valider + Créer une règle permanente** : confirme la catégorie **et** enregistre immédiatement une règle automatique pour ce commerçant (vous pouvez aussi traiter plusieurs lignes d'un coup si besoin).
+4. **Valider + Règle** : confirme la catégorie **et** enregistre immédiatement une règle automatique pour ce commerçant en soldant toutes les opérations similaires en attente.
 
 ### Accepter les Suggestions de règles gratuites
 Lorsque vous classez ou recevez au moins **3 opérations similaires** d'un même commerçant sans règle existante, ClairFlux vous propose automatiquement une **Suggestion de règle gratuite** en haut de l'écran de révision :
@@ -297,7 +297,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.4.0`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.5.0`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

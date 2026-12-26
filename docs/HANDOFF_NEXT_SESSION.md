@@ -1,6 +1,6 @@
-# Document de Reprise de Session — ClairFlux (`v1.0.0-rc1+`)
+# Document de Reprise de Session — ClairFlux (`v1.5.0`)
 
-> **Objectif de ce document** : Fournir à la nouvelle conversation tout le contexte technique, métier, infrastructurel et de gouvernance pour reprendre immédiatement la mise en production, la recette terrain, la correction de bugs et l'ajout de nouvelles fonctionnalités sur **ClairFlux**.
+> **Objectif de ce document** : Fournir à la nouvelle conversation tout le contexte technique, métier, infrastructurel et de gouvernance pour reprendre immédiatement la mise en production, la recette terrain, le suivi des évolutions et la maintenance sur **ClairFlux**.
 
 ---
 

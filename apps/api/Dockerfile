@@ -10,7 +10,6 @@ COPY apps/web/package.json ./apps/web/package.json
 COPY apps/sync-worker/package.json ./apps/sync-worker/package.json
 
 RUN npm ci --omit=dev --ignore-scripts --workspace=@clairflux/api --workspace=@clairflux/shared --include-workspace-root \
-    || npm install --omit=dev --ignore-scripts --no-audit --no-fund --workspace=@clairflux/api --workspace=@clairflux/shared --include-workspace-root \
   && npm cache clean --force
 
 FROM node:22-alpine AS runner

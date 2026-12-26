@@ -1,239 +1,157 @@
-# Task Checklist — ClairFlux v1.4.0 Lot 1
+# Task Checklist — Remédiation Audit ClairFlux (`v1.5.0` : P0 + P1 + P2 + P3)
 
-Source plan : [`tasks/plan.md`](./plan.md)  
-Source spec : [`docs/architecture/design_draft_v1_4_budget_ergonomie_comptes.md`](../docs/architecture/design_draft_v1_4_budget_ergonomie_comptes.md)
-
----
-
-## Phase 1 : Socle Shared & Schéma Neon
-
-### Task 1 : Contrats Zod partagés & Helpers Budget (`@clairflux/shared`)
-**Description:** Ajouter les schémas Zod et types TS pour `AccountAlias`, `PendingAccountApproval`, `MergeAccountsBody/Result`, `BudgetSettings` et l'extension rétrocompatible de `DeltaSyncResponseSchema`, ainsi que les fonctions pures `computeSavingsGoalProrataCents`, `computeMonthProgressPercent` et `buildBudgetAlertsForMonth` avec `referenceDate` injectée.
-
-**Acceptance criteria:**
-- [x] Tous les nouveaux contrats Zod valident strictement les champs attendus (`balance_mode`, `sample_transactions_json`, `monthly_savings_goal_cents`, `statement_period_start/end`).
-- [x] `computeSavingsGoalProrataCents` calcule `Math.round((goalCents * daysInclusive) / 30)` avec `daysInclusive = diffCalendarDays(dateFrom, dateTo) + 1`.
-- [x] `computeMonthProgressPercent(referenceDate)` et `buildBudgetAlertsForMonth({ ..., referenceDate })` n'appellent jamais `new Date()` en interne.
-
-**Verification:**
-- [x] Tests pass : `npm test -- packages/shared/src/budgets.test.ts`
-- [x] Typecheck passes : `npm --workspace packages/shared run typecheck`
-
-**Dependencies:** None
-
-**Files likely touched:**
-- `packages/shared/src/index.ts`
-- `packages/shared/src/budgets.ts`
-- `packages/shared/src/budgets.test.ts`
-
-**Estimated scope:** Small (3 files)
+Source plan : [`tasks/plan.md`](./plan.md)
 
 ---
 
-### Task 2 : Schéma Drizzle & Initialisation DDL Additive (`@clairflux/api`)
-**Description:** Déclarer `accountAliases`, `pendingAccountApprovals`, `budgetSettings` et la valeur `'awaiting_account_approval'` de `checkpointStatusEnum` dans Drizzle, et ajouter le DDL idempotent correspondant dans `ensureV2Schema` avec des contraintes et index partiels SQL valides (`B1`, `B2`).
-
-**Acceptance criteria:**
-- [x] Le DDL de `pending_account_approvals` place toutes les contraintes `CONSTRAINT ... CHECK` à l'intérieur de `CREATE TABLE` et l'index partiel utilise `WHERE status = 'pending'`.
-- [x] `ALTER TYPE checkpoint_status_enum ADD VALUE IF NOT EXISTS 'awaiting_account_approval'` s'exécute hors bloc `BEGIN/COMMIT`.
-- [x] `ensureV2Schema` est 100 % idempotent (ré-exécutable sans erreur sur Neon existant).
-
-**Verification:**
-- [x] Typecheck passes : `npm --workspace apps/api run typecheck`
-
-**Dependencies:** Task 1
-
-**Files likely touched:**
-- `apps/api/src/db/schema.ts`
-- `apps/api/src/db/ensure-v2-schema.ts`
-
-**Estimated scope:** Small (2 files)
+## Phase 0 — Planning
+- [x] **Tâche 0** : Créer `tasks/plan.md` et `tasks/todo.md` avec critères d'acceptation et checkpoints (2 fichiers).
 
 ---
 
-### Checkpoint 1 : Socle compilé et validé
-- [x] `npm --workspace packages/shared run typecheck` exit 0
-- [x] `npm test -- packages/shared` PASS
-- [x] `npm --workspace apps/api run typecheck` exit 0
+## Phase 1 — Lot P0
+
+### Tâche P0.1 : Delta Sync pagination, merge `driveFiles` & fix test date-bomb
+- [x] Corriger `batch_end_revision` paginé et court-circuit `effectiveSince === latestRevision` dans `apps/api/src/server.ts`.
+- [x] Fusionner `driveFiles` par `drive_file_id`, stocker `batch_end_revision` quand `has_more`, et tri lexicographique ISO dans `apps/web/src/offline/deltaSyncEngine.ts`.
+- [x] Étendre la garde `maxPages` dans `apps/web/src/offline/useOfflineStore.ts`.
+- [x] Fixer la date de référence dans `apps/web/src/features/analytics/analytics-lot4.test.ts`.
+- **Verification:** `npx vitest run apps/web/src/features/analytics/analytics-lot4.test.ts apps/web/src/offline/offline.test.ts apps/api/src/routes.test.ts`
+
+### Tâche P0.2 : Persistance API des règles & « Valider + Règle » (`pending_review`)
+- [x] Brancher `saveRule`, `reorderRule`, `toggleRule`, `reapplyRules` sur `/api/rules/*` dans `apps/web/src/offline/useOfflineStore.ts`.
+- [x] Sortir les opérations récatégorisées du statut `pending_review` dans `runRuleRecalcInTx` (`apps/api/src/server.ts`).
+- [x] Ajouter « Appliquer + Règle » en mode Corriger dans `apps/web/src/features/ledger/AiReviewTab.tsx`.
+- [x] Ajouter tests de non-régression dans `apps/api/src/routes.test.ts` et `apps/web/src/offline/offline.test.ts`.
+- **Verification:** `npx vitest run apps/api/src/routes.test.ts apps/api/src/ai-categorization.test.ts apps/web/src/features/ledger/ai-review.test.ts apps/web/src/offline/offline.test.ts`
+
+### Tâche P0.3 : Démarrage API DDL bloquant, logs 500, worker exit & migration SQL `0006`
+- [x] Attendre `ensure*Schema()` avant `/readyz` ready dans `apps/api/src/server.ts`.
+- [x] Logger les erreurs 500 dans `apps/api/src/app.ts` (`app.onError`).
+- [x] Sortir proprement (`process.exit(1)`) sur `uncaughtException` et aligner `ensureArchiveSchema` dans `apps/sync-worker/src/gemini-pipeline.ts`.
+- [x] Créer `apps/api/src/db/migrations/0006_v13_v14_anchors_secrets_governance_expand.sql` et `apps/api/src/db/migrations/meta/_journal.json`.
+- **Verification:** `npm --workspace apps/api run typecheck ; npm --workspace apps/sync-worker run typecheck ; npx vitest run apps/api/src/app.test.ts`
+
+### Tâche P0.4 : Sécurité critique Auth, Argon2id async, logout & Nginx
+- [x] Durcir `extractClientIp` (`X-Real-IP` / dernier saut), `isHttpsTransport` et rate-limit global dans `apps/api/src/routes/auth-routes.ts` et `apps/api/src/auth/rate-limit.ts`.
+- [x] Ajouter `verifyAccessSecretAsync` (worker thread / scrypt async, concurrence max 2) dans `apps/api/src/auth/password.ts` et rejeter SHA-256 non salé en prod.
+- [x] Vider `IndexedDB` + `localStorage` au `handleLogout` dans `apps/web/src/main.tsx`.
+- [x] Ajouter propagation `X-Forwarded-Proto`, `CSP`, `Permissions-Policy`, `gzip_proxied any` dans `apps/web/Dockerfile`.
+- **Verification:** `npx vitest run apps/api/src/auth/password.test.ts apps/api/src/app.test.ts apps/web/src/features/auth/authClient.test.ts`
+
+### Tâche P0.5 : CI GitHub Actions (`push`/`PR`) & durcissement `build-apk.yml`
+- [x] Créer `.github/workflows/ci.yml`.
+- [x] Mettre à jour `.github/workflows/build-apk.yml` (`--ignore-scripts`, `npm run audit`, `1.5.0-ci`).
+
+### Checkpoint 1 (Fin P0)
+- [x] `npm run typecheck ; npm test ; npm run build ; npm run audit` → 100 % PASS
 
 ---
 
-## Phase 2 : Backend API & Sync-Worker
+## Phase 2 — Lot P1
 
-### Task 3 : Moteur de fusion manuelle multi-comptes & API `budget_settings`
-**Description:** Implémenter `mergeAccountsInTx` (`dry_run`, `latest_statement` avec `NULLS LAST` / `sum_balances`, ré-enracinement `account_aliases`, migration ancres/règles/séries, déduplication et recalcul `dedup_hash` en 2 passes avec hash `DELETED|<id>` des soft-deletées, nettoyage `transfer_group_id` en gardant `is_internal_transfer = true`, incrément `revision` sur comptes sources) ainsi que les routes `POST /api/accounts/merge` et `GET/PUT /api/budgets/settings`.
+### Tâche P1.1 : Confidentialité & Anti-Prompt-Injection Gemini + `drive-pdf.ts`
+- [x] Masquer IBAN/BIC/cartes/suites >= 8 chiffres dans `packages/shared/src/ai.ts`.
+- [x] Durcir `apps/sync-worker/src/drive-pdf.ts` (`stripBankingBoilerplate`, `page.cleanup()`, max 25 Mo, allowlist `token_uri`, cache invalidation 404).
+- [x] Extraire `apps/sync-worker/src/extraction-prompt.ts` (`systemInstruction` + contrôle cohérence soldes) et brancher dans `apps/sync-worker/src/gemini-pipeline.ts` avec opt-in `ALLOW_RAW_PDF_GEMINI_OCR`.
+- **Verification:** `npx vitest run packages/shared/src/ai.test.ts apps/sync-worker/src/pipeline.test.ts apps/sync-worker/src/ai-categorizer.test.ts`
 
-**Acceptance criteria:**
-- [x] `POST /api/accounts/merge` rejette `422` si `bank` ou `currency` diffère entre source et cible, et ne mute rien si `dry_run: true`.
-- [x] Les comptes sources passés en `deleted_at = now()` reçoivent une nouvelle `revision`, libèrent leur `external_ref_masked` et créent un alias dans `account_aliases`.
-- [x] Aucune collision `UNIQUE (dedup_hash)` ni auto-virement actif avec `transfer_group_id` ne subsiste après fusion ; `GET/PUT /api/budgets/settings` persiste `monthly_savings_goal_cents` avec incrément `revision`.
+### Tâche P1.2 : Intégrité Comptes, Revolut, Merge & Transferts Worker
+- [x] Créer `packages/shared/src/revolut.ts` et exporter depuis `packages/shared/src/index.ts`.
+- [x] Déléguer `apps/api/src/db/consolidate-revolut.ts` à `mergeAccountsInTx`.
+- [x] Fixer `isManualTransferOverride: true` + bulk `dedup_hash` dans `apps/api/src/db/merge-accounts.ts`.
+- [x] Synchroniser `categoryId`/`subcategoryId`/`categorySource` des virements et éviter FX sur comptes rejetés dans `apps/sync-worker/src/gemini-pipeline.ts`.
+- **Verification:** `npx vitest run apps/api/src/settings-and-revolut.test.ts apps/api/src/accounts-governance-and-settings.test.ts apps/sync-worker/src/pipeline.test.ts`
 
-**Verification:**
-- [x] Typecheck passes : `npm --workspace apps/api run typecheck`
-- [x] Existing tests pass : `npm test -- apps/api`
+### Tâche P1.3 : Cas limites `shared` (« Épargne & Placements », prorata, dates, BigInt FX) & `AiReviewTab`
+- [x] Cache `MONEY_FORMATTERS`, garde rapide `toCents`/`toSyncRevision`, `parseDecimalMoneyToCents`, dates locales dans `packages/shared/src/index.ts`.
+- [x] Promouvoir « Épargne & Placements » et valider dates dans `packages/shared/src/budget-table.ts`.
+- [x] Corriger dates & prorata dans `packages/shared/src/budgets.ts`.
+- [x] Corriger clamp remboursements, BigInt FX et récurrents manuels dans `packages/shared/src/analytics.ts`.
+- [x] Exclure `UNCATEGORIZED_CATEGORY_ID` de l'auto-accept dans `apps/web/src/features/ledger/AiReviewTab.tsx`.
+- **Verification:** `npx vitest run packages/shared apps/web/src/features/ledger/ai-review.test.ts`
 
-**Dependencies:** Task 2
+### Tâche P1.4 : Révocation sessions SQL, Index manquants, Env prod & Crypto AAD `v2`
+- [x] Ajouter `revoked_sessions` et index partiels manquants dans `apps/api/src/db/schema.ts` et `apps/api/src/db/ensure-v2-schema.ts`.
+- [x] Rejeter `CHANGE_ME_*` / SHA-256 non salé en prod et ajouter `APP_SECRETS_ENCRYPTION_KEY` dans `apps/api/src/config/env.ts`.
+- [x] Ajouter support `AAD` (`v2`) rétrocompatible `v1` dans `apps/api/src/config/secret-crypto.ts` et `apps/sync-worker/src/secret-crypto.ts`.
+- **Verification:** `npx vitest run apps/api/src/app.test.ts apps/api/src/settings-and-revolut.test.ts`
 
-**Files likely touched:**
-- `apps/api/src/db/merge-accounts.ts`
-- `apps/api/src/routes/contracts.ts`
-- `apps/api/src/routes/register-routes.ts`
-- `apps/api/src/server.ts`
+### Tâche P1.5 : Quick Wins Performance Backend & Worker
+- [x] Extraire `apps/sync-worker/src/transfer-matcher.ts` ($O(N \log N)$, fenêtre ±3 jours) et partager 1 client Neon + bulk insert dans `apps/sync-worker/src/gemini-pipeline.ts`.
+- [x] Ajouter `compress()`, `bodyLimit()`, regex `X-Request-Id` dans `apps/api/src/app.ts`.
+- [x] Tuner `Pool` dans `apps/api/src/db/client.ts`.
+- [x] Brancher `revoked_sessions`, `httpDb.batch`, bulk SQL `runRuleRecalcInTx`/`reconcileTransfers`, streaming APK, échappement `ILIKE` et timeouts dans `apps/api/src/server.ts`.
+- **Verification:** `npm --workspace apps/api run typecheck ; npm --workspace apps/sync-worker run typecheck ; npx vitest run apps/api apps/sync-worker`
 
-**Estimated scope:** Medium (4 files)
+### Tâche P1.6 : Résilience Offline Client & `React.lazy` Budget
+- [x] Pré-compiler RegExp + éviter boucle 4xx outbox dans `apps/web/src/offline/deltaSyncEngine.ts`.
+- [x] Reset `'syncing' -> 'pending'`, mutex sync, `category_id` optimiste, polling Drive/pause background, `useMemo` store dans `apps/web/src/offline/useOfflineStore.ts`.
+- [x] Persister token Android Capacitor (`Preferences`) dans `apps/web/src/features/auth/authClient.ts`.
+- [x] Extraire `apps/web/src/features/budget/budgetNavigation.ts` et nettoyer `apps/web/src/main.tsx`.
 
----
-
-### Task 4 : API approbations de comptes en attente, Delta Sync v2 & Tests `@clairflux/api`
-**Description:** Ajouter `GET /api/accounts/pending-approvals` et `POST /api/accounts/pending-approvals/:id/resolve` (avec verrou `SELECT ... FOR UPDATE` sur `pdf_ingestion_checkpoints`, `reject` isolé à `:id`, appel worker `resume-commit` tolérant au `502`), étendre `getDelta` (`pending_account_approvals` sur `revision > since_revision` tous statuts + `budget_settings`), et écrire la suite de tests API complète.
-
-**Acceptance criteria:**
-- [x] `resolve` verrouille `pdf_ingestion_checkpoints` via `FOR UPDATE`, applique strictement `reject` sur `:id` uniquement, et propage `merge_existing`/`create_new` sur l'identité `(bank, external_ref_masked, currency)` avec mise à jour `revision`.
-- [x] Si le worker est injoignable (`502`/timeout), la décision SQL reste acquise et la réponse indique `worker_resume_pending: true`.
-- [x] `GET /api/sync/delta` renvoie comptes soft-deletés, `budget_settings` et toutes les lignes `pending_account_approvals` modifiées depuis `since`.
-
-**Verification:**
-- [x] Tests pass : `npm test -- apps/api/src/accounts-governance-and-settings.test.ts` et `npm test -- apps/api`
-- [x] Typecheck passes : `npm --workspace apps/api run typecheck`
-
-**Dependencies:** Task 3
-
-**Files likely touched:**
-- `apps/api/src/routes/contracts.ts`
-- `apps/api/src/routes/register-routes.ts`
-- `apps/api/src/server.ts`
-- `apps/api/src/accounts-governance-and-settings.test.ts`
-
-**Estimated scope:** Medium (4 files)
+### Checkpoint 2 (Fin P1)
+- [x] `npm run typecheck ; npm test ; npm run build` → 100 % PASS
 
 ---
 
-### Task 5 : Pré-résolution alias, Pause `awaiting_account_approval` & Reprise idempotente (`@clairflux/sync-worker`)
-**Description:** Mettre à jour `gemini-pipeline.ts` pour résoudre les comptes détectés via `accounts` puis `account_aliases`, mettre en pause le checkpoint (`awaiting_account_approval`) sur tout compte inconnu (y compris au tout premier compte) sans perdre `parsed_payload_json` ni archiver le PDF, empêcher la résurrection d'un compte `'rejected'` au scan suivant, et exposer `POST /internal/checkpoints/:checkpointId/resume-commit` verrouillé par `FOR UPDATE`.
+## Phase 3 — Lot P2
 
-**Acceptance criteria:**
-- [x] Tout compte inconnu extrait d'un PDF crée une ligne `pending_account_approvals` avec dates début/fin, solde, nb d'opérations et 3 aperçus sans insérer dans `accounts`.
-- [x] Lors de la reprise (`resume-commit` ou scan Drive suivant), zéro appel Gemini d'extraction PDF n'est exécuté ; une ligne `'rejected'` n'est jamais remise en `'pending'` et un PDF dont tous les comptes sont `'rejected'` passe en `'skipped'`.
-- [x] `POST /internal/checkpoints/:checkpointId/resume-commit` est protégé par `INTERNAL_WORKER_TOKEN` et idempotent si déjà `'committed'` ou `'skipped'`.
+### Tâche P2.1 : Accessibilité Critique (Sliders, Tableaux Recharts, Calendrier, Dialog Live, Drill-down)
+- [x] `apps/web/src/features/analytics/ForecastSimulatorSection.tsx`
+- [x] `apps/web/src/features/dashboard/DashboardCharts.tsx`
+- [x] `apps/web/src/features/budget/RecurringCalendarTab.tsx`
+- [x] `apps/web/src/features/ledger/BottomSheetNoteDialog.tsx`
+- [x] `apps/web/src/features/analytics/OverviewAnalyticsPanel.tsx`
+- **Verification:** `npx vitest run apps/web/src/features/analytics/analytics-lot4.test.ts apps/web/src/features/dashboard/`
 
-**Verification:**
-- [x] Tests pass : `npm test -- apps/sync-worker`
-- [x] Typecheck passes : `npm --workspace apps/sync-worker run typecheck`
+### Tâche P2.2 : Accessibilité Modales & Formulaires (`useBackdropDismiss`)
+- [x] Créer `apps/web/src/ui/useBackdropDismiss.ts`.
+- [x] Mettre à jour `BudgetConfigDialog.tsx`, `BudgetOverrideDialog.tsx`, `RecurringSeriesDialog.tsx`, `BalanceAnchorsDialog.tsx`.
+- **Verification:** `npm --workspace apps/web run typecheck ; npx vitest run apps/web/src/features/budget/ apps/web/src/features/dashboard/balance-anchors.test.ts`
 
-**Dependencies:** Task 4
+### Tâche P2.3 : Accessibilité Navigation, Settings, Réconciliation & CSV
+- [x] Mettre à jour `PendingAccountApprovalsList.tsx`, `SettingsDialog.tsx`, `TransferReconciliationPanel.tsx`, `DashboardChrome.tsx`, `csvExport.ts`.
+- **Verification:** `npx vitest run apps/web/src/features/ledger/ apps/web/src/e2e-audit.test.ts`
 
-**Files likely touched:**
-- `apps/sync-worker/src/gemini-pipeline.ts`
-- `apps/sync-worker/src/pipeline.test.ts`
+### Tâche P2.4 : Durcissement Docker, Supply Chain & APK
+- [x] Mettre à jour `docker-compose.yml`, `apps/api/Dockerfile`, `apps/sync-worker/Dockerfile`, `Dockerfile.apk-builder`, `scripts/build-apk.sh`.
+- **Verification:** `node scripts/run-audit-bot.mjs`
 
-**Estimated scope:** Small (2 files)
+### Tâche P2.5 : Nouveaux Tests Critiques, `lint-static` & Modernisation `audit-bot`
+- [x] Créer `apps/api/src/auth/rate-limit.test.ts`, `apps/api/src/config/secret-crypto.test.ts`, `apps/sync-worker/src/drive-pdf.test.ts`, `scripts/lint-static.mjs`, `packages/shared/tsconfig.json`.
+- [x] Moderniser `scripts/run-audit-bot.mjs` pour `v1.5.0`.
 
----
-
-### Checkpoint 2 : Backend & Sync-Worker complets et vérifiés
-- [x] `npm --workspace packages/shared run typecheck && npm --workspace apps/api run typecheck && npm --workspace apps/sync-worker run typecheck` exit 0
-- [x] `npm test -- packages/shared apps/api apps/sync-worker` 100 % PASS
-
----
-
-## Phase 3 : Frontend Offline-First, Budget, Navigation & Clôture
-
-### Task 6 : Store Offline & Delta Sync Frontend (`@clairflux/web`)
-**Description:** Étendre `ClairFluxDataset` (`budgetSettings`, `pendingAccountApprovals`), mettre à jour `deltaSyncEngine.ts` pour fusionner incrémentalement `pending_account_approvals` par `id` et stocker `budgetSettings` en IndexedDB, et exposer dans `useOfflineStore.ts` les actions online-only `previewMergeAccounts`, `mergeAccounts`, `resolvePendingAccountApproval` et `updateBudgetSettings` (hors outbox).
-
-**Acceptance criteria:**
-- [x] `applyDeltaToDataset` met à jour ou résout proprement les approbations dans IndexedDB sans laisser de demande résolue bloquée dans le cache.
-- [x] Hors-ligne (`isOnline === false`), aucune de ces actions ne s'ajoute à l'outbox ; toutes retournent un message explicite `"Connexion requise"`.
-
-**Verification:**
-- [x] Tests pass : `npm test -- apps/web/src/offline/offline.test.ts`
-- [x] Typecheck passes : `npm --workspace apps/web run typecheck`
-
-**Dependencies:** Task 1, Task 4
-
-**Files likely touched:**
-- `apps/web/src/features/dashboard/types.ts`
-- `apps/web/src/offline/deltaSyncEngine.ts`
-- `apps/web/src/offline/useOfflineStore.ts`
-
-**Estimated scope:** Medium (3 files)
+### Checkpoint 3 (Fin P2)
+- [x] `npm run typecheck ; npm run lint ; npm test ; npm run build ; npm run audit` → 100 % PASS
 
 ---
 
-### Task 7 : UI Approbation des Comptes & Fusion Manuelle Multi-Comptes (`@clairflux/web`)
-**Description:** Ajouter dans `SettingsDialog.tsx` et `DashboardChrome.tsx` (`SyncDrivePanel`) l'encart des comptes en attente d'approbation (PDF, banque, dates `début → fin`, devise, type, nb ops, solde, 3 aperçus + 3 boutons simultanés *Joindre* / *Créer* / *Ignorer* avec texte d'aide visible si liste désactivée) ainsi que l'outil de fusion manuelle multi-comptes (`dry_run`, choix mode solde) + nettoyage `localStorage` dans `main.tsx`.
+## Phase 4 — Lot P3
 
-**Acceptance criteria:**
-- [x] Les 3 boutons *Joindre*, *Créer* et *Ignorer* (`>= 44×44 px`) sont utilisables en ligne et explicitement désactivés hors-ligne ; si aucun compte compatible n'existe, un texte visible explique pourquoi *Joindre* est désactivé (`m3`).
-- [x] La fusion manuelle affiche d'abord l'aperçu `dry_run`, permet de choisir `'latest_statement'` (défaut) ou `'sum_balances'`, et purge les IDs fusionnés de `clairflux_overview_excluded_accounts_v1`.
+### Tâche P3.1 : CSS Externalisé, Contraste, `forced-colors`, Polices `latin` & Shell
+- [x] Créer `apps/web/src/styles/app.css` et alléger `apps/web/index.html`.
+- [x] Importer CSS + polices `latin`/`latin-ext`, ajouter skip-link & `overviewBudgetAlertsSummary` conditionnel dans `apps/web/src/main.tsx`.
+- [x] Adapter `apps/web/src/e2e-audit.test.ts` et `apps/web/src/features/ledger/categories-pixel8.test.ts`.
+- **Verification:** `npm run build ; npx vitest run apps/web/src/e2e-audit.test.ts apps/web/src/features/ledger/categories-pixel8.test.ts ; npm run audit`
 
-**Verification:**
-- [x] Typecheck passes : `npm --workspace apps/web run typecheck`
-- [x] Audit secret/DOM check : `npm run build`
+### Tâche P3.2 : Scalabilité Frontend & IndexedDB
+- [x] Rendu unique + fenêtrage 150 lignes + `scope="col"` + focus dans `TransactionsSection.tsx`.
+- [x] Rendu unique + a11y dans `BudgetCategoryTable.tsx`.
+- [x] Extraire `BudgetYearMatrix.tsx` et optimiser `BudgetSection.tsx` (`useDeferredValue`, popover accessible).
+- [x] Optimiser `buildCumulativeBalanceSeries` en $O(N+\text{slots})$ dans `apps/web/src/features/dashboard/types.ts`.
+- [x] Optimiser `apps/web/src/offline/indexedDbStore.ts` (évitant la re-validation Zod répétitive en masse sur chaque sauvegarde de note tout en restant 100 % compatible).
+- **Verification:** `npx vitest run apps/web/src/offline/offline.test.ts apps/web/src/features/budget/ apps/web/src/features/ledger/ apps/web/src/features/dashboard/`
 
-**Dependencies:** Task 6
+### Tâche P3.3 : Version `1.5.0` & Mise à jour Documentaire
+- [x] Aligner version `1.5.0` (`packages/shared/src/index.ts`, `package.json` racine & workspaces, `apps/web/Dockerfile`, `.env.example`).
+- [x] Mettre à jour `CHANGELOG.md`, `README.md`, `PRODUCTION_DEPLOY.md`, `docs/USER_GUIDE.md`, `docs/API_DELTA_SYNC_CONTRACT.md`, `docs/HANDOFF_NEXT_SESSION.md`, `docs/BACKLOG.md`.
 
-**Files likely touched:**
-- `apps/web/src/features/settings/SettingsDialog.tsx`
-- `apps/web/src/features/dashboard/DashboardChrome.tsx`
-- `apps/web/index.html`
-- `apps/web/src/main.tsx`
-
-**Estimated scope:** Medium (4 files)
-
----
-
-### Task 8 : Objectif d'Épargne & Vue Année Éditable Desktop/Mobile (`@clairflux/web`)
-**Description:** Intégrer l'objectif d'épargne mensuel dans `BudgetSection.tsx` (comparaison Vue Mois `×1`, Vue Année `×12`, Période personnalisée avec prorata indicatif sur `N` jours inclusifs), transformer les cellules Vue Année Desktop en boutons ouvrant `BudgetOverrideDialog` sans quitter la vue, et ajouter la Vue Année Mobile `<details>` (`@container budget-year < 768 px`, `aria-label` explicite sur les 12 mois).
-
-**Acceptance criteria:**
-- [x] Cliquer sur une cellule `(catégorie × mois)` en Vue Année Desktop ou toucher un mois dans `<details>` Mobile ouvre `BudgetOverrideDialog` sur ce mois précis et met à jour la matrice après sauvegarde.
-- [x] Chaque bouton de la grille `<details>` mobile respecte `>= 44×44 px` et porte `aria-label="<Catégorie> — <Mois> <Année> : modifier l'exception mensuelle"`.
-- [x] L'objectif d'épargne reste consultable hors-ligne et son édition est bloquée hors-ligne.
-
-**Verification:**
-- [x] Tests pass : `npm test -- apps/web/src/features/budget/`
-- [x] Typecheck passes : `npm --workspace apps/web run typecheck`
-
-**Dependencies:** Task 6
-
-**Files likely touched:**
-- `apps/web/src/features/budget/BudgetSection.tsx`
-- `apps/web/src/features/budget/BudgetCategoryTable.tsx`
-- `apps/web/index.html`
-- `apps/web/src/features/budget/budget-v14.test.ts`
-
-**Estimated scope:** Medium (4 files)
+### Checkpoint 4 (Fin P3)
+- [x] `npm run typecheck ; npm run lint ; npm test ; npm run build ; npm run audit` → 100 % PASS
 
 ---
 
-### Task 9 : Navigation Croisée, Alertes Synthèse Réelles, Documentation & Revue Qualité
-**Description:** Câbler dans `main.tsx`, `DashboardChrome.tsx` et `TransactionsSection.tsx` le vrai rythme du mois dans `BudgetAlertsPanel`, l'alimentation depuis les plans budgétaires réels, le bouton « Piloter dans Budget », le saut `Budget → Transactions` et `Synthèse Alertes → Transactions` (support catégorie parente + sous-catégories, bandeau retour), compléter `budget-v14.test.ts`, mettre à jour la documentation normative et produit, puis exécuter la passe `code-review-and-quality` + Audit-Bot 6 points.
-
-**Acceptance criteria:**
-- [x] Cliquer sur une catégorie (ou parente) dans `Budget` ou sur une alerte dans `Synthèse` ouvre `Transactions` filtré sur la bonne catégorie/période (100 % fonctionnel hors-ligne) avec bandeau retour vers l'onglet source.
-- [x] `BudgetAlertsPanel` affiche le vrai pourcentage d'avancement du mois et les seuils calculés sur `budgetConfigs` + `budgetMonthlyOverrides`.
-- [x] `CHANGELOG.md`, `docs/USER_GUIDE.md`, `docs/DATA_MODEL_DRIZZLE_SPEC.md`, `docs/API_DELTA_SYNC_CONTRACT.md` sont à jour et la revue `code-review-and-quality` est validée.
-
-**Verification:**
-- [x] Full suite : `npm run typecheck` && `npm test` && `npm run build` && `npm run audit` (`Verdict global : PASS (100 %)`)
-
-**Dependencies:** Task 7, Task 8
-
-**Files likely touched:**
-- `apps/web/src/features/dashboard/DashboardChrome.tsx`
-- `apps/web/src/features/ledger/TransactionsSection.tsx`
-- `apps/web/src/main.tsx`
-- `apps/web/src/features/budget/budget-v14.test.ts`
-- *(docs finales en clôture : `CHANGELOG.md`, `docs/USER_GUIDE.md`, `docs/DATA_MODEL_DRIZZLE_SPEC.md`, `docs/API_DELTA_SYNC_CONTRACT.md`)*
-
-**Estimated scope:** Medium (4 code files + docs)
-
----
-
-### Checkpoint 3 : Final & Audit-Bot 100 %
-- [x] `npm run typecheck` exit 0
-- [x] `npm test` 100 % PASS
-- [x] `npm run build` exit 0
-- [x] `npm run audit` → `Verdict global : PASS (100 %)`
-- [x] Revue `code-review-and-quality` terminée sans bloquant
+## Phase 5 — Revue Qualité, Vérification & Livraison
+- [x] **Tâche R1** : Revue `code-review-and-quality` via `code-reviewer` sur tout le diff + correction des constats + validation finale 100 % PASS.
+- [x] **Tâche R2** : Commits atomiques propres et `git push origin main`.

@@ -9,15 +9,14 @@ COPY apps/web/package.json ./apps/web/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/sync-worker/package.json ./apps/sync-worker/package.json
 
-RUN npm ci --ignore-scripts --workspace=@clairflux/web --workspace=@clairflux/shared --include-workspace-root \
-    || npm install --ignore-scripts --no-audit --no-fund --workspace=@clairflux/web --workspace=@clairflux/shared --include-workspace-root
+RUN npm ci --ignore-scripts --workspace=@clairflux/web --workspace=@clairflux/shared --include-workspace-root
 
 COPY tsconfig.base.json ./tsconfig.base.json
 COPY packages/shared ./packages/shared
 COPY apps/web ./apps/web
 
 ARG VITE_API_BASE_URL=/api
-ARG VITE_APP_VERSION=1.0.0
+ARG VITE_APP_VERSION=1.5.0
 ENV VITE_API_BASE_URL=${VITE_API_BASE_URL} \
     VITE_APP_VERSION=${VITE_APP_VERSION}
 
@@ -28,6 +27,11 @@ FROM nginxinc/nginx-unprivileged:1.27-alpine AS runner
 USER root
 
 RUN cat <<'EOF' > /etc/nginx/conf.d/default.conf
+map $http_x_forwarded_proto $upstream_proto {
+  default $http_x_forwarded_proto;
+  '' $scheme;
+}
+
 server {
   listen 8080;
   server_name _;
@@ -38,20 +42,23 @@ server {
 
   gzip on;
   gzip_vary on;
+  gzip_proxied any;
+  gzip_comp_level 5;
   gzip_min_length 512;
   gzip_types
     text/plain
     text/css
     application/javascript
     application/json
-    image/svg+xml
-    font/woff2;
+    image/svg+xml;
 
   location = /index.html {
     add_header Cache-Control "no-cache" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" always;
   }
 
   location /assets/ {
@@ -68,9 +75,12 @@ server {
     proxy_set_header Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Proto $upstream_proto;
     proxy_read_timeout 300s;
     proxy_send_timeout 300s;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
   }
 
   location / {
@@ -79,6 +89,8 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" always;
   }
 }
 EOF

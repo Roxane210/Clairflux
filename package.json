@@ -1,6 +1,6 @@
 {
   "name": "clairflux",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -13,7 +13,7 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
-    "lint": "npm run typecheck",
+    "lint": "npm run typecheck && node scripts/lint-static.mjs",
     "build": "npm run build --workspace=@clairflux/web",
     "audit": "node scripts/run-audit-bot.mjs"
   },

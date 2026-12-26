@@ -19,9 +19,10 @@
    - `1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus` → Banque `revolut`
    - Tout autre `drive_folder_id` est rejeté avec `403 Forbidden` (`INVALID_DRIVE_FOLDER_SCOPE`).
 3. **Déclenchement Drive strictement manuel** : aucun cron, aucun webhook, aucun polling automatique en arrière-plan. Seul l'appel explicite à `POST /api/sync/drive` (ou `POST /api/sync/drive/files/:fileId/retry`) lance une ingestion.
-4. **Android Offline-First en lecture seule / Écritures en ligne uniquement** :
-   - L'APK Android maintient une réplique locale complète via `GET /api/sync/delta?since=<revision>` pour fonctionner hors-ligne (graphiques, grand livre, notes, règles).
-   - **Zéro mutation hors-ligne** : toutes les routes d'écriture (`PUT`, `PATCH`, `POST`, `DELETE`) exigent une connectivité réseau active. Il n'existe ni outbox locale ni route `POST /sync/mutations`.
+4. **Android Offline-First & Outbox Ciblée (`POST /api/sync/delta`)** :
+   - L'APK Android maintient une réplique locale complète via `GET /api/sync/delta?since=<revision>` (pagination sur `batch_end_revision` jusqu'à `has_more === false`) pour fonctionner 100 % hors-ligne (graphiques, grand livre, budgets, notes, règles) et persiste son jeton Bearer via Capacitor `Preferences`.
+   - **Outbox ciblée + Écritures lourdes en ligne** : les notes rapides (`upsert_note`) et recatégorisations manuelles (`set_category` / `update_category`) passent par `outbox_mutations` puis `POST /api/sync/delta` (`applied_client_mutations`) ; toutes les écritures lourdes (règles, budget, fusion comptes, Drive/Gemini) exigent une connectivité réseau active.
+   - **Sessions révocables en base (`v1.5.0`)** : les déconnexions sont persistées dans la table PostgreSQL `revoked_sessions` et le chiffrement des secrets applicatifs utilise `APP_SECRETS_ENCRYPTION_KEY` (AES-256-GCM AAD `v2`, compatible `v1`).
 5. **Intégrité monétaire sans flottant** :
    - Tous les montants et soldes échangés en JSON sont des **entiers en centimes** (`integer` / `safe integer` JS, suffixe `_cents`, ex. `-4250` pour `-42,50 €` ou `-42,50 $`).
    - Les opérations conservent leur montant d'origine (`amount_cents`, `currency`) et figent côté serveur leur taux historique de la date d'opération sous forme d'entier en micro-unités (`fx_rate_micro`, ex. `924500` pour `0.924500`, et `1000000` si `EUR`) ainsi que `amount_eur_cents`. L'UI convertit `fx_rate_micro / 1_000_000` uniquement pour l'affichage.

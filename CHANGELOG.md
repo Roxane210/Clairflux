@@ -4,6 +4,31 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.5.0] - 2026-12-25 — Consolidation Sécurité, Fiabilité, Accessibilité WCAG 2.1 AA, Scalabilité & CI (`P0`–`P3`)
+
+### Fiabilité & Règles / Delta Sync (`P0`)
+- **Pagination Delta Sync & fusion multi-comptes** : correction du curseur `batch_end_revision`, fusion incrémentale de `driveFiles` par `id`, et tris lexicographiques ASCII déterministes (`analytics-lot4.test.ts` immunisé contre la dérive calendaire).
+- **Persistance API des règles & « Valider + Règle »** : câblage complet de `saveRule`, `reorderRule`, `toggleRule`, `reapplyRules` vers l'API, purge du statut `'pending_review'` sur les opérations similaires lors d'une règle ou de « Valider + Règle », et bouton **« Appliquer + Règle »** dans `AiReviewTab`.
+- **Démarrage API / Worker & Migration `0006`** : attente bloquante de `ensureV2Schema` au démarrage, journalisation structurée des HTTP `500` (`app.onError`), gestionnaires `uncaughtException`/`unhandledRejection` côté worker, et migration SQL `0006_v13_v14_anchors_secrets_governance_expand.sql` enregistrée dans `_journal.json`.
+- **Sécurité Auth & CI** : IP client anti-spoof (`X-Real-IP`), limitation globale par IP, Argon2id asynchrone sans blocage event loop, purge IndexedDB + token Android à la déconnexion, en-têtes Nginx (`X-Forwarded-Proto`, CSP, Permissions-Policy, gzip), et workflow CI GitHub Actions (`.github/workflows/ci.yml` + `build-apk.yml` durci).
+
+### Sécurité IA, Intégrité Comptable & Performances Backend (`P1`)
+- **Confidentialité Gemini & Drive PDF (`sync-worker`)** : masquage systématique des IBAN, BIC, numéros de carte et références longues dans `sanitizeBankLabelForAi` et `redactBankingPiiLine`, prompt d'extraction isolé via `systemInstruction`, repli OCR binaire opt-in uniquement (`ALLOW_RAW_PDF_GEMINI_OCR=false`), libération mémoire `page.cleanup()`, plafond de téléchargement `25 Mo` et allowlist `ALLOWED_GOOGLE_OAUTH_TOKEN_URIS`.
+- **Consolidation Revolut & `shared`** : extraction de `classifyRevolutAccountCanonical` / `scoreRevolutTransactionRichness`, délégation de `consolidate-revolut.ts` vers `mergeAccountsInTx` (verrou `FOR UPDATE` + `UPDATE ... FROM VALUES`), flag `isManualTransferOverride: true`, cache `Intl.NumberFormat`, arithmétique BigInt exacte (`scaleAmountByMicroRate`) et promotion d'« Épargne & Placements » dans `budget-table.ts`.
+- **Sessions & Secrets (`api`)** : table `revoked_sessions` persistée en PostgreSQL Neon, rejet des secrets par défaut `CHANGE_ME_*` en production, clé dédiée `APP_SECRETS_ENCRYPTION_KEY` avec AES-256-GCM AAD `v2` (compatible `v1`), appariement de transferts $O(N \log N)$ (`transfer-matcher.ts`), compression HTTP (`hono/compress`, hors téléchargement APK), `hono/body-limit` (`1 Mo`), streaming APK (`createReadStream`) et timeouts / pool Neon bornés.
+- **Résilience Offline-First (`web`)** : récupération `'syncing' -> 'pending'` au réveil, mutex `runExclusiveSync`, isolation des erreurs `4xx` dans `flushOutbox`, `category_id`/`subcategory_id` optimistes, pause de polling en arrière-plan (`visibilitychange`), persistance du token Android via Capacitor `Preferences`, et restauration du lazy-loading de `BudgetSection` via `budgetNavigation.ts`.
+
+### Accessibilité WCAG 2.1 AA, Durcissement Docker/APK & Tests (`P2`)
+- **WCAG 2.1 AA** : `aria-valuetext` sur les sliders simulateur, tableaux `<details>` sur les graphiques Recharts, table sémantique `.cf-cal-table` pour le calendrier des récurrents, live region interne `BottomSheetNoteDialog`, retour focus drill-down, hook `useBackdropDismiss`, `aria-describedby`/`aria-invalid` sur les 4 modales, labels visibles, fermeture `onClose` `SettingsDialog`, cibles tactiles `>= 44×44px` et export CSV blindé anti-injection (`\n` / `trimStart`).
+- **Durcissement Docker & APK** : `cap_drop: [ALL]`, `no-new-privileges`, `read_only`, `tmpfs`, écoute `127.0.0.1` par défaut (`CLAIRFLUX_BIND_HOST`), suppression des fallbacks `|| npm install`, utilisateur non-root `builder` et Capacitor `7.4.3` épinglé avec `--ignore-scripts`, `android:allowBackup="false"` et `android:usesCleartextTraffic="false"`.
+- **Qualité continue** : nouveaux tests (`rate-limit.test.ts`, `secret-crypto.test.ts`, `drive-pdf.test.ts`), `scripts/lint-static.mjs` (parité de version & règles EGM) et `scripts/run-audit-bot.mjs` modernisé (`v1.5.0`).
+
+### CSS Externalisé, Scalabilité Frontend & Documentation (`P3`)
+- **Architecture Web & CSS** : externalisation des styles vers `apps/web/src/styles/app.css` (jeton `--border-control: #858075`, `@media (forced-colors: active)`, `font-size: 100%`, `.cf-skip-link` + `#main-content`), chargement uniquement des tranches `@fontsource/*` `latin`/`latin-ext`, et calcul conditionnel de `overviewBudgetAlertsSummary`.
+- **Scalabilité UI & IndexedDB** : hook `useIsDesktopViewport` (rendu unique Desktop/Mobile en navigateur), fenêtrage incrémental par tranches de `150` lignes dans `TransactionsSection`, extraction de `BudgetYearMatrix`, `useDeferredValue(effectiveConfigs)` + navigation clavier `tablist`/`tabpanel` et popover accessible dans `BudgetSection`, balayage chronologique $O(N \log N + \text{slots} \times A \log N)$ dans `buildCumulativeBalanceSeries`, et écriture rapide `saveSnapshot(..., { trusted: true })`.
+
+---
+
 ## [1.4.0] - 2026-12-15 — Lot 1 : Gouvernance & Fusion des Comptes, Objectif d'Épargne, Vue Année Éditable & Navigation Croisée
 
 ### Gouvernance & Fusion Manuelle des Comptes (`packages/shared`, `apps/api`, `apps/sync-worker`, `apps/web`)

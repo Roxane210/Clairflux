@@ -154,7 +154,7 @@ function makeCheck(label, passed, detail) {
 // Execute Point 5 first so apps/web/dist/ is freshly built for Point 1 scan
 // ============================================================================
 
-console.log('=== ClairFlux Audit Bot (6 Points — Jalon 3) ===\n');
+console.log('=== ClairFlux Audit Bot (6 Points — v1.5.0) ===\n');
 console.log('[Préparation] Exécution typecheck, Vitest, Vite build & validation YAML...');
 
 const typecheckRun = runShellCommand('npm', ['run', 'typecheck']);
@@ -230,11 +230,17 @@ function evaluatePoint1() {
     ),
   );
 
+  const aiCatSrc = readUtf8('apps/sync-worker/src/ai-categorizer.ts') ?? '';
+  const aiBriefSrc = readUtf8('apps/sync-worker/src/ai-monthly-brief.ts') ?? '';
+  const aiTransferSrc = readUtf8('apps/sync-worker/src/ai-transfer-decisions.ts') ?? '';
+  const directGeminiHttpClients = [workerSrc, aiCatSrc, aiBriefSrc];
   const geminiHeaderOk =
-    workerSrc.includes("'x-goog-api-key'") && !/\?key=\$\{/.test(workerSrc);
+    directGeminiHttpClients.every((src) => src.includes("'x-goog-api-key'")) &&
+    aiTransferSrc.includes('createHttpGeminiCategorizerClient') &&
+    [...directGeminiHttpClients, aiTransferSrc].every((src) => !/\?key=\$\{/.test(src));
   checks.push(
     makeCheck(
-      'Clé Gemini en header HTTP x-goog-api-key (zéro query string)',
+      'Clé Gemini en header HTTP x-goog-api-key sur tous les clients (zéro query string)',
       geminiHeaderOk,
       geminiHeaderOk ? 'Header x-goog-api-key confirmé' : 'Clé Gemini absente en header ou exposée en URL',
     ),
@@ -293,7 +299,41 @@ function evaluatePoint1() {
     ),
   );
 
+  const testFiles = tsFiles.filter((p) => /\.test\.tsx?$/.test(p));
+  const skippedTestFiles = testFiles.filter((p) => {
+    const content = readFileSync(p, 'utf8');
+    return /\b(?:describe|it|test)\.(?:skip|only)\s*\(/.test(content);
+  });
+  checks.push(
+    makeCheck(
+      'Zéro test ignoré (.skip / .only) dans la suite Vitest',
+      skippedTestFiles.length === 0,
+      skippedTestFiles.length === 0
+        ? `${testFiles.length} fichiers de tests actifs`
+        : `Tests ignorés: ${skippedTestFiles.map((p) => relative(REPO_ROOT, p)).join(', ')}`,
+    ),
+  );
+
+  const webDockerfile = readUtf8('apps/web/Dockerfile') ?? '';
+  const mig0006Sql =
+    readUtf8('apps/api/src/db/migrations/0006_v13_v14_anchors_secrets_governance_expand.sql') ?? '';
+  checks.push(
+    makeCheck(
+      'Sécurité Nginx (CSP, Permissions-Policy, X-Forwarded-Proto) & revoked_sessions SQL',
+      webDockerfile.includes('Content-Security-Policy') &&
+        webDockerfile.includes('Permissions-Policy') &&
+        webDockerfile.includes('X-Forwarded-Proto') &&
+        schemaSrc.includes('revoked_sessions') &&
+        mig0006Sql.includes('revoked_sessions'),
+      'En-têtes Nginx + persistance revoked_sessions présents',
+    ),
+  );
+
   return checks;
+}
+
+function readWebStylesText() {
+  return `${readUtf8('apps/web/index.html') ?? ''}\n${readUtf8('apps/web/src/styles/app.css') ?? ''}`;
 }
 
 // ============================================================================
@@ -301,7 +341,7 @@ function evaluatePoint1() {
 // ============================================================================
 
 function evaluatePoint2() {
-  const html = readUtf8('apps/web/index.html') ?? '';
+  const html = readWebStylesText();
   const dialogTsx = readUtf8('apps/web/src/features/ledger/BottomSheetNoteDialog.tsx') ?? '';
 
   return [
@@ -343,7 +383,7 @@ function evaluatePoint2() {
 // ============================================================================
 
 function evaluatePoint3() {
-  const html = readUtf8('apps/web/index.html') ?? '';
+  const html = readWebStylesText();
   const mobileHeightMatch = /--mobile-nav-height:\s*(\d+)px/.exec(html);
   const mobileNavPx = Number(mobileHeightMatch?.[1] ?? 0);
   const stickyRatio = mobileNavPx / 844;
@@ -432,13 +472,16 @@ function evaluatePoint4() {
       'Store outbox_mutations + flushOutbox présents',
     ),
     makeCheck(
-      'Endpoints APK + ApkDownloadCard + Dockerfile.apk-builder + GitHub Actions',
+      'Endpoints APK + ApkDownloadCard + Dockerfile.apk-builder + CI/APK durcis',
       registerRoutesTs.includes('/api/apk/status') &&
         registerRoutesTs.includes('/api/apk/download') &&
         apkCardTsx.includes('/api/apk/status') &&
         dockerfileApk.length > 0 &&
-        workflowApk.length > 0,
-      'Chaîne APK complète vérifiée',
+        workflowApk.length > 0 &&
+        (readUtf8('.github/workflows/ci.yml') ?? '').includes('npm test') &&
+        (readUtf8('.github/workflows/ci.yml') ?? '').includes('npm run audit') &&
+        (readUtf8('scripts/build-apk.sh') ?? '').includes('android:allowBackup'),
+      'Chaîne APK, CI push/PR et durcissement manifest vérifiés',
     ),
   ];
 }

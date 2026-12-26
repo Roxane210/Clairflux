@@ -1,0 +1,47 @@
+name: ClairFlux CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-tests:
+    name: Typecheck, Lint, Tests, Build & Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies (no lifecycle scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck workspaces
+        run: npm run typecheck
+
+      - name: Lint & static quality checks
+        run: npm run lint
+
+      - name: Run Vitest suite
+        run: npm test
+
+      - name: Build web bundle
+        run: npm run build
+
+      - name: Run 6-point Audit Bot
+        run: npm run audit
