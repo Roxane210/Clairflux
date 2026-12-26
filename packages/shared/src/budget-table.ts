@@ -12,6 +12,7 @@ import {
   type BudgetPlanItem,
   type BudgetScope,
   type BudgetTransactionInput,
+  isValidIsoCalendarDate,
 } from './budgets.js';
 import { UNCATEGORIZED_CATEGORY_ID, type BudgetGroup } from './categories.js';
 
@@ -41,7 +42,8 @@ export type BudgetHistoryWindow = z.infer<typeof BudgetHistoryWindowSchema>;
 
 export const IsoCalendarDateSchema = z
   .string()
-  .regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/, 'Expected YYYY-MM-DD date');
+  .regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/, 'Expected YYYY-MM-DD date')
+  .refine(isValidIsoCalendarDate, 'Invalid calendar date');
 
 export const BulkBudgetConfigItemSchema = z
   .object({
@@ -527,12 +529,16 @@ function sortCategoriesForTable(
   readonly roots: readonly BudgetCategoryInput[];
   readonly childrenByParent: ReadonlyMap<string, readonly BudgetCategoryInput[]>;
 } {
+  const byId = new Map<string, BudgetCategoryInput>(
+    categories.map((cat) => [cat.id, cat]),
+  );
   const roots: BudgetCategoryInput[] = [];
   const childrenByParent = new Map<string, BudgetCategoryInput[]>();
 
   for (const cat of categories) {
     if (cat.budget_group === 'transfer') continue;
-    if (cat.parent_id === null) {
+    const parent = cat.parent_id !== null ? byId.get(cat.parent_id) : undefined;
+    if (cat.parent_id === null || parent === undefined || parent.budget_group === 'transfer') {
       roots.push(cat);
     } else {
       const list = childrenByParent.get(cat.parent_id);

@@ -155,8 +155,27 @@ export interface GoogleDriveClient {
 }
 
 const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const ALLOWED_GOOGLE_OAUTH_TOKEN_URIS: ReadonlySet<string> = new Set([
+  'https://oauth2.googleapis.com/token',
+  'https://www.googleapis.com/oauth2/v4/token',
+]);
+const MAX_PDF_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
+
+export function resolveAllowedGoogleTokenUri(rawTokenUri: string | undefined): string {
+  if (rawTokenUri === undefined || rawTokenUri.trim().length === 0) {
+    return GOOGLE_OAUTH_TOKEN_URL;
+  }
+  const trimmed = rawTokenUri.trim();
+  if (!ALLOWED_GOOGLE_OAUTH_TOKEN_URIS.has(trimmed)) {
+    throw new DriveDownloadError(
+      `token_uri Google OAuth non autorisé : ${trimmed}`,
+      401,
+    );
+  }
+  return trimmed;
+}
 
 const ServiceAccountCredentialsSchema = z.object({
   type: z.literal('service_account'),
@@ -330,7 +349,7 @@ export function createDriveAccessTokenProvider(
 
         const serviceAccount = ServiceAccountCredentialsSchema.safeParse(parsedJson);
         if (serviceAccount.success) {
-          const tokenUri = serviceAccount.data.token_uri ?? GOOGLE_OAUTH_TOKEN_URL;
+          const tokenUri = resolveAllowedGoogleTokenUri(serviceAccount.data.token_uri);
           const assertion = signServiceAccountJwt({
             clientEmail: serviceAccount.data.client_email,
             privateKey: serviceAccount.data.private_key,
@@ -345,7 +364,7 @@ export function createDriveAccessTokenProvider(
 
         const oauthRefresh = OAuthRefreshCredentialsSchema.safeParse(parsedJson);
         if (oauthRefresh.success) {
-          const tokenUri = oauthRefresh.data.token_uri ?? GOOGLE_OAUTH_TOKEN_URL;
+          const tokenUri = resolveAllowedGoogleTokenUri(oauthRefresh.data.token_uri);
           return exchangeToken(tokenUri, {
             grant_type: 'refresh_token',
             client_id: oauthRefresh.data.client_id,
@@ -548,6 +567,12 @@ export function createGoogleDriveClient(
       if (parsed.data.nextPageToken === undefined) {
         break;
       }
+      if (pageCount + 1 >= MAX_DRIVE_PAGES) {
+        console.warn(
+          `[sync-worker] Plafond de pagination Drive atteint (${MAX_DRIVE_PAGES} pages) pour le dossier ${scope.folderId} : certains fichiers plus anciens peuvent être ignorés.`,
+        );
+        break;
+      }
       pageToken = parsed.data.nextPageToken;
     }
 
@@ -598,11 +623,62 @@ export function createGoogleDriveClient(
       );
     }
 
-    const buffer = await response.arrayBuffer();
-    if (buffer.byteLength === 0) {
+    const contentLengthHeader = response.headers.get('content-length');
+    if (contentLengthHeader !== null) {
+      const declaredBytes = Number(contentLengthHeader);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_PDF_DOWNLOAD_BYTES) {
+        throw new DriveDownloadError(
+          `Le fichier PDF Drive ${driveFileId} dépasse le plafond autorisé de 25 Mo (${declaredBytes} o).`,
+        );
+      }
+    }
+
+    let bytes: Uint8Array;
+    if (response.body !== null) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          if (value !== undefined) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_PDF_DOWNLOAD_BYTES) {
+              await reader.cancel().catch(() => undefined);
+              throw new DriveDownloadError(
+                `Le fichier PDF Drive ${driveFileId} dépasse le plafond autorisé de 25 Mo.`,
+              );
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const combined = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      bytes = combined;
+    } else {
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength > MAX_PDF_DOWNLOAD_BYTES) {
+        throw new DriveDownloadError(
+          `Le fichier PDF Drive ${driveFileId} dépasse le plafond autorisé de 25 Mo (${buffer.byteLength} o).`,
+        );
+      }
+      bytes = new Uint8Array(buffer);
+    }
+
+    if (bytes.byteLength === 0) {
       throw new DriveDownloadError(`Le fichier PDF Drive ${driveFileId} est vide.`);
     }
-    return new Uint8Array(buffer);
+    return bytes;
   }
 
   async function ensureArchivesFolderId(
@@ -722,7 +798,10 @@ export function createGoogleDriveClient(
     return parsedCreate.data.id;
   }
 
-  async function archivePdfFile(input: ArchivePdfFileInput): Promise<ArchivePdfFileResult> {
+  async function archivePdfFile(
+    input: ArchivePdfFileInput,
+    allowCacheRetry = true,
+  ): Promise<ArchivePdfFileResult> {
     const scope = assertAllowedDriveFolderId(input.driveFolderId);
     const driveFileId = parseDriveFileId(input.driveFileId);
     const token = await resolveToken();
@@ -754,6 +833,11 @@ export function createGoogleDriveClient(
       throw new DriveDownloadError(
         `Erreur réseau Google Drive lors du contrôle d'homonyme dans Archives : ${message}`,
       );
+    }
+
+    if (homonymResponse.status === 404 && allowCacheRetry) {
+      archivesFolderIdCache.delete(scope.folderId);
+      return archivePdfFile(input, false);
     }
 
     if (!homonymResponse.ok) {
@@ -814,6 +898,11 @@ export function createGoogleDriveClient(
       throw new DriveDownloadError(
         `Erreur réseau Google Drive lors du déplacement de ${input.fileName} vers Archives : ${message}`,
       );
+    }
+
+    if (patchResponse.status === 404 && allowCacheRetry) {
+      archivesFolderIdCache.delete(scope.folderId);
+      return archivePdfFile(input, false);
     }
 
     if (!patchResponse.ok) {
@@ -1046,32 +1135,39 @@ export async function extractPdfPagesWithPdfjs(
         DEFAULT_PDF_PARSE_TIMEOUT_MS,
         `Délai dépassé sur la page ${pageNumber} du PDF`,
       );
-      const content = await withTimeout(
-        page.getTextContent(),
-        DEFAULT_PDF_PARSE_TIMEOUT_MS,
-        `Délai dépassé lors de l’extraction texte page ${pageNumber}`,
-      );
-      const parts: string[] = [];
+      try {
+        const content = await withTimeout(
+          page.getTextContent(),
+          DEFAULT_PDF_PARSE_TIMEOUT_MS,
+          `Délai dépassé lors de l’extraction texte page ${pageNumber}`,
+        );
+        const parts: string[] = [];
 
-      for (const item of content.items) {
-        if (!isTextItemWithStr(item)) {
-          continue;
+        for (const item of content.items) {
+          if (!isTextItemWithStr(item)) {
+            continue;
+          }
+          parts.push(item.str);
+          if (item.hasEOL === true) {
+            parts.push('\n');
+          } else if (item.str.length > 0 && !item.str.endsWith(' ')) {
+            parts.push(' ');
+          }
         }
-        parts.push(item.str);
-        if (item.hasEOL === true) {
-          parts.push('\n');
-        } else if (item.str.length > 0 && !item.str.endsWith(' ')) {
-          parts.push(' ');
+
+        const rawText = parts
+          .join('')
+          .replace(/[ \t]+\n/gu, '\n')
+          .replace(/\n{3,}/gu, '\n\n')
+          .trim();
+
+        pages.push({ pageNumber, rawText });
+      } finally {
+        const cleanupFn = (page as { cleanup?: () => void }).cleanup;
+        if (typeof cleanupFn === 'function') {
+          cleanupFn.call(page);
         }
       }
-
-      const rawText = parts
-        .join('')
-        .replace(/[ \t]+\n/gu, '\n')
-        .replace(/\n{3,}/gu, '\n\n')
-        .trim();
-
-      pages.push({ pageNumber, rawText });
     }
 
     return pages;
@@ -1124,20 +1220,26 @@ try {
   const pages = [];
   for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
     const page = await doc.getPage(pageNumber);
-    const content = await page.getTextContent();
-    const parts = [];
-    for (const item of content.items) {
-      if (typeof item === 'object' && item !== null && 'str' in item && typeof item.str === 'string') {
-        parts.push(item.str);
-        if (item.hasEOL === true) {
-          parts.push('\\n');
-        } else if (item.str.length > 0 && !item.str.endsWith(' ')) {
-          parts.push(' ');
+    try {
+      const content = await page.getTextContent();
+      const parts = [];
+      for (const item of content.items) {
+        if (typeof item === 'object' && item !== null && 'str' in item && typeof item.str === 'string') {
+          parts.push(item.str);
+          if (item.hasEOL === true) {
+            parts.push('\\n');
+          } else if (item.str.length > 0 && !item.str.endsWith(' ')) {
+            parts.push(' ');
+          }
         }
       }
+      const rawText = parts.join('').replace(/[ \\t]+\\n/gu, '\\n').replace(/\\n{3,}/gu, '\\n\\n').trim();
+      pages.push({ pageNumber, rawText });
+    } finally {
+      if (typeof page.cleanup === 'function') {
+        page.cleanup();
+      }
     }
-    const rawText = parts.join('').replace(/[ \\t]+\\n/gu, '\\n').replace(/\\n{3,}/gu, '\\n\\n').trim();
-    pages.push({ pageNumber, rawText });
   }
   process.stdout.write('${PDFJS_JSON_START_MARKER}\\n' + JSON.stringify(pages) + '\\n${PDFJS_JSON_END_MARKER}');
 } finally {
@@ -1305,6 +1407,19 @@ export interface CleanedPdfPages {
   readonly removedLineCount: number;
 }
 
+const INLINE_IBAN_REDACT_PATTERN = /\b[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{2,4}){3,7}\b/giu;
+const INLINE_BIC_REDACT_PATTERN = /\b(?:BIC|SWIFT)\s*[:#-]?\s*[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?\b/giu;
+const INLINE_CARD_PAN_REDACT_PATTERN = /\b\d(?:[ -]?\d){12,18}\b/gu;
+const INLINE_LONG_DIGITS_REDACT_PATTERN = /\b\d{8,}\b/gu;
+
+export function redactBankingPiiLine(line: string): string {
+  return line
+    .replace(INLINE_BIC_REDACT_PATTERN, '[BIC]')
+    .replace(INLINE_IBAN_REDACT_PATTERN, '[IBAN]')
+    .replace(INLINE_CARD_PAN_REDACT_PATTERN, '[CARTE]')
+    .replace(INLINE_LONG_DIGITS_REDACT_PATTERN, '[REF]');
+}
+
 /**
  * Strips repetitive legal headers/footers, GDPR/RGPD notices, repeated IBAN/RIB footers,
  * and pagination lines from extracted PDF pages while keeping operations and balances intact.
@@ -1368,7 +1483,7 @@ export function stripBankingBoilerplate(
         continue;
       }
 
-      keptLines.push(line);
+      keptLines.push(redactBankingPiiLine(line));
     }
 
     cleanedPages.push({

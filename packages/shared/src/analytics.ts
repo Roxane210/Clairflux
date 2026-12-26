@@ -3,6 +3,7 @@ import {
   BudgetMonthSchema,
   BudgetScopeSchema,
   addMonthsToBudgetMonth,
+  scaleAmountByMicroRate,
   type BudgetAccountScopeInput,
   type BudgetCategoryInput,
   type BudgetMonth,
@@ -1382,10 +1383,10 @@ export function reconcileAndDetectRecurringSeries(
             )
           : 0;
 
-      matchedSeries.previous_amount_cents = prevAmt;
-      matchedSeries.expected_amount_cents = tx.amount_cents;
-      matchedSeries.price_change_pct_bp = priceChangePctBp;
       if (tx.booking_date >= matchedSeries.last_seen_date) {
+        matchedSeries.previous_amount_cents = prevAmt;
+        matchedSeries.expected_amount_cents = tx.amount_cents;
+        matchedSeries.price_change_pct_bp = priceChangePctBp;
         matchedSeries.last_seen_date = tx.booking_date;
       }
       matchedSeries.next_expected_date = advanceRecurringDate(
@@ -1539,7 +1540,7 @@ function toDisplayAmountCents(
   if (displayCurrency === 'USD' || seriesCurrency === 'EUR') {
     return amountCents;
   }
-  return Math.round((amountCents * usdToEurMicro) / 1_000_000);
+  return scaleAmountByMicroRate(amountCents, usdToEurMicro);
 }
 
 function enumerateScheduledDatesInMonth(
@@ -1720,7 +1721,7 @@ export function computeRecurringCalendarForMonth(
       const expectedEur =
         s.currency === 'EUR'
           ? s.expected_amount_cents
-          : Math.round((s.expected_amount_cents * usdToEurMicro) / 1_000_000);
+          : scaleAmountByMicroRate(s.expected_amount_cents, usdToEurMicro);
       occurrences.push({
         date: occDate,
         status: 'upcoming',
@@ -1839,13 +1840,13 @@ export function computeForecast(input: ComputeForecastInput): ForecastResponse {
     } else if (signedCents < 0) {
       totalExpenseLookback += Math.abs(signedCents);
     } else if (isExpenseRefund) {
-      totalExpenseLookback = Math.max(0, totalExpenseLookback - signedCents);
+      totalExpenseLookback -= signedCents;
     }
   }
 
   const divisor = Math.max(1, activeMonthsSeen.size);
   const baselineMonthlyIncomeCents = Math.round(totalIncomeLookback / divisor);
-  const avgMonthlyTotalExpenses = Math.round(totalExpenseLookback / divisor);
+  const avgMonthlyTotalExpenses = Math.round(Math.max(0, totalExpenseLookback) / divisor);
 
   const accountById = new Map<string, BudgetAccountScopeInput>();
   for (const acc of input.accounts ?? []) {

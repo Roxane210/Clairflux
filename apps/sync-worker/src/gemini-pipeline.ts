@@ -14,10 +14,13 @@ import {
   EUR_FX_RATE_MICRO,
   FxRateMicroSchema,
   FxSourceSchema,
+  INTERNAL_TRANSFER_SUBCATEGORY_ID,
   IsoDateSchema,
   RuleMatchModeSchema,
+  TRANSFERS_ROOT_CATEGORY_ID,
   UNCATEGORIZED_CATEGORY_ID,
   assertNever,
+  classifyRevolutAccountCanonical,
   convertToEurCents,
   isAllowedDriveFolderId,
   toCents,
@@ -38,7 +41,20 @@ import {
   type RuleMatchMode,
   type SyncRunStatus,
 } from '@clairflux/shared';
-import { and, asc, desc, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
+import {
+  matchInternalTransferPairs,
+  normalizeLabel,
+  shiftIsoDateDays,
+  type MatchedTransferPairRecord,
+  type TransferCandidateRecord,
+} from './transfer-matcher.js';
+export {
+  matchInternalTransferPairs,
+  normalizeLabel,
+  type MatchedTransferPairRecord,
+  type TransferCandidateRecord,
+};
 import { drizzle as drizzleHttp, type NeonHttpDatabase } from 'drizzle-orm/neon-http';
 import { drizzle as drizzleServerless, type NeonDatabase } from 'drizzle-orm/neon-serverless';
 import {
@@ -95,6 +111,11 @@ import {
   type EvaluateTransferPairsWorkerResult,
   type TransferPairDecisionItem,
 } from './ai-transfer-decisions.js';
+import {
+  STATEMENT_EXTRACTION_SYSTEM_INSTRUCTION,
+  buildStatementExtractionPrompt,
+  checkStatementBalanceCoherence,
+} from './extraction-prompt.js';
 import { decryptSecret } from './secret-crypto.js';
 
 // ============================================================================
@@ -111,11 +132,6 @@ export type GeminiModelName = (typeof GEMINI_FALLBACK_MODELS)[number];
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 120_000;
 const MS_PER_DAY = 86_400_000;
-const SAME_CURRENCY_TRANSFER_MAX_DAYS = 3;
-const REVOLUT_FX_TRANSFER_MAX_DAYS = 1;
-const REVOLUT_FX_MIN_TOLERANCE_CENTS = 200;
-const REVOLUT_FX_TOLERANCE_RATIO = 0.03;
-const FX_EXCHANGE_HINT_PATTERN = /\b(?:exchanged\s+to|conversion|fx|change|eur|usd)\b/u;
 const MAX_REGEX_PATTERN_LENGTH = 120;
 
 export class PipelineStepError extends Error {
@@ -199,6 +215,14 @@ export const WorkerEnvSchema = z
     INTERNAL_WORKER_TOKEN: z
       .string({ required_error: 'INTERNAL_WORKER_TOKEN est requis.' })
       .min(16, 'INTERNAL_WORKER_TOKEN doit contenir au moins 16 caractères.'),
+    APP_SECRETS_ENCRYPTION_KEY: z.preprocess(
+      emptyStringToUndefined,
+      z
+        .string()
+        .trim()
+        .min(32, 'APP_SECRETS_ENCRYPTION_KEY doit contenir au moins 32 caractères.')
+        .optional(),
+    ),
     PORT: z.preprocess(
       emptyStringToUndefined,
       z.coerce.number().int().min(1).max(65535).default(4001),
@@ -340,6 +364,7 @@ export type GeminiCallErrorCode = Extract<
 export interface GeminiGenerateRequest {
   readonly model: GeminiModelName;
   readonly prompt: string;
+  readonly systemInstruction?: string | undefined;
   readonly timeoutMs: number;
   readonly pdfInlineBase64?: string | undefined;
 }
@@ -540,6 +565,13 @@ export function createHttpGeminiClient(options: {
             'x-goog-api-key': apiKey,
           },
           body: JSON.stringify({
+            ...(request.systemInstruction !== undefined
+              ? {
+                  systemInstruction: {
+                    parts: [{ text: request.systemInstruction }],
+                  },
+                }
+              : {}),
             contents: [{ role: 'user', parts: requestParts }],
             generationConfig: {
               temperature: 0,
@@ -634,45 +666,6 @@ export function createHttpGeminiClient(options: {
   };
 }
 
-export function buildStatementExtractionPrompt(input: {
-  readonly bank: Bank;
-  readonly fileName: string;
-  readonly inferredAccountType: AccountType;
-  readonly inferredCurrency: Currency;
-  readonly batch: PdfTextBatch;
-}): string {
-  const revolutRuleLines =
-    input.bank === 'revolut'
-      ? [
-          '- RÈGLE REVOLUT (identifiants stables) : utilise STRICTEMENT comme `external_ref_masked` :',
-          '  • `REVOLUT-COURANT-EUR` pour le compte courant principal en EUR (ne pas inventer `EUR`, `REV-EUR` ou un numéro aléatoire) ;',
-          '  • `REVOLUT-COURANT-USD` pour le compte courant / devise USD ;',
-          '  • `REVOLUT-POCKETS-EUR` (ou `REVOLUT-POCKETS-USD`) pour les Pockets / Coffres ;',
-          '  • `REVOLUT-INVEST-USD` (ou `REVOLUT-INVEST-EUR`) pour les comptes Investissement / Trading.',
-        ]
-      : [];
-
-  return [
-    'Tu es un extracteur comptable strict pour ClairFlux.',
-    `Banque: ${input.bank}`,
-    `Fichier: ${input.fileName}`,
-    `Type de compte pressenti: ${input.inferredAccountType}`,
-    `Devise pressentie: ${input.inferredCurrency}`,
-    `Lot ${input.batch.batchIndex + 1}/${input.batch.totalBatches} (pages ${input.batch.pageStart}-${input.batch.pageEnd})`,
-    'Retourne UNIQUEMENT un objet JSON unique (jamais un tableau racine) respectant :',
-    '- statement_period_start, statement_period_end (YYYY-MM-DD)',
-    '- accounts: [{ detected_name, external_ref_masked (chaîne non nulle, ex. "****4709" avec exactement 4 astérisques ou identifiant court si absent), account_type (strictement parmi: courant | epargne | carte_differee | multi_devises | coffre | autre), currency (strictement EUR | USD), opening_balance_cents (entier|null), closing_balance_cents (entier) }]',
-    '- transactions: [{ account_ref_masked (doit correspondre exactement à accounts[].external_ref_masked), currency (strictement EUR | USD), booking_date (YYYY-MM-DD), value_date (YYYY-MM-DD|null), raw_label, clean_label, amount_cents (entier signe non nul, jamais de float), statement_fx_rate_micro (taux USD -> EUR multiplié par 1_000_000, ex. 1 USD = 0.92 EUR => 920000, entier positif|null) }]',
-    'RÈGLES STRICTES :',
-    ...revolutRuleLines,
-    '- Extrais UNIQUEMENT les comptes et opérations en EUR ou USD (ignore toute autre devise comme GBP, CHF, etc., ainsi que crypto/actions).',
-    '- Si ce lot de pages ne contient aucune opération ni aucun compte EUR/USD (ex. pages légales, autres devises), retourne accounts: [] et transactions: [].',
-    '- INTERDICTION ABSOLUE de retourner des nombres décimaux (floats) pour les montants.',
-    '',
-    input.batch.text,
-  ].join('\n');
-}
-
 export interface BatchExtractionResult {
   readonly extraction: GeminiStatementExtraction;
   readonly modelUsed: GeminiModelName;
@@ -746,19 +739,6 @@ function normalizeMaskedAccountRef(rawRef: string): string {
   return collapsedStars.slice(0, 64);
 }
 
-const REVOLUT_POCKET_PATTERN = /\b(?:pocket|pockets|coffre|vault|poche)\b/iu;
-const REVOLUT_INVEST_PATTERN = /\b(?:invest|investissement|trading|actions|bourse|stock)\b/iu;
-const REVOLUT_JUNIOR_PATTERN =
-  /\b(?:appartenant\s+a|junior|<18|moins\s+de\s+18)\s+([a-z0-9_-]{2,32})/iu;
-
-function normalizeAsciiText(value: string): string {
-  return value
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/gu, '')
-    .replace(/\s+/gu, ' ')
-    .trim();
-}
-
 /**
  * Normalizes any Revolut statement account into a stable canonical identity so
  * consecutive PDF statements reuse the exact same account row instead of creating duplicates.
@@ -773,51 +753,17 @@ export function canonicalizeRevolutAccount(input: {
   readonly accountType: AccountType;
   readonly detectedName: string;
 } {
-  const asciiName = normalizeAsciiText(input.detectedName);
-  const asciiRef = normalizeAsciiText(input.rawRef);
-  const combined = `${asciiName} ${asciiRef}`;
-
-  if (input.accountType === 'coffre' || REVOLUT_POCKET_PATTERN.test(combined)) {
-    return {
-      externalRefMasked: `REVOLUT-POCKETS-${input.currency}`,
-      accountType: 'coffre',
-      detectedName: `Pockets Revolut ${input.currency}`,
-    };
-  }
-
-  if (REVOLUT_INVEST_PATTERN.test(combined)) {
-    return {
-      externalRefMasked: `REVOLUT-INVEST-${input.currency}`,
-      accountType: 'autre',
-      detectedName: `Investissement Revolut ${input.currency}`,
-    };
-  }
-
-  const juniorMatch = REVOLUT_JUNIOR_PATTERN.exec(asciiName);
-  const holderCandidate =
-    juniorMatch?.[1] ??
-    (/\bcassiopee\b/iu.test(combined) ? 'Cassiopee' : null);
-
-  if (holderCandidate !== null) {
-    const slug = holderCandidate
-      .toUpperCase()
-      .replace(/[^A-Z0-9]+/gu, '')
-      .slice(0, 20);
-    if (slug.length > 0) {
-      const displayHolder =
-        holderCandidate.charAt(0).toUpperCase() + holderCandidate.slice(1).toLowerCase();
-      return {
-        externalRefMasked: `REVOLUT-JUNIOR-${slug}-${input.currency}`,
-        accountType: 'courant',
-        detectedName: `Compte ${displayHolder} Revolut ${input.currency}`,
-      };
-    }
-  }
-
+  const canonical = classifyRevolutAccountCanonical({
+    nickname: input.detectedName,
+    detectedName: input.detectedName,
+    accountType: input.accountType,
+    externalRefMasked: input.rawRef,
+    currency: input.currency,
+  });
   return {
-    externalRefMasked: `REVOLUT-COURANT-${input.currency}`,
-    accountType: 'courant',
-    detectedName: `Compte Courant Revolut ${input.currency}`,
+    externalRefMasked: canonical.canonicalRef,
+    accountType: canonical.canonicalAccountType,
+    detectedName: canonical.canonicalNickname,
   };
 }
 
@@ -1004,6 +950,7 @@ export async function extractBatchWithFallback(input: {
     const response = await input.client.generateStructuredStatement({
       model,
       prompt,
+      systemInstruction: STATEMENT_EXTRACTION_SYSTEM_INSTRUCTION,
       timeoutMs,
       ...(input.pdfInlineBase64 !== undefined
         ? { pdfInlineBase64: input.pdfInlineBase64 }
@@ -1638,15 +1585,6 @@ export function createFxRateService(options: {
 // Pure Dedup Hash, Categorization Rules & Internal Transfer / FX Matching
 // ============================================================================
 
-export function normalizeLabel(rawLabel: string): string {
-  return rawLabel
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/gu, '')
-    .replace(/\s+/gu, ' ')
-    .trim();
-}
-
 export function computeDedupHash(input: {
   readonly accountId: string;
   readonly currency: Currency;
@@ -1753,180 +1691,6 @@ export function evaluateCategorizationRules(input: {
     matchedRuleId: null,
     isInternalTransfer: false,
   };
-}
-
-export interface TransferCandidateRecord {
-  readonly id: string;
-  readonly accountId: string;
-  readonly bank: Bank;
-  readonly currency: Currency;
-  readonly bookingDate: string;
-  readonly amountCents: number;
-  readonly amountEurCents: number;
-  readonly rawLabel: string;
-  readonly cleanLabel?: string | null | undefined;
-  readonly transferGroupId: string | null;
-  readonly isManualTransferOverride: boolean;
-  readonly deletedAt: Date | null;
-}
-
-export interface MatchedTransferPairRecord {
-  readonly debitTxId: string;
-  readonly creditTxId: string;
-  readonly kind: 'same_currency' | 'revolut_fx_exchange';
-  readonly dateDeltaDays: number;
-  readonly eurDeltaCents: number;
-}
-
-function calendarDaysApart(dateA: string, dateB: string): number {
-  const msA = Date.parse(`${CalendarIsoDateSchema.parse(dateA)}T00:00:00.000Z`);
-  const msB = Date.parse(`${CalendarIsoDateSchema.parse(dateB)}T00:00:00.000Z`);
-  return Math.round(Math.abs(msA - msB) / MS_PER_DAY);
-}
-
-function isTransferEligible(tx: TransferCandidateRecord): boolean {
-  return (
-    tx.deletedAt === null &&
-    tx.transferGroupId === null &&
-    tx.isManualTransferOverride === false
-  );
-}
-
-function hasFxLexicalHint(tx: TransferCandidateRecord): boolean {
-  if (FX_EXCHANGE_HINT_PATTERN.test(normalizeLabel(tx.rawLabel))) {
-    return true;
-  }
-  if (tx.cleanLabel !== undefined && tx.cleanLabel !== null) {
-    return FX_EXCHANGE_HINT_PATTERN.test(normalizeLabel(tx.cleanLabel));
-  }
-  return false;
-}
-
-export function matchInternalTransferPairs(
-  candidates: readonly TransferCandidateRecord[],
-): readonly MatchedTransferPairRecord[] {
-  interface ScoredPair {
-    readonly i: number;
-    readonly j: number;
-    readonly debitTxId: string;
-    readonly creditTxId: string;
-    readonly kind: 'same_currency' | 'revolut_fx_exchange';
-    readonly dateDeltaDays: number;
-    readonly eurDeltaCents: number;
-  }
-
-  const scored: ScoredPair[] = [];
-
-  for (let i = 0; i < candidates.length; i += 1) {
-    const a = candidates[i];
-    if (a === undefined || !isTransferEligible(a)) {
-      continue;
-    }
-
-    for (let j = i + 1; j < candidates.length; j += 1) {
-      const b = candidates[j];
-      if (b === undefined || !isTransferEligible(b)) {
-        continue;
-      }
-
-      if (a.accountId === b.accountId) {
-        continue;
-      }
-
-      const oppositeSigns =
-        (a.amountCents < 0 && b.amountCents > 0) ||
-        (a.amountCents > 0 && b.amountCents < 0);
-      if (!oppositeSigns) {
-        continue;
-      }
-
-      const dateDeltaDays = calendarDaysApart(a.bookingDate, b.bookingDate);
-      const debit = a.amountCents < 0 ? a : b;
-      const credit = a.amountCents > 0 ? a : b;
-
-      if (a.currency === b.currency) {
-        if (
-          a.amountCents === -b.amountCents &&
-          dateDeltaDays <= SAME_CURRENCY_TRANSFER_MAX_DAYS
-        ) {
-          scored.push({
-            i,
-            j,
-            debitTxId: debit.id,
-            creditTxId: credit.id,
-            kind: 'same_currency',
-            dateDeltaDays,
-            eurDeltaCents: Math.abs(a.amountEurCents + b.amountEurCents),
-          });
-        }
-        continue;
-      }
-
-      // Case B: Revolut EUR <-> USD internal exchange
-      if (a.bank !== 'revolut' || b.bank !== 'revolut') {
-        continue;
-      }
-      if (dateDeltaDays > REVOLUT_FX_TRANSFER_MAX_DAYS) {
-        continue;
-      }
-      if (!hasFxLexicalHint(a) && !hasFxLexicalHint(b)) {
-        continue;
-      }
-
-      const maxAbsEur = Math.max(
-        Math.abs(a.amountEurCents),
-        Math.abs(b.amountEurCents),
-      );
-      const tolerance = Math.max(
-        REVOLUT_FX_MIN_TOLERANCE_CENTS,
-        Math.round(REVOLUT_FX_TOLERANCE_RATIO * maxAbsEur),
-      );
-      const eurDeltaCents = Math.abs(a.amountEurCents + b.amountEurCents);
-      if (eurDeltaCents <= tolerance) {
-        scored.push({
-          i,
-          j,
-          debitTxId: debit.id,
-          creditTxId: credit.id,
-          kind: 'revolut_fx_exchange',
-          dateDeltaDays,
-          eurDeltaCents,
-        });
-      }
-    }
-  }
-
-  scored.sort((left, right) => {
-    if (left.dateDeltaDays !== right.dateDeltaDays) {
-      return left.dateDeltaDays - right.dateDeltaDays;
-    }
-    if (left.eurDeltaCents !== right.eurDeltaCents) {
-      return left.eurDeltaCents - right.eurDeltaCents;
-    }
-    if (left.i !== right.i) {
-      return left.i - right.i;
-    }
-    return left.j - right.j;
-  });
-
-  const used = new Set<number>();
-  const matched: MatchedTransferPairRecord[] = [];
-  for (const pair of scored) {
-    if (used.has(pair.i) || used.has(pair.j)) {
-      continue;
-    }
-    used.add(pair.i);
-    used.add(pair.j);
-    matched.push({
-      debitTxId: pair.debitTxId,
-      creditTxId: pair.creditTxId,
-      kind: pair.kind,
-      dateDeltaDays: pair.dateDeltaDays,
-      eurDeltaCents: pair.eurDeltaCents,
-    });
-  }
-
-  return matched;
 }
 
 // ============================================================================
@@ -2483,11 +2247,20 @@ export class NeonCheckpointStore implements CheckpointStore {
     const validatedUrl = NeonDatabaseUrlSchema.parse(databaseUrl);
     const sqlClient = neon(validatedUrl);
     this.httpDb = drizzleHttp(sqlClient, { schema: workerSchema });
-    this.pool = new Pool({ connectionString: validatedUrl });
+    this.pool = new Pool({
+      connectionString: validatedUrl,
+      max: 5,
+      idleTimeoutMillis: 20_000,
+      connectionTimeoutMillis: 10_000,
+    });
     this.pool.on('error', (err: unknown) => {
       console.error('[sync-worker] Erreur Neon Pool (non bloquante):', err);
     });
     this.poolDb = drizzleServerless(this.pool, { schema: workerSchema });
+  }
+
+  public getHttpDb(): NeonHttpDatabase<typeof workerSchema> {
+    return this.httpDb;
   }
 
   public async close(): Promise<void> {
@@ -2519,11 +2292,53 @@ export class NeonCheckpointStore implements CheckpointStore {
         key varchar(64) PRIMARY KEY,
         encrypted_value text NOT NULL,
         masked_hint varchar(32) NOT NULL,
-        updated_at timestamptz NOT NULL DEFAULT now()
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT chk_app_secrets_key_non_empty CHECK (char_length(trim(key)) > 0),
+        CONSTRAINT chk_app_secrets_value_non_empty CHECK (char_length(trim(encrypted_value)) > 0)
+      );`,
+      `ALTER TYPE checkpoint_status_enum ADD VALUE IF NOT EXISTS 'awaiting_account_approval';`,
+      `CREATE TABLE IF NOT EXISTS account_aliases (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        bank bank_enum NOT NULL,
+        external_ref_masked varchar(64) NOT NULL,
+        currency currency_enum NOT NULL,
+        target_account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        detected_name_sample varchar(120),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT uq_account_aliases_identity UNIQUE (bank, external_ref_masked, currency),
+        CONSTRAINT chk_account_aliases_ref_non_empty CHECK (char_length(trim(external_ref_masked)) > 0)
+      );`,
+      `CREATE TABLE IF NOT EXISTS pending_account_approvals (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        bank bank_enum NOT NULL,
+        external_ref_masked varchar(64) NOT NULL,
+        currency currency_enum NOT NULL,
+        detected_name varchar(120) NOT NULL,
+        account_type account_type_enum NOT NULL,
+        closing_balance_cents bigint NOT NULL DEFAULT 0,
+        statement_period_start date,
+        statement_period_end date,
+        drive_file_record_id uuid NOT NULL REFERENCES drive_files(id) ON DELETE CASCADE,
+        checkpoint_id uuid NOT NULL REFERENCES pdf_ingestion_checkpoints(id) ON DELETE CASCADE,
+        transaction_count integer NOT NULL DEFAULT 0,
+        sample_transactions_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+        status varchar(24) NOT NULL DEFAULT 'pending',
+        resolved_account_id uuid REFERENCES accounts(id) ON DELETE SET NULL,
+        revision bigint NOT NULL DEFAULT nextval('sync_revision_seq'),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        resolved_at timestamptz,
+        CONSTRAINT uq_pending_approval_checkpoint_acct UNIQUE (checkpoint_id, bank, external_ref_masked, currency),
+        CONSTRAINT chk_pending_approval_status CHECK (status IN ('pending', 'approved_new', 'merged_existing', 'rejected')),
+        CONSTRAINT chk_pending_approval_tx_count CHECK (transaction_count >= 0)
       );`,
     ];
+    const enumStmt = statements.find((s) => s.startsWith('ALTER TYPE'));
+    if (enumStmt !== undefined) {
+      await this.poolDb.execute(sql.raw(enumStmt));
+    }
     await this.poolDb.transaction(async (tx) => {
       for (const stmt of statements) {
+        if (stmt.startsWith('ALTER TYPE')) continue;
         await tx.execute(sql.raw(stmt));
       }
     });
@@ -3366,6 +3181,7 @@ export class NeonCheckpointStore implements CheckpointStore {
       const occurrenceCounters = new Map<string, number>();
       let insertedTxCount = 0;
       let dedupSkippedTxCount = 0;
+      const insertRows: Array<typeof transactionsTable.$inferInsert> = [];
 
       for (let i = 0; i < input.statement.transactions.length; i += 1) {
         const entry = input.statement.transactions[i];
@@ -3412,98 +3228,131 @@ export class NeonCheckpointStore implements CheckpointStore {
           cleanLabel: entry.clean_label,
         });
 
-        const inserted = await tx
-          .insert(transactionsTable)
-          .values({
-            accountId: resolvedAccount.id,
-            sourceDriveFileId: input.driveFileRecordId,
-            bookingDate: entry.booking_date,
-            valueDate: entry.value_date ?? null,
-            rawLabel: entry.raw_label,
-            cleanLabel: entry.clean_label,
-            amountCents: entry.amount_cents,
-            currency: entry.currency,
-            fxRateMicro: fx.fxRateMicro,
-            amountEurCents: fx.amountEurCents,
-            category: ruleMatch.category,
-            categoryId: ruleMatch.targetCategoryId,
-            subcategoryId: ruleMatch.targetSubcategoryId,
-            categorySource: ruleMatch.matchedRuleId !== null ? 'rule' : 'uncategorized',
-            matchedRuleId: ruleMatch.matchedRuleId,
-            isManualCategory: false,
-            isInternalTransfer: ruleMatch.isInternalTransfer,
-            isManualTransferOverride: false,
-            transferGroupId: null,
-            statementOccurrenceIndex: occurrenceIndex,
-            dedupHash,
-          })
-          .onConflictDoNothing({ target: transactionsTable.dedupHash })
-          .returning({ id: transactionsTable.id });
-
-        if (inserted.length > 0) {
-          insertedTxCount += 1;
-        } else {
-          dedupSkippedTxCount += 1;
-        }
+        insertRows.push({
+          accountId: resolvedAccount.id,
+          sourceDriveFileId: input.driveFileRecordId,
+          bookingDate: entry.booking_date,
+          valueDate: entry.value_date ?? null,
+          rawLabel: entry.raw_label,
+          cleanLabel: entry.clean_label,
+          amountCents: entry.amount_cents,
+          currency: entry.currency,
+          fxRateMicro: fx.fxRateMicro,
+          amountEurCents: fx.amountEurCents,
+          category: ruleMatch.category,
+          categoryId: ruleMatch.targetCategoryId,
+          subcategoryId: ruleMatch.targetSubcategoryId,
+          categorySource: ruleMatch.matchedRuleId !== null ? 'rule' : 'uncategorized',
+          matchedRuleId: ruleMatch.matchedRuleId,
+          isManualCategory: false,
+          isInternalTransfer: ruleMatch.isInternalTransfer,
+          isManualTransferOverride: false,
+          transferGroupId: null,
+          statementOccurrenceIndex: occurrenceIndex,
+          dedupHash,
+        });
       }
 
-      // Reconcile internal transfers & Revolut EUR <-> USD currency exchanges
-      const candidateRows = await tx
-        .select({
-          id: transactionsTable.id,
-          accountId: transactionsTable.accountId,
-          bank: accountsTable.bank,
-          currency: transactionsTable.currency,
-          bookingDate: transactionsTable.bookingDate,
-          amountCents: transactionsTable.amountCents,
-          amountEurCents: transactionsTable.amountEurCents,
-          rawLabel: transactionsTable.rawLabel,
-          cleanLabel: transactionsTable.cleanLabel,
-          transferGroupId: transactionsTable.transferGroupId,
-          isManualTransferOverride: transactionsTable.isManualTransferOverride,
-          deletedAt: transactionsTable.deletedAt,
-        })
-        .from(transactionsTable)
-        .innerJoin(accountsTable, eq(transactionsTable.accountId, accountsTable.id))
-        .where(
-          and(
-            isNull(transactionsTable.deletedAt),
-            isNull(transactionsTable.transferGroupId),
-            eq(transactionsTable.isManualTransferOverride, false),
-          ),
+      const INSERT_CHUNK_SIZE = 400;
+      for (let offset = 0; offset < insertRows.length; offset += INSERT_CHUNK_SIZE) {
+        const chunk = insertRows.slice(offset, offset + INSERT_CHUNK_SIZE);
+        const inserted = await tx
+          .insert(transactionsTable)
+          .values(chunk)
+          .onConflictDoNothing({ target: transactionsTable.dedupHash })
+          .returning({ id: transactionsTable.id });
+        insertedTxCount += inserted.length;
+        dedupSkippedTxCount += chunk.length - inserted.length;
+      }
+
+      // Reconcile internal transfers & Revolut EUR <-> USD currency exchanges within ±3d window
+      let pairs: readonly MatchedTransferPairRecord[] = [];
+      if (insertRows.length > 0) {
+        let minDate = insertRows[0]!.bookingDate;
+        let maxDate = insertRows[0]!.bookingDate;
+        for (const row of insertRows) {
+          if (row.bookingDate < minDate) minDate = row.bookingDate;
+          if (row.bookingDate > maxDate) maxDate = row.bookingDate;
+        }
+        const transferWindowStart = shiftIsoDateDays(minDate, -3);
+        const transferWindowEnd = shiftIsoDateDays(maxDate, 3);
+
+        const candidateRows = await tx
+          .select({
+            id: transactionsTable.id,
+            accountId: transactionsTable.accountId,
+            bank: accountsTable.bank,
+            currency: transactionsTable.currency,
+            bookingDate: transactionsTable.bookingDate,
+            amountCents: transactionsTable.amountCents,
+            amountEurCents: transactionsTable.amountEurCents,
+            rawLabel: transactionsTable.rawLabel,
+            cleanLabel: transactionsTable.cleanLabel,
+            transferGroupId: transactionsTable.transferGroupId,
+            isManualTransferOverride: transactionsTable.isManualTransferOverride,
+            deletedAt: transactionsTable.deletedAt,
+          })
+          .from(transactionsTable)
+          .innerJoin(accountsTable, eq(transactionsTable.accountId, accountsTable.id))
+          .where(
+            and(
+              isNull(transactionsTable.deletedAt),
+              isNull(transactionsTable.transferGroupId),
+              eq(transactionsTable.isManualTransferOverride, false),
+              gte(transactionsTable.bookingDate, transferWindowStart),
+              lte(transactionsTable.bookingDate, transferWindowEnd),
+            ),
+          );
+
+        pairs = matchInternalTransferPairs(
+          candidateRows.map((row) => ({
+            id: row.id,
+            accountId: row.accountId,
+            bank: row.bank,
+            currency: row.currency,
+            bookingDate: row.bookingDate,
+            amountCents: row.amountCents,
+            amountEurCents: row.amountEurCents,
+            rawLabel: row.rawLabel,
+            cleanLabel: row.cleanLabel,
+            transferGroupId: row.transferGroupId,
+            isManualTransferOverride: row.isManualTransferOverride,
+            deletedAt: row.deletedAt,
+          })),
         );
+      }
 
-      const pairs = matchInternalTransferPairs(
-        candidateRows.map((row) => ({
-          id: row.id,
-          accountId: row.accountId,
-          bank: BankSchema.parse(row.bank),
-          currency: CurrencySchema.parse(row.currency),
-          bookingDate: row.bookingDate,
-          amountCents: row.amountCents,
-          amountEurCents: row.amountEurCents,
-          rawLabel: row.rawLabel,
-          cleanLabel: row.cleanLabel,
-          transferGroupId: row.transferGroupId,
-          isManualTransferOverride: row.isManualTransferOverride,
-          deletedAt: row.deletedAt,
-        })),
-      );
-
-      for (const pair of pairs) {
-        const groupId = randomUUID();
-        for (const txId of [pair.debitTxId, pair.creditTxId]) {
-          await tx
-            .update(transactionsTable)
-            .set({
-              transferGroupId: groupId,
-              isInternalTransfer: true,
-              category: sql`CASE WHEN ${transactionsTable.isManualCategory} THEN ${transactionsTable.category} ELSE 'Transfert interne' END`,
-              matchedRuleId: sql`CASE WHEN ${transactionsTable.isManualCategory} THEN ${transactionsTable.matchedRuleId} ELSE NULL END`,
-              revision: sql`nextval('sync_revision_seq')`,
-              updatedAt: now,
-            })
-            .where(eq(transactionsTable.id, txId));
+      if (pairs.length > 0) {
+        const pairUpdates: Array<{ readonly txId: string; readonly groupId: string }> = [];
+        for (const pair of pairs) {
+          const groupId = randomUUID();
+          pairUpdates.push(
+            { txId: pair.debitTxId, groupId },
+            { txId: pair.creditTxId, groupId },
+          );
+        }
+        const PAIR_CHUNK_SIZE = 200;
+        for (let offset = 0; offset < pairUpdates.length; offset += PAIR_CHUNK_SIZE) {
+          const chunk = pairUpdates.slice(offset, offset + PAIR_CHUNK_SIZE);
+          const valueRows = sql.join(
+            chunk.map((item) => sql`(${item.txId}::uuid, ${item.groupId}::uuid)`),
+            sql`, `,
+          );
+          await tx.execute(sql`
+            UPDATE transactions AS t
+            SET
+              transfer_group_id = v.group_id,
+              is_internal_transfer = true,
+              category = CASE WHEN t.is_manual_category THEN t.category ELSE 'Transfert interne' END,
+              category_id = CASE WHEN t.is_manual_category THEN t.category_id ELSE ${TRANSFERS_ROOT_CATEGORY_ID}::uuid END,
+              subcategory_id = CASE WHEN t.is_manual_category THEN t.subcategory_id ELSE ${INTERNAL_TRANSFER_SUBCATEGORY_ID}::uuid END,
+              category_source = CASE WHEN t.is_manual_category THEN t.category_source ELSE 'rule'::category_source_enum END,
+              matched_rule_id = CASE WHEN t.is_manual_category THEN t.matched_rule_id ELSE NULL END,
+              revision = nextval('sync_revision_seq'),
+              updated_at = ${now}
+            FROM (VALUES ${valueRows}) AS v(tx_id, group_id)
+            WHERE t.id = v.tx_id
+          `);
         }
       }
 
@@ -3576,16 +3425,22 @@ export interface IngestionPipelineDependencies {
   readonly fxRateService: FxRateService;
   readonly extractPdfPages?: PdfTextExtractor | undefined;
   readonly geminiTimeoutMs?: number | undefined;
+  readonly allowRawPdfOcr?: boolean | undefined;
 }
 
 async function resolveTransactionsFx(
   statement: GeminiStatementExtraction,
   fxRateService: FxRateService,
+  rejectedAccountKeys?: readonly string[],
 ): Promise<ReadonlyMap<number, ResolvedTransactionFx>> {
+  const rejectedSet = new Set(rejectedAccountKeys ?? []);
   const result = new Map<number, ResolvedTransactionFx>();
   for (let i = 0; i < statement.transactions.length; i += 1) {
     const tx = statement.transactions[i];
     if (tx === undefined) {
+      continue;
+    }
+    if (rejectedSet.has(`${tx.account_ref_masked}|${tx.currency}`)) {
       continue;
     }
     if (tx.currency === 'EUR') {
@@ -3847,7 +3702,13 @@ export async function runIngestionPipeline(
             );
           } catch (pdfErr) {
             const pdfMsg = pdfErr instanceof Error ? pdfErr.message : String(pdfErr);
-            if (pdfBytes.byteLength > MAX_INLINE_GEMINI_PDF_BYTES) {
+            const allowRawPdfOcr = deps.allowRawPdfOcr === true;
+            if (!allowRawPdfOcr || pdfBytes.byteLength > MAX_INLINE_GEMINI_PDF_BYTES) {
+              if (!allowRawPdfOcr) {
+                console.warn(
+                  `[sync-worker] Extraction pdfjs indisponible (${file.fileName}: ${pdfMsg}) — bascule OCR binaire désactivée (ALLOW_RAW_PDF_GEMINI_OCR=true requis).`,
+                );
+              }
               throw pdfErr;
             }
             console.warn(
@@ -3907,6 +3768,12 @@ export async function runIngestionPipeline(
           }
 
           statementToCommit = mergeBatchExtractions([...batchMap.values()]);
+          const coherenceWarnings = checkStatementBalanceCoherence(statementToCommit);
+          for (const warn of coherenceWarnings) {
+            console.warn(
+              `[sync-worker] Écart de cohérence comptable détecté sur ${file.fileName} (${warn.externalRefMasked} ${warn.currency}) : ouverture=${warn.openingBalanceCents} + ops=${warn.transactionsSumCents} != clôture=${warn.closingBalanceCents} (delta=${warn.deltaCents} cts).`,
+            );
+          }
           const payloadHash = computeStatementPayloadHash(statementToCommit);
 
           await deps.checkpointStore.markFileParsed({
@@ -3963,6 +3830,7 @@ export async function runIngestionPipeline(
         const fxByTxIndex = await resolveTransactionsFx(
           statementToCommit,
           deps.fxRateService,
+          rejectedAccountKeys,
         );
 
         commitOutcome = await deps.checkpointStore.commitParsedStatement({
@@ -4143,11 +4011,14 @@ export interface DynamicGeminiApiKeyProvider {
 export function createDynamicGeminiApiKeyProvider(options: {
   readonly databaseUrl: string;
   readonly internalWorkerToken: string;
+  readonly encryptionKey?: string | undefined;
   readonly fallbackEnvKey: string;
+  readonly httpDb?: NeonHttpDatabase<typeof workerSchema> | undefined;
   readonly nowMs?: (() => number) | undefined;
 }): DynamicGeminiApiKeyProvider {
   const validatedUrl = NeonDatabaseUrlSchema.parse(options.databaseUrl);
-  const httpDb = drizzleHttp(neon(validatedUrl), { schema: workerSchema });
+  const httpDb = options.httpDb ?? drizzleHttp(neon(validatedUrl), { schema: workerSchema });
+  const decryptionSecret = options.encryptionKey?.trim() || options.internalWorkerToken;
   const getNowMs = options.nowMs ?? (() => Date.now());
 
   let cached: { readonly apiKey: string; readonly source: 'database' | 'env'; readonly expiresAtMs: number } | null =
@@ -4168,7 +4039,19 @@ export function createDynamicGeminiApiKeyProvider(options: {
 
       const encrypted = rows[0]?.encryptedValue;
       if (encrypted !== undefined && encrypted.trim().length > 0) {
-        const decrypted = decryptSecret(encrypted, options.internalWorkerToken).trim();
+        let decryptedRaw: string;
+        try {
+          decryptedRaw = decryptSecret(encrypted, decryptionSecret, { aad: GEMINI_APP_SECRET_KEY });
+        } catch (primaryErr) {
+          if (decryptionSecret !== options.internalWorkerToken) {
+            decryptedRaw = decryptSecret(encrypted, options.internalWorkerToken, {
+              aad: GEMINI_APP_SECRET_KEY,
+            });
+          } else {
+            throw primaryErr;
+          }
+        }
+        const decrypted = decryptedRaw.trim();
         if (decrypted.length > 0) {
           cached = {
             apiKey: decrypted,
@@ -4974,7 +4857,9 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
   const geminiKeyProvider = createDynamicGeminiApiKeyProvider({
     databaseUrl: env.DATABASE_URL,
     internalWorkerToken: env.INTERNAL_WORKER_TOKEN,
+    encryptionKey: env.APP_SECRETS_ENCRYPTION_KEY,
     fallbackEnvKey: env.GEMINI_API_KEY,
+    httpDb: store.getHttpDb(),
   });
   const geminiClient = createHttpGeminiClient({
     apiKey: () => geminiKeyProvider.getApiKey(),
@@ -5240,6 +5125,7 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
           geminiClient,
           checkpointStore: store,
           fxRateService,
+          allowRawPdfOcr: rawEnv['ALLOW_RAW_PDF_GEMINI_OCR'] === 'true',
         },
         {
           runId,
@@ -5321,7 +5207,10 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
   process.once('SIGTERM', handleSignal);
   process.once('SIGINT', handleSignal);
   process.on('uncaughtException', (err: Error) => {
-    console.error('[sync-worker] uncaughtException fatale:', err);
+    console.error('[sync-worker] uncaughtException fatale, arrêt pour redémarrage propre:', err);
+    void close().finally(() => {
+      process.exit(1);
+    });
   });
   process.on('unhandledRejection', (reason: unknown) => {
     console.error('[sync-worker] unhandledRejection détectée:', reason);

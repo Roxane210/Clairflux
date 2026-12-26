@@ -159,6 +159,10 @@ export type AiErrorCode = z.infer<typeof AiErrorCodeSchema>;
 
 const CONTROL_CHARS_TO_SPACE_PATTERN = /[\t\r\n]+/gu;
 const OTHER_CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/gu;
+const AI_IBAN_PATTERN = /\b[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{2,4}){3,7}\b/giu;
+const AI_BIC_LABELED_PATTERN = /\b(?:BIC|SWIFT)\s*[:#-]?\s*[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?\b/giu;
+const AI_CARD_PAN_PATTERN = /\b(?:\d[ -]?){13,19}\b/gu;
+const AI_LONG_DIGITS_PATTERN = /\b\d{8,}\b/gu;
 const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
   /ignore\s+(?:all\s+)?(?:previous|prior|above)(?:\s+instructions?)?/giu,
   /disregard\s+(?:all\s+)?(?:previous|prior|above)(?:\s+instructions?)?/giu,
@@ -169,14 +173,19 @@ const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Strips control characters, collapses whitespace, neutralizes prompt-injection markers
+ * Strips control characters, redacts sensitive banking identifiers (IBAN, BIC, card PANs,
+ * long numeric references), collapses whitespace, neutralizes prompt-injection markers
  * (`ignore previous`, `system:`, `assistant:`, `</`, triple backticks), and bounds length
  * to `AI_MAX_LABEL_LENGTH` before passing bank labels as passive JSON data to Gemini.
  */
 export function sanitizeBankLabelForAi(rawLabel: string): string {
   let cleaned = rawLabel
     .replace(CONTROL_CHARS_TO_SPACE_PATTERN, ' ')
-    .replace(OTHER_CONTROL_CHARS_PATTERN, '');
+    .replace(OTHER_CONTROL_CHARS_PATTERN, '')
+    .replace(AI_IBAN_PATTERN, '[IBAN]')
+    .replace(AI_BIC_LABELED_PATTERN, '[BIC]')
+    .replace(AI_CARD_PAN_PATTERN, '[CARTE]')
+    .replace(AI_LONG_DIGITS_PATTERN, '[REF]');
 
   for (const pattern of PROMPT_INJECTION_PATTERNS) {
     cleaned = cleaned.replace(pattern, ' ');

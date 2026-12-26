@@ -1026,9 +1026,13 @@ export function computeBudgetYearPlan(input: ComputeBudgetYearPlanInput): Budget
     }
 
     const lastCell = cells[11];
+    const annualCarriedCents = cells.reduce(
+      (sum, cell) => sum + cell.carried_rollover_cents,
+      0,
+    );
     const annualAvailableCents = hasActiveRolloverInYear
       ? (lastCell?.available_cents ?? annualBudgetedCents - annualSpentCents)
-      : annualBudgetedCents - annualSpentCents;
+      : annualBudgetedCents + annualCarriedCents - annualSpentCents;
 
     rows.push({
       budget_config_id: cfg.id,
@@ -1090,7 +1094,51 @@ function parseIsoCalendarDayUtcMs(dateIso: string): number {
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  return Date.UTC(year, month - 1, day);
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utc.getUTCFullYear() !== year ||
+    utc.getUTCMonth() !== month - 1 ||
+    utc.getUTCDate() !== day
+  ) {
+    throw new Error(`Date calendaire ISO invalide : ${dateIso}`);
+  }
+  return utc.getTime();
+}
+
+export function isValidIsoCalendarDate(dateIso: string): boolean {
+  try {
+    parseIsoCalendarDayUtcMs(dateIso);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const SHARED_MICRO_UNIT = 1_000_000n;
+const SHARED_HALF_MICRO_UNIT = 500_000n;
+
+/**
+ * Pure BigInt conversion of a signed integer amount in cents by a micro-unit FX rate
+ * (`1_000_000` = `1.000000`) with half-up rounding matching `Math.round` semantics.
+ */
+export function scaleAmountByMicroRate(amountCents: number, rateMicro: number): number {
+  if (!Number.isSafeInteger(amountCents) || !Number.isSafeInteger(rateMicro) || rateMicro <= 0) {
+    throw new Error('Paramètres invalides pour conversion FX BigInt.');
+  }
+  if (rateMicro === 1_000_000) {
+    return amountCents === 0 ? 0 : amountCents;
+  }
+  const scaled = BigInt(amountCents) * BigInt(rateMicro);
+  const quotient = scaled / SHARED_MICRO_UNIT;
+  const remainder = scaled % SHARED_MICRO_UNIT;
+  let rounded = quotient;
+  if (remainder >= SHARED_HALF_MICRO_UNIT) {
+    rounded += 1n;
+  } else if (remainder < -SHARED_HALF_MICRO_UNIT) {
+    rounded -= 1n;
+  }
+  const numeric = Number(rounded);
+  return numeric === 0 ? 0 : numeric;
 }
 
 /**

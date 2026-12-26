@@ -8,6 +8,7 @@ import {
   RecurringSeriesIdSchema,
   RecurringSeriesSchema,
 } from './analytics.js';
+import { scaleAmountByMicroRate } from './budgets.js';
 import {
   BalanceAnchorIdSchema,
   BalanceAnchorSchema,
@@ -29,6 +30,7 @@ export * from './balance-anchors.js';
 export * from './budget-table.js';
 export * from './budgets.js';
 export * from './categories.js';
+export * from './revolut.js';
 export * from './transfers.js';
 
 // ============================================================================
@@ -85,6 +87,9 @@ export function parseDriveFileId(value: unknown): DriveFileId {
 
 export function toCents(value: number): Cents {
   const normalized = Object.is(value, -0) ? 0 : value;
+  if (Number.isSafeInteger(normalized)) {
+    return normalized as Cents;
+  }
   return CentsSchema.parse(normalized);
 }
 
@@ -94,6 +99,9 @@ export function toFxRateMicro(value: number): FxRateMicro {
 
 export function toSyncRevision(value: number): SyncRevision {
   const normalized = Object.is(value, -0) ? 0 : value;
+  if (Number.isSafeInteger(normalized) && normalized >= 0) {
+    return normalized as SyncRevision;
+  }
   return SyncRevisionSchema.parse(normalized);
 }
 
@@ -215,7 +223,7 @@ export const AllowedDriveFolderIdSchema = z.enum([
 
 export const EUR_FX_RATE_MICRO: FxRateMicro = toFxRateMicro(1_000_000);
 export const CLAIRFLUX_DELTA_SCHEMA_VERSION = '2.0.0' as const;
-export const CLAIRFLUX_BUILD_VERSION = '1.4.0' as const;
+export const CLAIRFLUX_BUILD_VERSION = '1.5.0' as const;
 
 export function isAllowedDriveFolderId(
   folderId: string,
@@ -726,9 +734,6 @@ export type UpdateBudgetSettingsBody = z.infer<typeof UpdateBudgetSettingsBodySc
 // Pure Monetary Arithmetic & Exhaustiveness Helpers
 // ============================================================================
 
-const MICRO_UNIT = 1_000_000n;
-const HALF_MICRO_UNIT = 500_000n;
-
 /**
  * Converts a signed integer amount in cents into EUR cents using a micro-unit
  * FX rate (`1.000000` = `1_000_000`), avoiding intermediate float overflow and
@@ -741,21 +746,23 @@ export function convertToEurCents(
   if (fxRateMicro === EUR_FX_RATE_MICRO) {
     return amountCents;
   }
-
-  const scaled = BigInt(amountCents) * BigInt(fxRateMicro);
-  const quotient = scaled / MICRO_UNIT;
-  const remainder = scaled % MICRO_UNIT;
-
-  let rounded = quotient;
-  if (remainder >= HALF_MICRO_UNIT) {
-    rounded += 1n;
-  } else if (remainder < -HALF_MICRO_UNIT) {
-    rounded -= 1n;
-  }
-
-  const numeric = Number(rounded);
-  return toCents(numeric === 0 ? 0 : numeric);
+  return toCents(scaleAmountByMicroRate(amountCents, fxRateMicro));
 }
+
+const MONEY_FORMATTERS: Readonly<Record<Currency, Intl.NumberFormat>> = {
+  EUR: new Intl.NumberFormat('fr-FR', {
+    style: 'currency',
+    currency: 'EUR',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }),
+  USD: new Intl.NumberFormat('fr-FR', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }),
+};
 
 /**
  * Formats an integer cents amount for display using `fr-FR` locale rules.
@@ -763,12 +770,52 @@ export function convertToEurCents(
  */
 export function formatMoney(cents: Cents, currency: Currency): string {
   const safeValue = cents === 0 ? 0 : cents;
-  return new Intl.NumberFormat('fr-FR', {
-    style: 'currency',
-    currency,
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(safeValue / 100);
+  return MONEY_FORMATTERS[currency].format(safeValue / 100);
+}
+
+/**
+ * Parses a decimal monetary string (`"12,34"`, `"-45.6"`, `"1 200,50 €"`) into integer cents
+ * via exact string splitting without floating-point rounding drift.
+ */
+export function parseDecimalMoneyToCents(raw: string): Cents | null {
+  const cleaned = raw.trim().replace(/[\s\u00A0\u202F€$]/gu, '').replace(',', '.');
+  if (cleaned.length === 0) {
+    return null;
+  }
+  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))$/u.exec(cleaned);
+  if (match === null) {
+    return null;
+  }
+  const sign = match[1] === '-' ? -1 : 1;
+  const intPart = match[2] ?? '0';
+  const fracRaw = match[3] ?? match[4] ?? '';
+  if (fracRaw.length > 2) {
+    return null;
+  }
+  const fracPadded = fracRaw.padEnd(2, '0');
+  const numeric = Number(`${intPart}${fracPadded}`) * sign;
+  if (!Number.isSafeInteger(numeric)) {
+    return null;
+  }
+  return toCents(numeric === 0 ? 0 : numeric);
+}
+
+/**
+ * Returns the local calendar month (`YYYY-MM`) for the given Date (defaults to now).
+ */
+export function getLocalCalendarMonth(date: Date = new Date()): string {
+  const year = String(date.getFullYear());
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+/**
+ * Returns the local calendar ISO date (`YYYY-MM-DD`) for the given Date (defaults to now).
+ */
+export function getLocalIsoDate(date: Date = new Date()): string {
+  const month = getLocalCalendarMonth(date);
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${month}-${day}`;
 }
 
 /**

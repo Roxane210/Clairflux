@@ -1847,6 +1847,21 @@ describe('Worker internal HTTP server & INTERNAL_WORKER_TOKEN auth', () => {
       throw new Error('Simulated pdfjs worker crash or scanned image PDF');
     });
 
+    // By default (opt-in disabled), raw binary PDF is NOT sent to Gemini
+    const blockedRes = await runIngestionPipeline(
+      {
+        driveClient,
+        geminiClient,
+        checkpointStore: store,
+        fxRateService,
+        extractPdfPages: failingPdfjs,
+      },
+      { runId: '66666666-6666-4666-8666-666666666665' },
+    );
+    expect(blockedRes.status).toBe('failed');
+    expect(requestsSeen).toHaveLength(0);
+
+    // With explicit opt-in allowRawPdfOcr: true, fallback OCR PDF succeeds
     const result = await runIngestionPipeline(
       {
         driveClient,
@@ -1854,6 +1869,7 @@ describe('Worker internal HTTP server & INTERNAL_WORKER_TOKEN auth', () => {
         checkpointStore: store,
         fxRateService,
         extractPdfPages: failingPdfjs,
+        allowRawPdfOcr: true,
       },
       { runId },
     );
@@ -2634,7 +2650,7 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
     ).toEqual({
       externalRefMasked: 'REVOLUT-COURANT-EUR',
       accountType: 'courant',
-      detectedName: 'Compte Courant Revolut EUR',
+      detectedName: 'Compte Courant Revolut',
     });
 
     expect(
@@ -2669,7 +2685,7 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
     ).toEqual({
       externalRefMasked: 'REVOLUT-POCKETS-EUR',
       accountType: 'coffre',
-      detectedName: 'Pockets Revolut EUR',
+      detectedName: 'Pockets Revolut',
     });
 
     expect(
@@ -2695,7 +2711,7 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
     ).toEqual({
       externalRefMasked: 'REVOLUT-JUNIOR-CASSIOPEE-EUR',
       accountType: 'courant',
-      detectedName: 'Compte Cassiopee Revolut EUR',
+      detectedName: 'Compte Cassiopée Revolut',
     });
   });
 
