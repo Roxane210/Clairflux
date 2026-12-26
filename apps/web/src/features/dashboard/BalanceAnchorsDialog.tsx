@@ -16,11 +16,10 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type MouseEvent,
   type ReactElement,
 } from 'react';
 import type { BalanceAnchorActionResult } from '../../offline/useOfflineStore';
-import { isDialogBackdropClickOutside } from '../ledger/CategorySelectors';
+import { useBackdropDismiss } from '../../ui/useBackdropDismiss';
 import { BANK_LABELS } from './types';
 
 export interface BalanceAnchorsDialogProps {
@@ -78,11 +77,13 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
   const dateInputId = useId();
   const amountInputId = useId();
   const noteInputId = useId();
+  const feedbackId = useId();
 
   const [selectedAccountId, setSelectedAccountId] = useState<string>(accounts[0]?.id ?? '');
   const [anchorDate, setAnchorDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [amountText, setAmountText] = useState<string>('');
   const [noteText, setNoteText] = useState<string>('');
+  const [invalidField, setInvalidField] = useState<'account' | 'date' | 'amount' | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ readonly ok: boolean; readonly message: string } | null>(
     null,
@@ -126,11 +127,7 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
     onClose();
   };
 
-  const handleBackdropClick = (event: MouseEvent<HTMLDialogElement>): void => {
-    if (isDialogBackdropClickOutside(event, dialogRef.current)) {
-      closeSafely();
-    }
-  };
+  const backdropDismiss = useBackdropDismiss(dialogRef, closeSafely);
 
   const accountById = useMemo(
     () => new Map<string, Account>(accounts.map((acc) => [acc.id, acc])),
@@ -155,21 +152,28 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
     event.preventDefault();
     if (!isOnline || submitting) return;
     setFeedback(null);
+    setInvalidField(null);
 
     if (selectedAccountId.trim().length === 0) {
+      setInvalidField('account');
       setFeedback({ ok: false, message: 'Sélectionnez un compte bancaire.' });
+      document.getElementById(accountSelectId)?.focus();
       return;
     }
     if (!/^\d{4}-\d{2}-\d{2}$/u.test(anchorDate)) {
+      setInvalidField('date');
       setFeedback({ ok: false, message: 'Date invalide (format AAAA-MM-JJ requis).' });
+      document.getElementById(dateInputId)?.focus();
       return;
     }
     const parsedCents = parseDecimalMoneyToCents(amountText);
     if (parsedCents === null) {
+      setInvalidField('amount');
       setFeedback({
         ok: false,
         message: 'Montant invalide. Exemple : 2450,50 ou -642,10.',
       });
+      document.getElementById(amountInputId)?.focus();
       return;
     }
 
@@ -205,7 +209,7 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
       className="cf-dialog cf-dialog--modal"
       style={{ padding: 0 }}
       aria-labelledby={titleId}
-      onClick={handleBackdropClick}
+      {...backdropDismiss}
       onCancel={(e) => {
         e.preventDefault();
         closeSafely();
@@ -240,10 +244,9 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
             style={{
               display: 'grid',
               gap: '12px',
-              padding: '14px',
-              borderRadius: 'var(--radius-control)',
-              border: '1px solid var(--border-subtle)',
-              background: 'var(--bg-subtle, rgba(15, 92, 77, 0.03))',
+              paddingBlock: '12px',
+              borderBlockStart: '1px solid var(--border-subtle)',
+              borderBlockEnd: '1px solid var(--border-subtle)',
             }}
           >
             <div className="cf-field-group">
@@ -255,6 +258,8 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
                 className="cf-field-input"
                 value={selectedAccountId}
                 disabled={!isOnline || submitting || accounts.length === 0}
+                aria-invalid={invalidField === 'account'}
+                aria-describedby={invalidField === 'account' ? feedbackId : undefined}
                 onChange={(e) => setSelectedAccountId(e.target.value)}
               >
                 {accounts.map((acc) => (
@@ -276,6 +281,8 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
                   className="cf-field-input tabular-amount"
                   value={anchorDate}
                   disabled={!isOnline || submitting}
+                  aria-invalid={invalidField === 'date'}
+                  aria-describedby={invalidField === 'date' ? feedbackId : undefined}
                   onChange={(e) => setAnchorDate(e.target.value)}
                 />
               </div>
@@ -292,6 +299,8 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
                   placeholder="Ex. 2450,50 ou -642,10"
                   value={amountText}
                   disabled={!isOnline || submitting}
+                  aria-invalid={invalidField === 'amount'}
+                  aria-describedby={invalidField === 'amount' ? feedbackId : undefined}
                   onChange={(e) => setAmountText(e.target.value)}
                 />
               </div>
@@ -315,6 +324,7 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
 
             {feedback ? (
               <p
+                id={feedbackId}
                 role={feedback.ok ? 'status' : 'alert'}
                 style={{
                   fontSize: '0.8125rem',
@@ -354,9 +364,8 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
                 <section
                   key={account.id}
                   style={{
-                    border: '1px solid var(--border-subtle)',
-                    borderRadius: 'var(--radius-control)',
-                    padding: '12px',
+                    borderBlockStart: '1px solid var(--border-subtle)',
+                    paddingBlockStart: '12px',
                     display: 'grid',
                     gap: '10px',
                   }}
@@ -387,9 +396,8 @@ export const BalanceAnchorsDialog = memo(function BalanceAnchorsDialog({
                           key={`${segment.from_anchor_id}-${segment.to_anchor_id}`}
                           className="tabular-amount"
                           style={{
-                            padding: '8px 10px',
-                            borderRadius: 'var(--radius-control)',
-                            border: '1px solid var(--border-subtle)',
+                            paddingBlock: '6px',
+                            borderBlockStart: '1px dashed var(--border-subtle)',
                             display: 'grid',
                             gap: '4px',
                             fontSize: '0.8125rem',

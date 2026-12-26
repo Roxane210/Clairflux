@@ -166,6 +166,7 @@ export const ForecastSimulatorSection = memo(function ForecastSimulatorSection({
 
   const workerRef = useRef<Worker | null>(null);
   const workerSeqRef = useRef(0);
+  const hasComputedOnceRef = useRef(false);
   const latestBaselineRef = useRef<ForecastBaselineInput>(baselineInput);
   latestBaselineRef.current = baselineInput;
 
@@ -212,6 +213,10 @@ export const ForecastSimulatorSection = memo(function ForecastSimulatorSection({
   }, [baselineInput]);
 
   useEffect(() => {
+    if (!hasComputedOnceRef.current) {
+      hasComputedOnceRef.current = true;
+      return;
+    }
     const worker = workerRef.current;
     if (!worker) {
       setForecast(
@@ -342,6 +347,48 @@ export const ForecastSimulatorSection = memo(function ForecastSimulatorSection({
         </ResponsiveContainer>
       </div>
 
+      <details style={{ fontSize: '0.8125rem' }}>
+        <summary className="cf-btn" style={{ display: 'inline-flex', alignItems: 'center', width: 'fit-content' }}>
+          Données détaillées de la projection (tableau accessible)
+        </summary>
+        <div className="cf-table-wrap" style={{ marginBlockStart: '8px' }}>
+          <table className="cf-table">
+            <thead>
+              <tr>
+                <th scope="col">Mois</th>
+                <th scope="col" style={{ textAlign: 'end' }}>Tendanciel</th>
+                <th scope="col" style={{ textAlign: 'end' }}>Prudent</th>
+                <th scope="col" style={{ textAlign: 'end' }}>Optimiste</th>
+                <th scope="col" style={{ textAlign: 'end' }}>Revenus</th>
+                <th scope="col" style={{ textAlign: 'end' }}>Dépenses</th>
+              </tr>
+            </thead>
+            <tbody>
+              {forecastPoints.map((pt) => (
+                <tr key={pt.month}>
+                  <td>{pt.label}</td>
+                  <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                    {formatMoney(toCents(pt.projected_balance_cents), displayCurrency)}
+                  </td>
+                  <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                    {formatMoney(toCents(pt.prudent_balance_cents), displayCurrency)}
+                  </td>
+                  <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                    {formatMoney(toCents(pt.optimistic_balance_cents), displayCurrency)}
+                  </td>
+                  <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                    {formatMoney(toCents(pt.projected_income_cents), displayCurrency)}
+                  </td>
+                  <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                    {formatMoney(toCents(pt.projected_expenses_cents), displayCurrency)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+
       <div className="cf-whatif-grid">
         <div className="cf-field-group">
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '8px', alignItems: 'center' }}>
@@ -388,6 +435,7 @@ export const ForecastSimulatorSection = memo(function ForecastSimulatorSection({
             max={200000}
             step={10000}
             value={whatIf.income_delta_cents}
+            aria-valuetext={`${whatIf.income_delta_cents >= 0 ? '+' : ''}${formatMoney(toCents(whatIf.income_delta_cents), displayCurrency)} par mois`}
             onChange={(e) => {
               setIsInteractingWhatIf(true);
               setWhatIf((prev) => ({ ...prev, income_delta_cents: Number(e.target.value) }));
@@ -440,6 +488,7 @@ export const ForecastSimulatorSection = memo(function ForecastSimulatorSection({
             max={5000}
             step={500}
             value={whatIf.variable_adjustment_bp}
+            aria-valuetext={`${whatIf.variable_adjustment_bp >= 0 ? '+' : ''}${Math.round(whatIf.variable_adjustment_bp / 100)} % sur les dépenses variables`}
             onChange={(e) => {
               setIsInteractingWhatIf(true);
               setWhatIf((prev) => ({ ...prev, variable_adjustment_bp: Number(e.target.value) }));
@@ -473,6 +522,7 @@ export const ForecastSimulatorSection = memo(function ForecastSimulatorSection({
             max={300000}
             step={10000}
             value={whatIf.one_off_expense_cents}
+            aria-valuetext={`${formatMoney(toCents(whatIf.one_off_expense_cents), displayCurrency)} en dépense ponctuelle M+1`}
             onChange={(e) => {
               const cents = Number(e.target.value);
               setIsInteractingWhatIf(true);

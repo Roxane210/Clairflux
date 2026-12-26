@@ -41,12 +41,26 @@ const CSV_HEADERS = [
   'Équivalent EUR',
 ] as const;
 
-export function neutralizeCsvFormula(value: string): string {
-  const firstChar = value[0];
-  if (firstChar !== undefined && FORMULA_TRIGGER_CHARS.has(firstChar)) {
+function neutralizeCsvSingleLine(value: string): string {
+  const firstRaw = value[0];
+  const firstTrimmed = value.trimStart()[0];
+  if (
+    (firstRaw !== undefined && FORMULA_TRIGGER_CHARS.has(firstRaw)) ||
+    (firstTrimmed !== undefined && FORMULA_TRIGGER_CHARS.has(firstTrimmed))
+  ) {
     return `'${value}`;
   }
   return value;
+}
+
+export function neutralizeCsvFormula(value: string): string {
+  if (!value.includes('\n') && !value.includes('\r')) {
+    return neutralizeCsvSingleLine(value);
+  }
+  return value
+    .split('\n')
+    .map((line) => neutralizeCsvSingleLine(line))
+    .join('\n');
 }
 
 function escapeRfc4180Cell(value: string): string {

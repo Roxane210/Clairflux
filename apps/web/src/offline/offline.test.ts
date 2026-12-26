@@ -648,12 +648,32 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
     expect(transferGroupTx?.category).toBe('Transfert interne');
     expect(transferGroupTx?.transfer_group_id).toBe('99999999-9999-4999-8999-999999999991');
 
-    // Also test via controller.reapplyRules()
+    // Also test via controller.reapplyRules() -> online API call required, blocked offline
     const store = createMemoryOfflineStore();
-    const controller = createOfflineController(seed, { store, initialOnline: false });
-    await controller.reapplyRules();
+    const offlineCtrl = createOfflineController(seed, { store, initialOnline: false });
+    await offlineCtrl.reapplyRules();
+    expect(offlineCtrl.getState().syncMessage).toContain('connexion active');
 
-    const updated = controller.getState().dataset.transactions;
+    const ruleApiCalls: string[] = [];
+    const onlineCtrl = createOfflineController(seed, {
+      store: createMemoryOfflineStore(),
+      initialOnline: true,
+      fetcher: async (input, init) => {
+        const url = new URL(input, 'https://api.clairflux.local');
+        ruleApiCalls.push(`${init?.method ?? 'GET'} ${url.pathname}`);
+        if (url.pathname === '/api/rules/reapply') {
+          return new Response(
+            JSON.stringify({ retroactive_stats: { updated_count: 1, skipped_protected_count: 3 }, latest_revision: 105 }),
+            { status: 200 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    await onlineCtrl.reapplyRules();
+    expect(ruleApiCalls).toContain('POST /api/rules/reapply');
+
+    const updated = onlineCtrl.getState().dataset.transactions;
     expect(updated.find((tx) => tx.id === TX_AUTO)?.category).toBe('Logiciels & Cloud');
     expect(updated.find((tx) => tx.id === TX_MANUAL_CAT)?.category).toBe('Dépenses Remboursées');
   });
@@ -722,13 +742,15 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
     }
   });
 
-  it('queues manual category/transfer updates offline and supports rule save, reorder and toggle', async () => {
+  it('queues manual category/transfer updates offline and persists rule save, reorder and toggle via API', async () => {
     const store = createMemoryOfflineStore();
     const seed = buildSeedDataset();
     const postedKinds: string[] = [];
+    const ruleApiCalls: Array<{ method: string; path: string }> = [];
 
     const mockFetcher: FetchLike = async (input: string, init?: RequestInit) => {
-      if (init?.method === 'POST' && input.endsWith('/api/sync/delta')) {
+      const url = new URL(input, 'https://api.clairflux.local');
+      if (init?.method === 'POST' && url.pathname === '/api/sync/delta') {
         const body = JSON.parse(String(init.body)) as {
           mutations: Array<{ client_mutation_id: string; kind: string }>;
         };
@@ -746,6 +768,10 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
           }),
           { status: 200 },
         );
+      }
+      if (url.pathname.startsWith('/api/rules')) {
+        ruleApiCalls.push({ method: init?.method ?? 'GET', path: url.pathname });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       return new Response(null, { status: 404 });
     };
@@ -787,6 +813,11 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
       accountIdFilter: null,
     });
     expect(controller.getState().dataset.rules).toHaveLength(3);
+    expect(ruleApiCalls).toEqual([
+      { method: 'POST', path: '/api/rules/reorder' },
+      { method: 'PATCH', path: `/api/rules/${RULE_EDF}` },
+      { method: 'POST', path: '/api/rules' },
+    ]);
   });
 
   it('toggling isInternalTransfer alone preserves is_manual_category = false and never emits set_category', async () => {
@@ -1110,6 +1141,7 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
     });
 
     // Propagation d'un avertissement actionnable lorsque /api/sync/delta contient archive_failed
+    // et conservation des fichiers Drive existants lors d'un delta incrémental (non-reset)
     const archiveWarningController = createOfflineController(seed, {
       store: createMemoryOfflineStore(),
       apiBaseUrl: '/api',
@@ -1143,7 +1175,7 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
     expect(archiveWarningController.getState().syncMessage).toContain('droit Éditeur');
     expect(
       archiveWarningController.getState().dataset.driveFiles.map((f) => f.archive_status),
-    ).toEqual(['archived', 'pending', 'archive_failed']);
+    ).toEqual(['archived', 'archived', 'pending', 'archive_failed']);
   });
 
   it('Lot 1 v1.4.0 : synchronise budgetSettings + pending_account_approvals (tous statuts B2) et bloque gouvernance/objectif hors-ligne (M3)', async () => {

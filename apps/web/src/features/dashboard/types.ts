@@ -2,13 +2,13 @@ import {
   ALLOWED_DRIVE_FOLDERS,
   DEFAULT_FRENCH_CATEGORY_PACK,
   assertNever,
-  computeAnchoredAccountBalanceOnDate,
   computeAnchoredAccountCurrentBalance,
   convertToEurCents,
   parseAccountId,
   parseDriveFileId,
   parseRuleId,
   parseTransactionId,
+  sortAnchorsByDateAsc,
   toCents,
   toFxRateMicro,
   toSyncRevision,
@@ -251,6 +251,96 @@ function getMonthLastIsoDate(ym: string): string {
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 }
 
+function countTxsUpToDate(sortedTxs: readonly Transaction[], targetDate: string): number {
+  let lo = 0;
+  let hi = sortedTxs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const tx = sortedTxs[mid];
+    if (tx !== undefined && tx.booking_date <= targetDate) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function createAnchoredAccountBalanceEvaluator(
+  account: Account,
+  anchors: readonly BalanceAnchor[],
+  accountTxs: readonly Transaction[],
+  currencyMode: CurrencyViewMode,
+): (targetDate: string) => number {
+  const sortedAnchors = sortAnchorsByDateAsc(anchors);
+  const sortedTxs = [...accountTxs].sort((a, b) =>
+    a.booking_date < b.booking_date ? -1 : a.booking_date > b.booking_date ? 1 : 0,
+  );
+  const prefixSums = new Array<number>(sortedTxs.length + 1);
+  prefixSums[0] = 0;
+  for (let i = 0; i < sortedTxs.length; i += 1) {
+    const tx = sortedTxs[i];
+    prefixSums[i + 1] =
+      (prefixSums[i] ?? 0) + (tx !== undefined ? getTxDisplayCents(tx, currencyMode) : 0);
+  }
+  const totalTxSum = prefixSums[sortedTxs.length] ?? 0;
+
+  if (sortedAnchors.length === 0) {
+    const currentBalance =
+      currencyMode === 'usd_only'
+        ? account.current_balance_cents
+        : account.current_balance_eur_cents;
+    return (targetDate: string): number => {
+      const upToTarget = prefixSums[countTxsUpToDate(sortedTxs, targetDate)] ?? 0;
+      return currentBalance - (totalTxSum - upToTarget);
+    };
+  }
+
+  const anchorPrefixSums = sortedAnchors.map(
+    (anchor) => prefixSums[countTxsUpToDate(sortedTxs, anchor.anchor_date)] ?? 0,
+  );
+  const firstAnchor = sortedAnchors[0];
+  const firstBalance = firstAnchor
+    ? currencyMode === 'usd_only'
+      ? firstAnchor.balance_cents
+      : firstAnchor.balance_eur_cents
+    : 0;
+  const firstAnchorPrefix = anchorPrefixSums[0] ?? 0;
+
+  return (targetDate: string): number => {
+    if (!firstAnchor) {
+      return 0;
+    }
+    if (targetDate < firstAnchor.anchor_date) {
+      const upToTarget = prefixSums[countTxsUpToDate(sortedTxs, targetDate)] ?? 0;
+      return firstBalance - (firstAnchorPrefix - upToTarget);
+    }
+    let refIdx = 0;
+    for (let i = 1; i < sortedAnchors.length; i += 1) {
+      const candidate = sortedAnchors[i];
+      if (candidate !== undefined && candidate.anchor_date <= targetDate) {
+        refIdx = i;
+      } else {
+        break;
+      }
+    }
+    const referenceAnchor = sortedAnchors[refIdx];
+    if (!referenceAnchor) {
+      return 0;
+    }
+    const refBalance =
+      currencyMode === 'usd_only'
+        ? referenceAnchor.balance_cents
+        : referenceAnchor.balance_eur_cents;
+    if (targetDate === referenceAnchor.anchor_date) {
+      return refBalance;
+    }
+    const upToTarget = prefixSums[countTxsUpToDate(sortedTxs, targetDate)] ?? 0;
+    const refPrefix = anchorPrefixSums[refIdx] ?? 0;
+    return refBalance + (upToTarget - refPrefix);
+  };
+}
+
 export function computeKpiMetrics(
   accounts: readonly Account[],
   transactions: readonly Transaction[],
@@ -385,6 +475,15 @@ export function buildCumulativeBalanceSeries(
           : enumerateMonthSlots(dateBounds.from, dateBounds.to)
         : MONTH_WINDOW.map((m) => ({ key: m.month, label: m.label }));
 
+    const evaluators = scopedAccounts.map((acc) =>
+      createAnchoredAccountBalanceEvaluator(
+        acc,
+        anchorsByAccount.get(acc.id) ?? [],
+        txsByAccount.get(acc.id) ?? [],
+        currencyMode,
+      ),
+    );
+
     return slots.map((slot) => {
       const slotEndDate =
         dateBounds !== undefined
@@ -396,14 +495,8 @@ export function buildCumulativeBalanceSeries(
           : getMonthLastIsoDate(slot.key);
 
       let closingSum = 0;
-      for (const acc of scopedAccounts) {
-        closingSum += computeAnchoredAccountBalanceOnDate({
-          account: acc,
-          anchors: anchorsByAccount.get(acc.id) ?? [],
-          transactions: txsByAccount.get(acc.id) ?? [],
-          targetDate: slotEndDate,
-          currencyMode,
-        });
+      for (const evaluateBalanceOnDate of evaluators) {
+        closingSum += evaluateBalanceOnDate(slotEndDate);
       }
 
       return {

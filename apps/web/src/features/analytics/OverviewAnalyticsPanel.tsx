@@ -285,7 +285,17 @@ export const OverviewAnalyticsPanel = memo(function OverviewAnalyticsPanel({
               <button
                 type="button"
                 className="cf-btn"
-                onClick={() => setSelectedCategoryId(null)}
+                autoFocus
+                onClick={() => {
+                  const previousId = selectedCategory.category_id;
+                  setSelectedCategoryId(null);
+                  requestAnimationFrame(() => {
+                    const trigger = document.querySelector<HTMLButtonElement>(
+                      `button[data-drill-category-id="${previousId}"]`,
+                    );
+                    trigger?.focus();
+                  });
+                }}
               >
                 ← Toutes les catégories
               </button>
@@ -329,6 +339,7 @@ export const OverviewAnalyticsPanel = memo(function OverviewAnalyticsPanel({
                   <button
                     key={cat.category_id}
                     type="button"
+                    data-drill-category-id={cat.category_id}
                     className="cf-tx-trigger"
                     style={{ padding: '8px 6px', borderRadius: 'var(--radius-control)' }}
                     onClick={() => setSelectedCategoryId(cat.category_id)}

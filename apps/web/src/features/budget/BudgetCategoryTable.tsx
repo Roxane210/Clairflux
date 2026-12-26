@@ -11,6 +11,7 @@ import {
 } from '@clairflux/shared';
 import { memo, useEffect, useState, type ReactElement } from 'react';
 import { BUDGET_GROUP_LABELS } from '../ledger/CategorySelectors';
+import { useIsDesktopViewport } from '../../ui/useIsDesktopViewport';
 
 export interface BudgetCategoryTableProps {
   readonly snapshot: BudgetTableSnapshot;
@@ -277,6 +278,7 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
   const { summary, rows } = snapshot;
   const currency = summary.display_currency;
   const monthMultiplier = summary.period.monthMultiplier;
+  const isDesktop = useIsDesktopViewport();
 
   const groupedSections = SECTION_ORDER.map((group) => ({
     group,
@@ -301,7 +303,7 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
           <button
             type="button"
             className="cf-btn tabular-amount"
-            style={{ minBlockSize: '36px', padding: '4px 10px', fontSize: '0.75rem' }}
+            style={{ minBlockSize: '44px', padding: '4px 10px', fontSize: '0.75rem' }}
             aria-expanded={openRolloverConfigId === planItem.budget_config_id}
             aria-controls={rolloverPopoverId}
             onClick={() => onToggleRolloverPopover(planItem)}
@@ -313,7 +315,7 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
           <button
             type="button"
             className="cf-btn"
-            style={{ minBlockSize: '36px', padding: '4px 10px', fontSize: '0.75rem' }}
+            style={{ minBlockSize: '44px', padding: '4px 10px', fontSize: '0.75rem' }}
             disabled={!isOnline}
             onClick={() => onOpenConfigModal(row.category_id)}
           >
@@ -324,7 +326,7 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
           <button
             type="button"
             className="cf-btn"
-            style={{ minBlockSize: '36px', padding: '4px 10px', fontSize: '0.75rem' }}
+            style={{ minBlockSize: '44px', padding: '4px 10px', fontSize: '0.75rem' }}
             disabled={!isOnline}
             onClick={() => onOpenOverrideModal(planItem)}
           >
@@ -337,7 +339,8 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
 
   return (
     <div className="cf-budget-table-container">
-      <div className="cf-budget-desktop-wrap">
+      {isDesktop !== false ? (
+        <div className="cf-budget-desktop-wrap">
         <table className="cf-budget-table" aria-label="Tableau budgétaire par catégorie et sous-catégorie">
           <thead>
             <tr>
@@ -388,7 +391,9 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {isDesktop !== true ? (
       <div className="cf-budget-mobile-list">
         {groupedSections.map((section) => (
           <details key={section.group} open className="cf-cat-group-details">
@@ -484,6 +489,7 @@ export const BudgetCategoryTable = memo(function BudgetCategoryTable({
           </div>
         </div>
       </div>
+      ) : null}
     </div>
   );
 });

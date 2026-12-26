@@ -133,7 +133,10 @@ const SnapshotEnvelopeSchema = z.object({
 export interface OfflineStore {
   readonly mode: 'indexeddb' | 'memory';
   loadSnapshot(): Promise<ClairFluxDataset | null>;
-  saveSnapshot(dataset: ClairFluxDataset): Promise<void>;
+  saveSnapshot(
+    dataset: ClairFluxDataset,
+    options?: { readonly trusted?: boolean },
+  ): Promise<void>;
   listOutbox(): Promise<readonly OutboxMutation[]>;
   enqueueOutbox(mutation: OutboxMutation): Promise<void>;
   updateOutboxStatus(
@@ -148,6 +151,21 @@ export interface OfflineStore {
 // ============================================================================
 // Normalization Helpers (exactOptionalPropertyTypes safe)
 // ============================================================================
+
+function isStructurallyValidTrustedDataset(dataset: ClairFluxDataset): boolean {
+  return (
+    Array.isArray(dataset.accounts) &&
+    Array.isArray(dataset.transactions) &&
+    Array.isArray(dataset.notes) &&
+    Array.isArray(dataset.rules) &&
+    Array.isArray(dataset.budgets) &&
+    Array.isArray(dataset.driveFiles) &&
+    Number.isSafeInteger(dataset.revision) &&
+    dataset.revision >= 0 &&
+    typeof dataset.syncedAt === 'string' &&
+    dataset.syncedAt.length > 0
+  );
+}
 
 function normalizeOutboxMutation(raw: z.infer<typeof OutboxMutationSchema>): OutboxMutation {
   const baseError = raw.lastError !== undefined ? { lastError: raw.lastError } : {};
@@ -247,7 +265,14 @@ export function createMemoryOfflineStore(): OfflineStore {
       return parsed.success ? parsed.data : null;
     },
 
-    async saveSnapshot(dataset: ClairFluxDataset): Promise<void> {
+    async saveSnapshot(
+      dataset: ClairFluxDataset,
+      options?: { readonly trusted?: boolean },
+    ): Promise<void> {
+      if (options?.trusted === true && isStructurallyValidTrustedDataset(dataset)) {
+        snapshot = dataset;
+        return;
+      }
       snapshot = ClairFluxDatasetSchema.parse(dataset);
     },
 
@@ -406,8 +431,14 @@ export function createIndexedDbOfflineStore(
       return direct.success ? direct.data : null;
     },
 
-    async saveSnapshot(dataset: ClairFluxDataset): Promise<void> {
-      const validated = ClairFluxDatasetSchema.parse(dataset);
+    async saveSnapshot(
+      dataset: ClairFluxDataset,
+      options?: { readonly trusted?: boolean },
+    ): Promise<void> {
+      const validated =
+        options?.trusted === true && isStructurallyValidTrustedDataset(dataset)
+          ? dataset
+          : ClairFluxDatasetSchema.parse(dataset);
       const db = await getDb();
       const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
       const txDone = waitForTransaction(tx);

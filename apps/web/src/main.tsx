@@ -1,11 +1,20 @@
-import '@fontsource/plus-jakarta-sans/600.css';
-import '@fontsource/plus-jakarta-sans/700.css';
-import '@fontsource/dm-sans/400.css';
-import '@fontsource/dm-sans/500.css';
-import '@fontsource/dm-sans/600.css';
-import '@fontsource/jetbrains-mono/400.css';
-import '@fontsource/jetbrains-mono/500.css';
-import '@fontsource/jetbrains-mono/600.css';
+import '@fontsource/plus-jakarta-sans/latin-600.css';
+import '@fontsource/plus-jakarta-sans/latin-700.css';
+import '@fontsource/plus-jakarta-sans/latin-ext-600.css';
+import '@fontsource/plus-jakarta-sans/latin-ext-700.css';
+import '@fontsource/dm-sans/latin-400.css';
+import '@fontsource/dm-sans/latin-500.css';
+import '@fontsource/dm-sans/latin-600.css';
+import '@fontsource/dm-sans/latin-ext-400.css';
+import '@fontsource/dm-sans/latin-ext-500.css';
+import '@fontsource/dm-sans/latin-ext-600.css';
+import '@fontsource/jetbrains-mono/latin-400.css';
+import '@fontsource/jetbrains-mono/latin-500.css';
+import '@fontsource/jetbrains-mono/latin-600.css';
+import '@fontsource/jetbrains-mono/latin-ext-400.css';
+import '@fontsource/jetbrains-mono/latin-ext-500.css';
+import '@fontsource/jetbrains-mono/latin-ext-600.css';
+import './styles/app.css';
 import {
   CLAIRFLUX_BUILD_VERSION,
   DEFAULT_FRENCH_CATEGORY_PACK,
@@ -31,6 +40,7 @@ import { createRoot } from 'react-dom/client';
 import { AuthUnlockScreen } from './features/auth/AuthUnlockScreen';
 import {
   checkAuthSession,
+  restorePersistedBearerToken,
   submitLogout,
   type AuthSessionState,
   type LoginResponse,
@@ -62,10 +72,8 @@ import {
   type TimeRangeFilter,
   type TransactionsSubTab,
 } from './features/dashboard/types';
-import {
-  resolveCategorySubtreeNames,
-  type BudgetCrossNavigationRequest,
-} from './features/budget/BudgetSection';
+import { resolveCategorySubtreeNames } from './features/budget/budgetNavigation';
+import type { BudgetCrossNavigationRequest } from './features/budget/BudgetSection';
 import type { LedgerCrossNavigationFilter } from './features/ledger/TransactionsSection';
 import { useOfflineStore, type MergeAccountsActionResult } from './offline/useOfflineStore';
 
@@ -113,6 +121,7 @@ const HEADING_BY_TAB: Readonly<Record<AppTab['kind'], string>> = {
 function ClairFluxApp(): ReactElement {
   const prefersReducedMotion = usePrefersReducedMotion();
   const [authState, setAuthState] = useState<AuthSessionState>({ kind: 'checking' });
+  const [loggedOutExplicitly, setLoggedOutExplicitly] = useState(false);
 
   const handleUnauthorized = useCallback((): void => {
     setAuthState({
@@ -147,17 +156,22 @@ function ClairFluxApp(): ReactElement {
   } = store;
 
   const hasCachedData =
-    dataset.revision > 0 || dataset.transactions.length > 0 || dataset.accounts.length > 0;
+    !loggedOutExplicitly &&
+    (dataset.revision > 0 || dataset.transactions.length > 0 || dataset.accounts.length > 0);
   const hasCachedDataRef = useRef(hasCachedData);
   hasCachedDataRef.current = hasCachedData;
 
   useEffect(() => {
     const controller = new AbortController();
 
-    void checkAuthSession({
-      isOnline,
-      signal: controller.signal,
-    }).then((outcome) => {
+    void restorePersistedBearerToken()
+      .then(() =>
+        checkAuthSession({
+          isOnline,
+          signal: controller.signal,
+        }),
+      )
+      .then((outcome) => {
       if (controller.signal.aborted) {
         return;
       }
@@ -348,6 +362,7 @@ function ClairFluxApp(): ReactElement {
 
   const handleAuthenticated = useCallback(
     (session: LoginResponse): void => {
+      setLoggedOutExplicitly(false);
       setAuthState({
         kind: 'authenticated',
         clientKind: session.client_kind,
@@ -360,13 +375,30 @@ function ClairFluxApp(): ReactElement {
   );
 
   const handleContinueOffline = useCallback((): void => {
+    if (loggedOutExplicitly) {
+      return;
+    }
     setAuthState({ kind: 'offline_cached' });
-  }, []);
+  }, [loggedOutExplicitly]);
 
   const handleLogout = useCallback(async (): Promise<void> => {
     await submitLogout({});
+    setLoggedOutExplicitly(true);
+    try {
+      await store.clearLocalCache();
+    } catch {
+      // Ignore IndexedDB wipe errors on restricted private browsers
+    }
+    setExcludedAccountIds(new Set());
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem(EXCLUDED_ACCOUNTS_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+    }
     setAuthState({ kind: 'unauthenticated', message: 'Vous avez été déconnecté.' });
-  }, []);
+  }, [store]);
 
   const handleSelectTab = useCallback(
     (nextTab: AppTab): void => {
@@ -380,6 +412,21 @@ function ClairFluxApp(): ReactElement {
   );
 
   const overviewBudgetAlertsSummary = useMemo(() => {
+    const categories =
+      dataset.categories !== undefined && dataset.categories.length > 0
+        ? dataset.categories
+        : DEFAULT_FRENCH_CATEGORY_PACK;
+    if (activeTab.kind !== 'overview') {
+      return {
+        monthLabel: '',
+        monthStart: '',
+        monthEnd: '',
+        hasConfiguredBudgets: false,
+        monthProgressPercent: 0,
+        alerts: [] as ReturnType<typeof buildBudgetAlertsForMonth>['alerts'],
+        categories,
+      };
+    }
     const now = new Date();
     const currentYm = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
     const lastDay = new Date(
@@ -387,10 +434,6 @@ function ClairFluxApp(): ReactElement {
     ).getUTCDate();
     const monthStart = `${currentYm}-01`;
     const monthEnd = `${currentYm}-${String(lastDay).padStart(2, '0')}`;
-    const categories =
-      dataset.categories !== undefined && dataset.categories.length > 0
-        ? dataset.categories
-        : DEFAULT_FRENCH_CATEGORY_PACK;
     const scope =
       currencyMode === 'usd_only'
         ? 'usd_only'
@@ -419,6 +462,7 @@ function ClairFluxApp(): ReactElement {
       categories,
     };
   }, [
+    activeTab.kind,
     bankFilter,
     currencyMode,
     dataset.budgetConfigs,
@@ -727,6 +771,9 @@ function ClairFluxApp(): ReactElement {
 
   return (
     <div className="cf-shell">
+      <a href="#main-content" className="cf-skip-link">
+        Aller au contenu principal
+      </a>
       <DesktopSidebar
         activeTab={activeTab}
         isOnline={isOnline}
@@ -734,7 +781,7 @@ function ClairFluxApp(): ReactElement {
         pendingOutboxCount={pendingOutboxCount}
         onSelectTab={handleSelectTab}
       />
-      <main className="cf-main">
+      <main id="main-content" className="cf-main" tabIndex={-1}>
         <header className="cf-header">
           <div>
             <h1 style={{ fontSize: '1.5rem' }}>ClairFlux</h1>

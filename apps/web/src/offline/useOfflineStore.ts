@@ -9,6 +9,7 @@ import {
   BudgetMonthlyOverrideSchema,
   BudgetSettingsSchema,
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
+  CategorizationRuleSchema,
   CategorySchema,
   ConsolidateRevolutResultSchema,
   GeminiKeyStatusSchema,
@@ -60,7 +61,7 @@ import {
   type UpsertBudgetConfigBody,
   type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { z } from 'zod';
 import { createAuthAwareFetcher } from '../features/auth/authClient';
 import type { ClairFluxDataset } from '../features/dashboard/types';
@@ -117,6 +118,9 @@ export const ACCOUNT_GOVERNANCE_OFFLINE_MESSAGE =
 
 export const BUDGET_SETTINGS_OFFLINE_MESSAGE =
   'La modification de l’objectif d’épargne mensuel nécessite une connexion active.' as const;
+
+export const RULES_OFFLINE_MESSAGE =
+  'La gestion des règles de catégorisation nécessite une connexion active.' as const;
 
 export interface AiBackfillStatusSummary {
   readonly run: AiCategorizationRun | null;
@@ -306,12 +310,14 @@ export interface OfflineStoreApi {
   ) => Promise<BudgetSettingsActionResult>;
   readonly syncFromServer: () => Promise<void>;
   readonly flushNow: () => Promise<void>;
+  readonly clearLocalCache: () => Promise<void>;
 }
 
 export interface OfflineStoreState {
   readonly dataset: ClairFluxDataset;
   readonly isOnline: boolean;
   readonly isSyncingDrive: boolean;
+  readonly lastDriveRunStatus: 'running' | 'completed' | 'partial_error' | 'failed' | null;
   readonly pendingOutboxCount: number;
   readonly syncMessage: string | null;
   readonly aiBackfillStatus: AiBackfillStatusSummary | null;
@@ -395,6 +401,7 @@ export interface OfflineController {
   updateBudgetSettings(payload: UpdateBudgetSettingsBody): Promise<BudgetSettingsActionResult>;
   syncFromServer(): Promise<void>;
   flushNow(): Promise<void>;
+  clearLocalCache(): Promise<void>;
 }
 
 const AiStatusResponseSchema = z.object({
@@ -493,6 +500,7 @@ export function createOfflineController(
     dataset: initialSeed,
     isOnline: options.initialOnline ?? detectInitialOnlineStatus(),
     isSyncingDrive: false,
+    lastDriveRunStatus: null,
     pendingOutboxCount: 0,
     syncMessage: null,
     aiBackfillStatus: null,
@@ -513,10 +521,22 @@ export function createOfflineController(
 
   const persistSnapshot = async (dataset: ClairFluxDataset): Promise<void> => {
     try {
-      await store.saveSnapshot(dataset);
+      await store.saveSnapshot(dataset, { trusted: true });
     } catch {
       // Keep optimistic state if storage quota is temporarily unavailable
     }
+  };
+
+  let inFlightSyncPromise: Promise<void> | null = null;
+  const runExclusiveSync = async (task: () => Promise<void>): Promise<void> => {
+    if (inFlightSyncPromise !== null) {
+      await inFlightSyncPromise;
+      return;
+    }
+    inFlightSyncPromise = task().finally(() => {
+      inFlightSyncPromise = null;
+    });
+    await inFlightSyncPromise;
   };
 
   type PullCompleteResult =
@@ -538,7 +558,7 @@ export function createOfflineController(
       : baseDataset;
     let cursor = needsSchemaResync ? 0 : baseDataset.revision;
     let lastRun: DriveSyncRunSummary | null = null;
-    const maxPages = 20;
+    const maxPages = 250;
 
     for (let page = 0; page < maxPages; page += 1) {
       const pullResult = await pullDelta(apiBaseUrl, cursor, fetcher);
@@ -588,7 +608,7 @@ export function createOfflineController(
     return { ok: true, dataset: workingDataset, lastRun };
   };
 
-  const flushNow = async (): Promise<void> => {
+  const runFlushNowInternal = async (): Promise<void> => {
     if (!state.isOnline) {
       const pending = await store.listOutbox();
       emit({
@@ -646,14 +666,16 @@ export function createOfflineController(
     });
   };
 
-  const syncFromServer = async (): Promise<void> => {
+  const flushNow = (): Promise<void> => runExclusiveSync(runFlushNowInternal);
+
+  const runSyncFromServerInternal = async (): Promise<void> => {
     if (!state.isOnline) {
       return;
     }
 
     const pending = await store.listOutbox();
-    if (pending.length > 0) {
-      await flushNow();
+    if (pending.some((item) => item.status === 'pending')) {
+      await runFlushNowInternal();
       return;
     }
 
@@ -681,6 +703,7 @@ export function createOfflineController(
         : null;
     emit({
       dataset: pullOutcome.dataset,
+      lastDriveRunStatus: pullOutcome.lastRun?.status ?? null,
       ...(pullOutcome.dataset.ai_rule_suggestions !== undefined
         ? { aiRuleSuggestions: pullOutcome.dataset.ai_rule_suggestions }
         : {}),
@@ -692,6 +715,8 @@ export function createOfflineController(
           : null),
     });
   };
+
+  const syncFromServer = (): Promise<void> => runExclusiveSync(runSyncFromServerInternal);
 
     const requestJsonApi = async (
       path: `/api/${string}`,
@@ -1938,7 +1963,14 @@ export function createOfflineController(
     async hydrate(): Promise<void> {
       try {
         const cached = await store.loadSnapshot();
-        const outbox = await store.listOutbox();
+        let outbox = await store.listOutbox();
+        const stuckSyncingIds = outbox
+          .filter((item) => item.status === 'syncing')
+          .map((item) => item.client_mutation_id);
+        if (stuckSyncingIds.length > 0) {
+          await store.updateOutboxStatus(stuckSyncingIds, 'pending');
+          outbox = await store.listOutbox();
+        }
         if (cached !== null) {
           emit({
             dataset: cached,
@@ -1949,7 +1981,7 @@ export function createOfflineController(
           await persistSnapshot(state.dataset);
           emit({ pendingOutboxCount: outbox.length });
         }
-        if (state.isOnline && outbox.length > 0) {
+        if (state.isOnline && outbox.some((item) => item.status === 'pending')) {
           await flushNow();
         }
       } catch {
@@ -2043,6 +2075,21 @@ export function createOfflineController(
       }
 
       const nowIso = nowProvider();
+      const matchedCat = categoryChanged
+        ? (state.dataset.categories ?? []).find(
+            (cat) => cat.name.toLowerCase() === trimmedCategory.toLowerCase(),
+          )
+        : undefined;
+      const optimisticCategoryPatch =
+        categoryChanged && matchedCat !== undefined
+          ? {
+              category_id: matchedCat.parent_id !== null ? matchedCat.parent_id : matchedCat.id,
+              subcategory_id: matchedCat.parent_id !== null ? matchedCat.id : null,
+              category_source: 'manual' as const,
+            }
+          : categoryChanged
+            ? { category_source: 'manual' as const }
+            : {};
 
       const nextTransactions = state.dataset.transactions.map((tx): Transaction => {
         if (tx.id !== transactionId) {
@@ -2051,6 +2098,7 @@ export function createOfflineController(
         return {
           ...tx,
           category: categoryChanged ? trimmedCategory : tx.category,
+          ...optimisticCategoryPatch,
           is_manual_category: categoryChanged ? true : tx.is_manual_category,
           matched_rule_id: categoryChanged ? null : tx.matched_rule_id,
           is_internal_transfer: isInternalTransfer,
@@ -2122,52 +2170,109 @@ export function createOfflineController(
       ) {
         return;
       }
+      if (!state.isOnline) {
+        emit({ syncMessage: RULES_OFFLINE_MESSAGE });
+        return;
+      }
 
       const nowIso = nowProvider();
-      const nextRevision = toSyncRevision(state.dataset.revision + 1);
       const existingIndex =
         input.id !== undefined
           ? state.dataset.rules.findIndex((rule) => rule.id === input.id)
           : -1;
+      const isEdit = existingIndex >= 0 && input.id !== undefined;
+      const maxPriority = state.dataset.rules.reduce(
+        (max, rule) => Math.max(max, rule.priority),
+        0,
+      );
+      const nextPriority = Math.min(10000, maxPriority + 10);
+      const markAsInternalTransfer = trimmedCategory === 'Transfert interne';
+
+      const apiOutcome = isEdit
+        ? await requestJsonApi(
+            `/api/rules/${encodeURIComponent(input.id!)}`,
+            'PATCH',
+            {
+              name: trimmedName,
+              pattern: trimmedPattern,
+              target_category: trimmedCategory,
+              bank_filter: input.bankFilter,
+              account_id_filter: input.accountIdFilter,
+              mark_as_internal_transfer: markAsInternalTransfer,
+            },
+            'Impossible de modifier la règle',
+            RULES_OFFLINE_MESSAGE,
+          )
+        : await requestJsonApi(
+            '/api/rules',
+            'POST',
+            {
+              name: trimmedName,
+              priority: nextPriority,
+              bank_filter: input.bankFilter,
+              account_id_filter: input.accountIdFilter,
+              account_type_filter: null,
+              match_mode: 'contains',
+              pattern: trimmedPattern,
+              target_category: trimmedCategory,
+              mark_as_internal_transfer: markAsInternalTransfer,
+              is_active: true,
+            },
+            'Impossible de créer la règle',
+            RULES_OFFLINE_MESSAGE,
+          );
+      if (!apiOutcome.ok) {
+        emit({ syncMessage: apiOutcome.message });
+        return;
+      }
+
+      const nextRevision = toSyncRevision(state.dataset.revision + 1);
+      const serverRuleRaw =
+        typeof apiOutcome.json === 'object' &&
+        apiOutcome.json !== null &&
+        'rule' in apiOutcome.json
+          ? Reflect.get(apiOutcome.json, 'rule')
+          : null;
+      const parsedServerRule = CategorizationRuleSchema.safeParse(serverRuleRaw);
 
       let nextRules: CategorizationRule[];
-      if (existingIndex >= 0) {
+      if (isEdit) {
         nextRules = state.dataset.rules.map((rule, index): CategorizationRule => {
           if (index !== existingIndex) {
             return rule;
           }
-          return {
-            ...rule,
-            name: trimmedName,
-            pattern: trimmedPattern,
-            target_category: trimmedCategory,
-            bank_filter: input.bankFilter,
-            account_id_filter: input.accountIdFilter,
-            mark_as_internal_transfer: trimmedCategory === 'Transfert interne',
-            revision: nextRevision,
-            updated_at: nowIso,
-          };
+          return parsedServerRule.success
+            ? parsedServerRule.data
+            : {
+                ...rule,
+                name: trimmedName,
+                pattern: trimmedPattern,
+                target_category: trimmedCategory,
+                bank_filter: input.bankFilter,
+                account_id_filter: input.accountIdFilter,
+                mark_as_internal_transfer: markAsInternalTransfer,
+                revision: nextRevision,
+                updated_at: nowIso,
+              };
         });
       } else {
-        const maxPriority = state.dataset.rules.reduce(
-          (max, rule) => Math.max(max, rule.priority),
-          0,
-        );
-        const createdRule: CategorizationRule = {
-          id: input.id ?? parseRuleId(uuidProvider()),
-          name: trimmedName,
-          priority: Math.min(10000, maxPriority + 10),
-          bank_filter: input.bankFilter,
-          account_id_filter: input.accountIdFilter,
-          account_type_filter: null,
-          match_mode: 'contains',
-          pattern: trimmedPattern,
-          target_category: trimmedCategory,
-          mark_as_internal_transfer: trimmedCategory === 'Transfert interne',
-          is_active: true,
-          revision: nextRevision,
-          updated_at: nowIso,
-        };
+        const createdRule: CategorizationRule = parsedServerRule.success
+          ? parsedServerRule.data
+          : {
+              id: input.id ?? parseRuleId(uuidProvider()),
+              name: trimmedName,
+              priority: nextPriority,
+              bank_filter: input.bankFilter,
+              account_id_filter: input.accountIdFilter,
+              account_type_filter: null,
+              match_mode: 'contains',
+              pattern: trimmedPattern,
+              target_category: trimmedCategory,
+              mark_as_internal_transfer: markAsInternalTransfer,
+              is_active: true,
+              revision: nextRevision,
+              updated_at: nowIso,
+            };
         nextRules = [...state.dataset.rules, createdRule];
       }
 
@@ -2184,9 +2289,14 @@ export function createOfflineController(
         dataset: nextDataset,
         syncMessage: `Règle « ${trimmedName} » enregistrée (${reapplied.updatedCount} opération(s) mise(s) à jour).`,
       });
+      await syncFromServer();
     },
 
     async reorderRule(ruleId: RuleId, direction: 'up' | 'down'): Promise<void> {
+      if (!state.isOnline) {
+        emit({ syncMessage: RULES_OFFLINE_MESSAGE });
+        return;
+      }
       const sorted = [...state.dataset.rules].sort((left, right) => left.priority - right.priority);
       const index = sorted.findIndex((rule) => rule.id === ruleId);
       if (index < 0) {
@@ -2203,6 +2313,23 @@ export function createOfflineController(
       sorted[targetIndex] = currentRule;
 
       const renumbered = renumberRulePriorities(sorted);
+      const apiOutcome = await requestJsonApi(
+        '/api/rules/reorder',
+        'POST',
+        {
+          items: renumbered.map((rule) => ({
+            id: rule.id,
+            priority: rule.priority,
+          })),
+        },
+        'Impossible de réordonner les règles',
+        RULES_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        emit({ syncMessage: apiOutcome.message });
+        return;
+      }
+
       const reapplied = reapplyRulesOnTransactions(state.dataset.transactions, renumbered);
       const nextDataset: ClairFluxDataset = {
         ...state.dataset,
@@ -2216,15 +2343,37 @@ export function createOfflineController(
         dataset: nextDataset,
         syncMessage: 'Ordre de priorité des règles mis à jour.',
       });
+      await syncFromServer();
     },
 
     async toggleRule(ruleId: RuleId): Promise<void> {
+      if (!state.isOnline) {
+        emit({ syncMessage: RULES_OFFLINE_MESSAGE });
+        return;
+      }
+      const targetRule = state.dataset.rules.find((rule) => rule.id === ruleId);
+      if (targetRule === undefined) {
+        return;
+      }
+      const nextActive = !targetRule.is_active;
+      const apiOutcome = await requestJsonApi(
+        `/api/rules/${encodeURIComponent(ruleId)}`,
+        'PATCH',
+        { is_active: nextActive },
+        'Impossible de modifier le statut de la règle',
+        RULES_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        emit({ syncMessage: apiOutcome.message });
+        return;
+      }
+
       const nowIso = nowProvider();
       const nextRules = state.dataset.rules.map((rule): CategorizationRule =>
         rule.id === ruleId
           ? {
               ...rule,
-              is_active: !rule.is_active,
+              is_active: nextActive,
               updated_at: nowIso,
             }
           : rule,
@@ -2243,9 +2392,26 @@ export function createOfflineController(
         dataset: nextDataset,
         syncMessage: 'Statut de la règle mis à jour.',
       });
+      await syncFromServer();
     },
 
     async reapplyRules(): Promise<void> {
+      if (!state.isOnline) {
+        emit({ syncMessage: RULES_OFFLINE_MESSAGE });
+        return;
+      }
+      const apiOutcome = await requestJsonApi(
+        '/api/rules/reapply',
+        'POST',
+        {},
+        'Impossible de réappliquer les règles',
+        RULES_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        emit({ syncMessage: apiOutcome.message });
+        return;
+      }
+
       const result = reapplyRulesOnTransactions(
         state.dataset.transactions,
         state.dataset.rules,
@@ -2261,6 +2427,7 @@ export function createOfflineController(
         dataset: nextDataset,
         syncMessage: `Règles réappliquées : ${result.updatedCount} mise(s) à jour, ${result.skippedManualCount} protégée(s) (manuel/transfert).`,
       });
+      await syncFromServer();
     },
 
     async triggerDriveSync(): Promise<void> {
@@ -2317,6 +2484,7 @@ export function createOfflineController(
         const pullOutcome = await pullCompleteDelta(state.dataset);
         if (pullOutcome.ok) {
           await persistSnapshot(pullOutcome.dataset);
+          const nextDriveStatus = pullOutcome.lastRun?.status ?? 'running';
           const failedSummary =
             pullOutcome.lastRun?.status === 'failed' && pullOutcome.lastRun.error_summary
               ? `Échec synchronisation Drive : ${pullOutcome.lastRun.error_summary}`
@@ -2330,6 +2498,7 @@ export function createOfflineController(
               : null;
           emit({
             dataset: pullOutcome.dataset,
+            lastDriveRunStatus: nextDriveStatus,
             syncMessage:
               failedSummary ??
               archiveWarning ??
@@ -2379,6 +2548,23 @@ export function createOfflineController(
     updateBudgetSettings,
     syncFromServer,
     flushNow,
+    async clearLocalCache(): Promise<void> {
+      try {
+        await store.clearAll();
+      } catch {
+        // Ignore IDB clear failure in memory-only test environments
+      }
+      emit({
+        dataset: initialSeed,
+        lastDriveRunStatus: null,
+        pendingOutboxCount: 0,
+        aiBackfillStatus: null,
+        aiReviewItems: [],
+        aiRuleSuggestions: initialSeed.ai_rule_suggestions ?? [],
+        pendingTransferPairs: [],
+        syncMessage: null,
+      });
+    },
   };
 }
 
@@ -2428,6 +2614,7 @@ export function useOfflineStore(
   }, [controller]);
 
   const currentRunStatus = state.aiBackfillStatus?.run?.status ?? null;
+  const currentDriveRunStatus = state.lastDriveRunStatus;
 
   useEffect(() => {
     const prevStatus = prevRunStatusRef.current;
@@ -2448,13 +2635,87 @@ export function useOfflineStore(
     if (!state.isOnline || currentRunStatus !== 'running') {
       return undefined;
     }
-    const timer = setInterval(() => {
-      void controller.refreshAiStatus();
-    }, 2000);
+    const isDocumentHidden = (): boolean =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startPolling = (): void => {
+      if (timer === null && !isDocumentHidden()) {
+        timer = setInterval(() => {
+          if (!isDocumentHidden()) {
+            void controller.refreshAiStatus();
+          }
+        }, 2000);
+      }
+    };
+    const handleVisibilityChange = (): void => {
+      if (isDocumentHidden()) {
+        stopPolling();
+      } else {
+        void controller.refreshAiStatus();
+        startPolling();
+      }
+    };
+    startPolling();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     return () => {
-      clearInterval(timer);
+      stopPolling();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [controller, currentRunStatus, state.isOnline]);
+
+  useEffect(() => {
+    if (!state.isOnline || currentDriveRunStatus !== 'running') {
+      return undefined;
+    }
+    const isDocumentHidden = (): boolean =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startPolling = (): void => {
+      if (timer === null && !isDocumentHidden()) {
+        timer = setInterval(() => {
+          if (!isDocumentHidden()) {
+            void controller.syncFromServer();
+          }
+        }, 4000);
+      }
+    };
+    const handleVisibilityChange = (): void => {
+      if (isDocumentHidden()) {
+        stopPolling();
+      } else {
+        void controller.syncFromServer();
+        startPolling();
+      }
+    };
+    startPolling();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      stopPolling();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [controller, currentDriveRunStatus, state.isOnline]);
 
   const saveQuickNote = useCallback(
     (transactionId: TransactionId, content: string) =>
@@ -2612,60 +2873,118 @@ export function useOfflineStore(
   );
   const syncFromServer = useCallback(() => controller.syncFromServer(), [controller]);
   const flushNow = useCallback(() => controller.flushNow(), [controller]);
+  const clearLocalCache = useCallback(() => controller.clearLocalCache(), [controller]);
 
-  return {
-    dataset: state.dataset,
-    isOnline: state.isOnline,
-    isSyncingDrive: state.isSyncingDrive,
-    pendingOutboxCount: state.pendingOutboxCount,
-    syncMessage: state.syncMessage,
-    aiBackfillStatus: state.aiBackfillStatus,
-    aiReviewItems: state.aiReviewItems,
-    aiRuleSuggestions: state.aiRuleSuggestions,
-    pendingTransferPairs: state.pendingTransferPairs,
-    isAiLoading: state.isAiLoading,
-    saveQuickNote,
-    updateManualCategory,
-    createCategory,
-    updateCategory,
-    mergeCategory,
-    deleteCategory,
-    saveRule,
-    reorderRule,
-    toggleRule,
-    reapplyRules,
-    triggerDriveSync,
-    refreshAiStatus,
-    triggerAiBackfill,
-    cancelAiBackfill,
-    fetchAiReviewQueue,
-    resolveAiReviewDecisions,
-    acceptAiRuleSuggestion,
-    dismissAiRuleSuggestion,
-    upsertBudgetConfig,
-    applyBudgetConfigsBatch,
-    deleteBudgetConfig,
-    upsertBudgetOverride,
-    createRecurringSeries,
-    updateRecurringSeries,
-    deleteRecurringSeries,
-    upsertBalanceAnchor,
-    deleteBalanceAnchor,
-    reconcileTransfers,
-    resolveTransferPair,
-    unmarkTransferGroup,
-    generateAiMonthlyBrief,
-    getGeminiKeyStatus,
-    updateGeminiKey,
-    resetGeminiKey,
-    testGeminiKey,
-    consolidateRevolutAccounts,
-    mergeAccounts,
-    resolvePendingAccountApproval,
-    updateBudgetSettings,
-    syncFromServer,
-    flushNow,
-  };
+  return useMemo(
+    () => ({
+      dataset: state.dataset,
+      isOnline: state.isOnline,
+      isSyncingDrive: state.isSyncingDrive,
+      pendingOutboxCount: state.pendingOutboxCount,
+      syncMessage: state.syncMessage,
+      aiBackfillStatus: state.aiBackfillStatus,
+      aiReviewItems: state.aiReviewItems,
+      aiRuleSuggestions: state.aiRuleSuggestions,
+      pendingTransferPairs: state.pendingTransferPairs,
+      isAiLoading: state.isAiLoading,
+      saveQuickNote,
+      updateManualCategory,
+      createCategory,
+      updateCategory,
+      mergeCategory,
+      deleteCategory,
+      saveRule,
+      reorderRule,
+      toggleRule,
+      reapplyRules,
+      triggerDriveSync,
+      refreshAiStatus,
+      triggerAiBackfill,
+      cancelAiBackfill,
+      fetchAiReviewQueue,
+      resolveAiReviewDecisions,
+      acceptAiRuleSuggestion,
+      dismissAiRuleSuggestion,
+      upsertBudgetConfig,
+      applyBudgetConfigsBatch,
+      deleteBudgetConfig,
+      upsertBudgetOverride,
+      createRecurringSeries,
+      updateRecurringSeries,
+      deleteRecurringSeries,
+      upsertBalanceAnchor,
+      deleteBalanceAnchor,
+      reconcileTransfers,
+      resolveTransferPair,
+      unmarkTransferGroup,
+      generateAiMonthlyBrief,
+      getGeminiKeyStatus,
+      updateGeminiKey,
+      resetGeminiKey,
+      testGeminiKey,
+      consolidateRevolutAccounts,
+      mergeAccounts,
+      resolvePendingAccountApproval,
+      updateBudgetSettings,
+      syncFromServer,
+      flushNow,
+      clearLocalCache,
+    }),
+    [
+      state.dataset,
+      state.isOnline,
+      state.isSyncingDrive,
+      state.pendingOutboxCount,
+      state.syncMessage,
+      state.aiBackfillStatus,
+      state.aiReviewItems,
+      state.aiRuleSuggestions,
+      state.pendingTransferPairs,
+      state.isAiLoading,
+      saveQuickNote,
+      updateManualCategory,
+      createCategory,
+      updateCategory,
+      mergeCategory,
+      deleteCategory,
+      saveRule,
+      reorderRule,
+      toggleRule,
+      reapplyRules,
+      triggerDriveSync,
+      refreshAiStatus,
+      triggerAiBackfill,
+      cancelAiBackfill,
+      fetchAiReviewQueue,
+      resolveAiReviewDecisions,
+      acceptAiRuleSuggestion,
+      dismissAiRuleSuggestion,
+      upsertBudgetConfig,
+      applyBudgetConfigsBatch,
+      deleteBudgetConfig,
+      upsertBudgetOverride,
+      createRecurringSeries,
+      updateRecurringSeries,
+      deleteRecurringSeries,
+      upsertBalanceAnchor,
+      deleteBalanceAnchor,
+      reconcileTransfers,
+      resolveTransferPair,
+      unmarkTransferGroup,
+      generateAiMonthlyBrief,
+      getGeminiKeyStatus,
+      updateGeminiKey,
+      resetGeminiKey,
+      testGeminiKey,
+      consolidateRevolutAccounts,
+      mergeAccounts,
+      resolvePendingAccountApproval,
+      updateBudgetSettings,
+      syncFromServer,
+      flushNow,
+      clearLocalCache,
+    ],
+  );
 }
 
 export { reapplyRulesOnTransactions };

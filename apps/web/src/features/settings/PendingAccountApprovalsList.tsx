@@ -7,7 +7,7 @@ import {
   type PendingAccountApproval,
   type ResolvePendingAccountApprovalBody,
 } from '@clairflux/shared';
-import { memo, useMemo, useState, type ReactElement } from 'react';
+import { memo, useId, useMemo, useState, type ReactElement } from 'react';
 import type { ResolvePendingApprovalActionResult } from '../../offline/useOfflineStore';
 import { ACCOUNT_TYPE_LABELS, BANK_LABELS } from '../dashboard/types';
 
@@ -53,6 +53,10 @@ const ApprovalCardRow = memo(function ApprovalCardRow({
   );
   const [newNickname, setNewNickname] = useState<string>(() => approval.detected_name);
   const [newAccountType, setNewAccountType] = useState<AccountType>(() => approval.account_type);
+  const fieldBaseId = useId();
+  const targetSelectId = `${fieldBaseId}-target`;
+  const nicknameInputId = `${fieldBaseId}-nickname`;
+  const typeSelectId = `${fieldBaseId}-type`;
 
   const effectiveTargetId = useMemo(() => {
     if (compatibleAccounts.some((acc) => acc.id === selectedTargetId)) {
@@ -68,10 +72,8 @@ const ApprovalCardRow = memo(function ApprovalCardRow({
       style={{
         display: 'grid',
         gap: '12px',
-        padding: '14px',
-        borderRadius: 'var(--radius-control)',
-        border: '1px solid var(--border-strong)',
-        background: 'var(--bg-surface)',
+        paddingBlock: '14px',
+        borderBlockStart: '1px solid var(--border-subtle)',
       }}
       aria-label={`Compte en attente : ${approval.detected_name}`}
     >
@@ -118,10 +120,8 @@ const ApprovalCardRow = memo(function ApprovalCardRow({
       {approval.sample_transactions.length > 0 ? (
         <div
           style={{
-            padding: '10px 12px',
-            borderRadius: 'var(--radius-control)',
-            background: 'var(--bg-canvas)',
-            border: '1px solid var(--border-subtle)',
+            paddingBlock: '8px',
+            borderBlockStart: '1px dashed var(--border-subtle)',
             display: 'grid',
             gap: '4px',
             fontSize: '0.8rem',
@@ -154,50 +154,55 @@ const ApprovalCardRow = memo(function ApprovalCardRow({
         </div>
       ) : null}
 
-      <div style={{ display: 'grid', gap: '10px' }}>
+      <div style={{ display: 'grid', gap: '12px' }}>
         {/* Action 1 : Joindre à un compte existant */}
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            gap: '8px',
-            alignItems: 'center',
-          }}
-        >
-          <select
-            className="cf-field-input"
-            style={{ flex: '1 1 220px' }}
-            aria-label={`Compte existant à joindre pour ${approval.detected_name}`}
-            disabled={controlsDisabled || compatibleAccounts.length === 0}
-            value={effectiveTargetId}
-            onChange={(event) => setSelectedTargetId(event.target.value)}
-          >
-            {compatibleAccounts.length === 0 ? (
-              <option value="">Aucun compte compatible</option>
-            ) : (
-              compatibleAccounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>
-                  {acc.nickname} · {acc.external_ref_masked} (
-                  {formatMoney(acc.current_balance_cents, acc.currency)})
-                </option>
-              ))
-            )}
-          </select>
-          <button
-            type="button"
-            className="cf-btn"
-            disabled={controlsDisabled || compatibleAccounts.length === 0 || effectiveTargetId === ''}
-            onClick={() => {
-              if (effectiveTargetId !== '') {
-                void onResolve(approval.id, {
-                  action: 'merge_existing',
-                  target_account_id: effectiveTargetId as AccountId,
-                });
-              }
+        <div style={{ display: 'grid', gap: '6px' }}>
+          <label htmlFor={targetSelectId} className="cf-field-label">
+            Joindre à un compte existant ({approval.detected_name})
+          </label>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '8px',
+              alignItems: 'center',
             }}
           >
-            Joindre à un compte existant
-          </button>
+            <select
+              id={targetSelectId}
+              className="cf-field-input"
+              style={{ flex: '1 1 220px' }}
+              disabled={controlsDisabled || compatibleAccounts.length === 0}
+              value={effectiveTargetId}
+              onChange={(event) => setSelectedTargetId(event.target.value)}
+            >
+              {compatibleAccounts.length === 0 ? (
+                <option value="">Aucun compte compatible</option>
+              ) : (
+                compatibleAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.nickname} · {acc.external_ref_masked} (
+                    {formatMoney(acc.current_balance_cents, acc.currency)})
+                  </option>
+                ))
+              )}
+            </select>
+            <button
+              type="button"
+              className="cf-btn"
+              disabled={controlsDisabled || compatibleAccounts.length === 0 || effectiveTargetId === ''}
+              onClick={() => {
+                if (effectiveTargetId !== '') {
+                  void onResolve(approval.id, {
+                    action: 'merge_existing',
+                    target_account_id: effectiveTargetId as AccountId,
+                  });
+                }
+              }}
+            >
+              Joindre à un compte existant
+            </button>
+          </div>
         </div>
 
         {compatibleAccounts.length === 0 ? (
@@ -213,32 +218,41 @@ const ApprovalCardRow = memo(function ApprovalCardRow({
             display: 'flex',
             flexWrap: 'wrap',
             gap: '8px',
-            alignItems: 'center',
+            alignItems: 'flex-end',
           }}
         >
-          <input
-            type="text"
-            className="cf-field-input"
-            style={{ flex: '1 1 180px' }}
-            aria-label={`Nom du nouveau compte pour ${approval.detected_name}`}
-            value={newNickname}
-            maxLength={80}
-            disabled={controlsDisabled}
-            onChange={(event) => setNewNickname(event.target.value)}
-          />
-          <select
-            className="cf-field-input"
-            aria-label={`Type du nouveau compte pour ${approval.detected_name}`}
-            value={newAccountType}
-            disabled={controlsDisabled}
-            onChange={(event) => setNewAccountType(event.target.value as AccountType)}
-          >
-            {ACCOUNT_TYPE_OPTIONS.map((typeOption) => (
-              <option key={typeOption} value={typeOption}>
-                {ACCOUNT_TYPE_LABELS[typeOption]}
-              </option>
-            ))}
-          </select>
+          <div className="cf-field-group" style={{ flex: '1 1 180px' }}>
+            <label htmlFor={nicknameInputId} className="cf-field-label">
+              Nom du nouveau compte
+            </label>
+            <input
+              id={nicknameInputId}
+              type="text"
+              className="cf-field-input"
+              value={newNickname}
+              maxLength={80}
+              disabled={controlsDisabled}
+              onChange={(event) => setNewNickname(event.target.value)}
+            />
+          </div>
+          <div className="cf-field-group">
+            <label htmlFor={typeSelectId} className="cf-field-label">
+              Type de compte
+            </label>
+            <select
+              id={typeSelectId}
+              className="cf-field-input"
+              value={newAccountType}
+              disabled={controlsDisabled}
+              onChange={(event) => setNewAccountType(event.target.value as AccountType)}
+            >
+              {ACCOUNT_TYPE_OPTIONS.map((typeOption) => (
+                <option key={typeOption} value={typeOption}>
+                  {ACCOUNT_TYPE_LABELS[typeOption]}
+                </option>
+              ))}
+            </select>
+          </div>
           <button
             type="button"
             className="cf-btn cf-btn-primary"

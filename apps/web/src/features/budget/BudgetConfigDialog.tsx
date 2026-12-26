@@ -12,14 +12,11 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type MouseEvent,
   type ReactElement,
 } from 'react';
 import type { BudgetActionResult } from '../../offline/useOfflineStore';
-import {
-  CategoryTwoLevelSelect,
-  isDialogBackdropClickOutside,
-} from '../ledger/CategorySelectors';
+import { useBackdropDismiss } from '../../ui/useBackdropDismiss';
+import { CategoryTwoLevelSelect } from '../ledger/CategorySelectors';
 
 export type BudgetConfigDialogRequest =
   | { readonly kind: 'create'; readonly defaultMonth: BudgetMonth; readonly defaultCurrency: Currency }
@@ -116,11 +113,7 @@ export const BudgetConfigDialog = memo(function BudgetConfigDialog({
     onClose();
   };
 
-  const handleBackdropClick = (event: MouseEvent<HTMLDialogElement>): void => {
-    if (isDialogBackdropClickOutside(event, dialogRef.current)) {
-      closeSafely();
-    }
-  };
+  const backdropDismiss = useBackdropDismiss(dialogRef, closeSafely);
 
   const parsedLimitNumber = Number(limitText.replace(',', '.'));
   const limitCents = Number.isFinite(parsedLimitNumber) ? Math.round(parsedLimitNumber * 100) : 0;
@@ -137,12 +130,19 @@ export const BudgetConfigDialog = memo(function BudgetConfigDialog({
     if (!request || !isOnline || submitting) return;
     setErrorMessage(null);
 
-    if (
-      (request.kind === 'create' && categoryId.trim().length === 0) ||
-      limitCents <= 0 ||
-      (rolloverEnabled && !/^\d{4}-(0[1-9]|1[0-2])$/u.test(rolloverStartMonth.trim()))
-    ) {
+    const missingCategory = request.kind === 'create' && categoryId.trim().length === 0;
+    const invalidLimit = limitCents <= 0;
+    const invalidStartMonth =
+      rolloverEnabled && !/^\d{4}-(0[1-9]|1[0-2])$/u.test(rolloverStartMonth.trim());
+
+    if (missingCategory || invalidLimit || invalidStartMonth) {
       setSubmittedInvalid(true);
+      const focusTargetId = missingCategory
+        ? categorySelectId
+        : invalidLimit
+          ? limitInputId
+          : startMonthInputId;
+      document.getElementById(focusTargetId)?.focus();
       return;
     }
 
@@ -192,7 +192,7 @@ export const BudgetConfigDialog = memo(function BudgetConfigDialog({
       className="cf-dialog cf-dialog--modal"
       style={{ padding: 0 }}
       aria-labelledby={titleId}
-      onClick={handleBackdropClick}
+      {...backdropDismiss}
       onCancel={(e) => {
         e.preventDefault();
         closeSafely();
@@ -236,7 +236,7 @@ export const BudgetConfigDialog = memo(function BudgetConfigDialog({
                 }}
               />
               {isCategoryInvalid ? (
-                <span className="cf-field-error" style={{ display: 'flex' }}>
+                <span id={`${categorySelectId}-error`} className="cf-field-error" style={{ display: 'flex' }}>
                   Sélectionnez une catégorie ou sous-catégorie.
                 </span>
               ) : null}
@@ -258,10 +258,11 @@ export const BudgetConfigDialog = memo(function BudgetConfigDialog({
                 onChange={(e) => setLimitText(e.target.value)}
                 onBlur={() => setTouched(true)}
                 aria-invalid={isLimitInvalid}
+                aria-describedby={isLimitInvalid ? `${limitInputId}-error` : undefined}
                 className={`cf-field-input tabular-amount ${isLimitInvalid ? 'user-invalid-fallback' : ''}`}
                 placeholder="Ex. 450.00"
               />
-              <span className="cf-field-error">Saisissez un montant strictement positif.</span>
+              <span id={`${limitInputId}-error`} className="cf-field-error">Saisissez un montant strictement positif.</span>
             </div>
 
             <div className="cf-field-group">
@@ -304,9 +305,10 @@ export const BudgetConfigDialog = memo(function BudgetConfigDialog({
                   onChange={(e) => setRolloverStartMonth(e.target.value)}
                   onBlur={() => setTouched(true)}
                   aria-invalid={isStartMonthInvalid}
+                  aria-describedby={isStartMonthInvalid ? `${startMonthInputId}-error` : undefined}
                   className={`cf-field-input tabular-amount ${isStartMonthInvalid ? 'user-invalid-fallback' : ''}`}
                 />
-                <span className="cf-field-error">Format attendu : YYYY-MM.</span>
+                <span id={`${startMonthInputId}-error`} className="cf-field-error">Format attendu : YYYY-MM.</span>
               </div>
 
               <div className="cf-field-group">

@@ -14,14 +14,11 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type MouseEvent,
   type ReactElement,
 } from 'react';
 import type { RecurringActionResult } from '../../offline/useOfflineStore';
-import {
-  CategoryTwoLevelSelect,
-  isDialogBackdropClickOutside,
-} from '../ledger/CategorySelectors';
+import { useBackdropDismiss } from '../../ui/useBackdropDismiss';
+import { CategoryTwoLevelSelect } from '../ledger/CategorySelectors';
 
 export type RecurringSeriesDialogRequest =
   | { readonly kind: 'create'; readonly defaultDate: string; readonly defaultCurrency: Currency }
@@ -129,11 +126,7 @@ export const RecurringSeriesDialog = memo(function RecurringSeriesDialog({
     onClose();
   };
 
-  const handleBackdropClick = (event: MouseEvent<HTMLDialogElement>): void => {
-    if (isDialogBackdropClickOutside(event, dialogRef.current)) {
-      closeSafely();
-    }
-  };
+  const backdropDismiss = useBackdropDismiss(dialogRef, closeSafely);
 
   const parsedAmount = Number(amountText.replace(',', '.'));
   const absCents = Number.isFinite(parsedAmount) ? Math.round(parsedAmount * 100) : 0;
@@ -147,12 +140,18 @@ export const RecurringSeriesDialog = memo(function RecurringSeriesDialog({
     if (!request || !isOnline || submitting) return;
     setErrorMessage(null);
 
-    if (
-      displayName.trim().length === 0 ||
-      absCents <= 0 ||
-      !/^\d{4}-\d{2}-\d{2}$/u.test(nextDate.trim())
-    ) {
+    const missingName = displayName.trim().length === 0;
+    const invalidAmount = absCents <= 0;
+    const invalidDate = !/^\d{4}-\d{2}-\d{2}$/u.test(nextDate.trim());
+
+    if (missingName || invalidAmount || invalidDate) {
       setSubmittedInvalid(true);
+      const focusTargetId = missingName
+        ? nameInputId
+        : invalidAmount
+          ? amountInputId
+          : dateInputId;
+      document.getElementById(focusTargetId)?.focus();
       return;
     }
 
@@ -205,7 +204,7 @@ export const RecurringSeriesDialog = memo(function RecurringSeriesDialog({
       className="cf-dialog"
       style={{ padding: 0 }}
       aria-labelledby={titleId}
-      onClick={handleBackdropClick}
+      {...backdropDismiss}
       onCancel={(e) => {
         e.preventDefault();
         closeSafely();
@@ -247,10 +246,11 @@ export const RecurringSeriesDialog = memo(function RecurringSeriesDialog({
               onChange={(e) => setDisplayName(e.target.value)}
               onBlur={() => setTouched(true)}
               aria-invalid={isNameInvalid}
+              aria-describedby={isNameInvalid ? `${nameInputId}-error` : undefined}
               className={`cf-field-input ${isNameInvalid ? 'user-invalid-fallback' : ''}`}
               placeholder="Ex. Assurance Habitation"
             />
-            <span className="cf-field-error">Saisissez un libellé valide.</span>
+            <span id={`${nameInputId}-error`} className="cf-field-error">Saisissez un libellé valide.</span>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 2fr) minmax(0, 1fr)', gap: '12px' }}>
@@ -268,10 +268,11 @@ export const RecurringSeriesDialog = memo(function RecurringSeriesDialog({
                 onChange={(e) => setAmountText(e.target.value)}
                 onBlur={() => setTouched(true)}
                 aria-invalid={isAmountInvalid}
+                aria-describedby={isAmountInvalid ? `${amountInputId}-error` : undefined}
                 className={`cf-field-input tabular-amount ${isAmountInvalid ? 'user-invalid-fallback' : ''}`}
                 placeholder="Ex. 239.50"
               />
-              <span className="cf-field-error">Montant strictement positif requis.</span>
+              <span id={`${amountInputId}-error`} className="cf-field-error">Montant strictement positif requis.</span>
             </div>
 
             <div className="cf-field-group">
@@ -344,9 +345,10 @@ export const RecurringSeriesDialog = memo(function RecurringSeriesDialog({
                 onChange={(e) => setNextDate(e.target.value)}
                 onBlur={() => setTouched(true)}
                 aria-invalid={isDateInvalid}
+                aria-describedby={isDateInvalid ? `${dateInputId}-error` : undefined}
                 className={`cf-field-input tabular-amount ${isDateInvalid ? 'user-invalid-fallback' : ''}`}
               />
-              <span className="cf-field-error">Date YYYY-MM-DD requise.</span>
+              <span id={`${dateInputId}-error`} className="cf-field-error">Date YYYY-MM-DD requise.</span>
             </div>
 
             <div className="cf-field-group">

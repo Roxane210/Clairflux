@@ -96,13 +96,13 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     <aside className="cf-rail" aria-label="Navigation principale">
       <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
         <div>
-          <h2 className="cf-rail-title">ClairFlux</h2>
+          <div className="cf-rail-title">ClairFlux</div>
           <p className="cf-rail-meta">
             BoursoBank · Revolut
           </p>
         </div>
 
-        <nav className="cf-rail-nav">
+        <nav className="cf-rail-nav" aria-label="Onglets principaux">
           {NAV_ITEMS.map((item) => {
             const isCurrent = item.tab.kind === activeTab.kind;
             const showOutbox = item.tab.kind === 'sync' && pendingOutboxCount > 0;

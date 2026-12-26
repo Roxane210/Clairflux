@@ -10,11 +10,10 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type MouseEvent,
   type ReactElement,
 } from 'react';
 import type { BudgetActionResult } from '../../offline/useOfflineStore';
-import { isDialogBackdropClickOutside } from '../ledger/CategorySelectors';
+import { useBackdropDismiss } from '../../ui/useBackdropDismiss';
 
 export interface BudgetOverrideDialogRequest {
   readonly item: BudgetPlanItem;
@@ -85,11 +84,7 @@ export const BudgetOverrideDialog = memo(function BudgetOverrideDialog({
     onClose();
   };
 
-  const handleBackdropClick = (event: MouseEvent<HTMLDialogElement>): void => {
-    if (isDialogBackdropClickOutside(event, dialogRef.current)) {
-      closeSafely();
-    }
-  };
+  const backdropDismiss = useBackdropDismiss(dialogRef, closeSafely);
 
   const handleResetRolloverToZero = (): void => {
     if (!request) return;
@@ -115,11 +110,13 @@ export const BudgetOverrideDialog = memo(function BudgetOverrideDialog({
     if (!request || !isOnline || submitting) return;
     setErrorMessage(null);
 
-    if (
-      (parsedOverride !== null && (!Number.isFinite(parsedOverride) || parsedOverride < 0)) ||
-      !Number.isFinite(parsedAdjustment)
-    ) {
+    const invalidOverride =
+      parsedOverride !== null && (!Number.isFinite(parsedOverride) || parsedOverride < 0);
+    const invalidAdjustment = !Number.isFinite(parsedAdjustment);
+
+    if (invalidOverride || invalidAdjustment) {
       setSubmittedInvalid(true);
+      document.getElementById(invalidOverride ? limitInputId : adjustmentInputId)?.focus();
       return;
     }
 
@@ -145,7 +142,7 @@ export const BudgetOverrideDialog = memo(function BudgetOverrideDialog({
       className="cf-dialog cf-dialog--modal"
       style={{ padding: 0 }}
       aria-labelledby={titleId}
-      onClick={handleBackdropClick}
+      {...backdropDismiss}
       onCancel={(e) => {
         e.preventDefault();
         closeSafely();
@@ -186,10 +183,11 @@ export const BudgetOverrideDialog = memo(function BudgetOverrideDialog({
               value={overrideLimitText}
               onChange={(e) => setOverrideLimitText(e.target.value)}
               aria-invalid={isOverrideInvalid}
+              aria-describedby={isOverrideInvalid ? `${limitInputId}-error` : undefined}
               className={`cf-field-input tabular-amount ${isOverrideInvalid ? 'user-invalid-fallback' : ''}`}
               placeholder="Défaut mensuel conservé si vide"
             />
-            <span className="cf-field-error">Le plafond doit être positif ou nul.</span>
+            <span id={`${limitInputId}-error`} className="cf-field-error">Le plafond doit être positif ou nul.</span>
           </div>
 
           <div className="cf-field-group">
@@ -206,6 +204,7 @@ export const BudgetOverrideDialog = memo(function BudgetOverrideDialog({
                 value={adjustmentText}
                 onChange={(e) => setAdjustmentText(e.target.value)}
                 aria-invalid={isAdjustmentInvalid}
+                aria-describedby={isAdjustmentInvalid ? `${adjustmentInputId}-error` : undefined}
                 className={`cf-field-input tabular-amount ${isAdjustmentInvalid ? 'user-invalid-fallback' : ''}`}
                 style={{ flex: '1 1 140px' }}
               />
@@ -218,7 +217,7 @@ export const BudgetOverrideDialog = memo(function BudgetOverrideDialog({
                 Remettre le report à zéro
               </button>
             </div>
-            <span className="cf-field-error">Veuillez saisir un nombre valide.</span>
+            <span id={`${adjustmentInputId}-error`} className="cf-field-error">Veuillez saisir un nombre valide.</span>
           </div>
 
           <div className="cf-field-group">

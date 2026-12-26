@@ -25,6 +25,7 @@ import { buildGroupedCategoryOptions } from './CategorySelectors';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_PATH = resolve(CURRENT_DIR, '../../../index.html');
+const APP_CSS_PATH = resolve(CURRENT_DIR, '../../styles/app.css');
 const MAIN_TSX_PATH = resolve(CURRENT_DIR, '../../main.tsx');
 const BUILD_APK_SH_PATH = resolve(CURRENT_DIR, '../../../../../scripts/build-apk.sh');
 
@@ -47,7 +48,7 @@ function makeCustomCategory(overrides: Partial<Category> = {}): Category {
 
 describe('Lot 1 — Pixel 8, Catégories 2 niveaux & Garde Hors-Ligne', () => {
   it('configure index.html pour Pixel 8 Portrait/Paysage (90°/270°) tout en préservant les règles Baseline', () => {
-    const html = readFileSync(INDEX_HTML_PATH, 'utf8');
+    const html = `${readFileSync(INDEX_HTML_PATH, 'utf8')}\n${readFileSync(APP_CSS_PATH, 'utf8')}`;
 
     expect(html).toContain('viewport-fit=cover');
     expect(html).toContain('interactive-widget=resizes-content');

@@ -10,6 +10,7 @@ import {
   type ResolveAiReviewDecision,
   type ResolveTransferPairBody,
   type Transaction,
+  UNCATEGORIZED_CATEGORY_ID,
 } from '@clairflux/shared';
 import { memo, useMemo, useState, type ReactElement } from 'react';
 import type { AiActionResult, TransferActionResult } from '../../offline/useOfflineStore';
@@ -74,7 +75,15 @@ export const AiReviewTab = memo(function AiReviewTab({
     () => new Map<string, Account>(accounts.map((acc) => [acc.id, acc])),
     [accounts],
   );
-  const highConfidenceItems = useMemo(() => items.filter((item) => item.ai_confidence_bp >= 8000), [items]);
+  const highConfidenceItems = useMemo(
+    () =>
+      items.filter(
+        (item) =>
+          item.ai_confidence_bp >= 8000 &&
+          item.suggested_category_id !== UNCATEGORIZED_CATEGORY_ID,
+      ),
+    [items],
+  );
   const pendingSuggestions = useMemo(() => suggestions.filter((sug) => sug.status === 'pending'), [suggestions]);
   const isDisabled = !isOnline || isAiLoading;
 
@@ -99,11 +108,23 @@ export const AiReviewTab = memo(function AiReviewTab({
     setEditingTxId(item.transaction_id);
   };
 
-  const handleApplyOverride = (item: AiReviewItem): void => {
+  const handleApplyOverride = (item: AiReviewItem, createRule = false): void => {
     const pair = pairByTx[item.transaction_id];
     if (isDisabled || !pair) return;
+    const pattern = extractMerchantPatternForRule(item.clean_label);
     void onResolveDecisions([
-      { transaction_id: item.transaction_id, action: 'override', category_id: pair.category_id, subcategory_id: pair.subcategory_id },
+      {
+        transaction_id: item.transaction_id,
+        action: 'override',
+        category_id: pair.category_id,
+        subcategory_id: pair.subcategory_id,
+        ...(createRule
+          ? {
+              create_rule: true,
+              ...(pattern !== null ? { rule_pattern: pattern } : {}),
+            }
+          : {}),
+      },
     ]).then((res) => {
       if (res.ok) setEditingTxId(null);
     });
@@ -202,14 +223,22 @@ export const AiReviewTab = memo(function AiReviewTab({
                         }}
                       />
                     </div>
-                    <button type="button" className="cf-btn cf-btn-primary" disabled={isDisabled || !pairByTx[item.transaction_id]} onClick={() => handleApplyOverride(item)}>
+                    <button type="button" className="cf-btn cf-btn-primary" disabled={isDisabled || !pairByTx[item.transaction_id]} onClick={() => handleApplyOverride(item, false)}>
                       Appliquer
+                    </button>
+                    <button type="button" className="cf-btn" disabled={isDisabled || !pairByTx[item.transaction_id]} onClick={() => handleApplyOverride(item, true)}>
+                      Appliquer + Règle
                     </button>
                   </div>
                 ) : null}
 
                 <div style={WRAP_GAP}>
-                  <button type="button" className="cf-btn cf-btn-primary" disabled={isDisabled} onClick={() => void onResolveDecisions([{ transaction_id: item.transaction_id, action: 'accept' }])}>
+                  <button
+                    type="button"
+                    className="cf-btn cf-btn-primary"
+                    disabled={isDisabled || item.suggested_category_id === UNCATEGORIZED_CATEGORY_ID}
+                    onClick={() => void onResolveDecisions([{ transaction_id: item.transaction_id, action: 'accept' }])}
+                  >
                     Valider
                   </button>
                   <button type="button" className="cf-btn" disabled={isDisabled} aria-expanded={isEditing} onClick={() => handleOpenOverride(item)}>
@@ -218,7 +247,7 @@ export const AiReviewTab = memo(function AiReviewTab({
                   <button
                     type="button"
                     className="cf-btn"
-                    disabled={isDisabled}
+                    disabled={isDisabled || item.suggested_category_id === UNCATEGORIZED_CATEGORY_ID}
                     onClick={() =>
                       void onResolveDecisions([
                         { transaction_id: item.transaction_id, action: 'accept', create_rule: true, ...(pattern !== null ? { rule_pattern: pattern } : {}) },

@@ -259,10 +259,19 @@ export const TransferReconciliationPanel = memo(function TransferReconciliationP
 
       {reconciledGroups.length > 0 ? (
         <details style={{ padding: '12px 16px', borderBlockEnd: '1px solid var(--border-subtle)' }}>
-          <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: '0.875rem' }}>
+          <summary
+            style={{
+              cursor: 'pointer',
+              fontWeight: 600,
+              fontSize: '0.875rem',
+              minBlockSize: '44px',
+              display: 'flex',
+              alignItems: 'center',
+            }}
+          >
             Virements réconciliés ({reconciledGroups.length} paire(s) annulable(s))
           </summary>
-          <div style={{ display: 'grid', gap: '8px', marginBlockStart: '10px' }}>
+          <div style={{ display: 'grid', gap: '8px', marginBlockStart: '6px' }}>
             {reconciledGroups.map(({ groupId, txs }) => (
               <div
                 key={groupId}
@@ -272,9 +281,8 @@ export const TransferReconciliationPanel = memo(function TransferReconciliationP
                   justifyContent: 'space-between',
                   alignItems: 'center',
                   gap: '8px',
-                  padding: '8px 10px',
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 'var(--radius-control)',
+                  paddingBlock: '8px',
+                  borderBlockStart: '1px solid var(--border-subtle)',
                   fontSize: '0.8125rem',
                 }}
               >

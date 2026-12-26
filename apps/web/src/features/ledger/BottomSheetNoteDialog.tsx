@@ -7,19 +7,17 @@ import {
 } from '@clairflux/shared';
 import {
   memo,
+  useCallback,
   useEffect,
   useId,
   useRef,
   useState,
   type FormEvent,
-  type MouseEvent,
   type ReactElement,
 } from 'react';
 import { ACCOUNT_TYPE_LABELS, BANK_LABELS } from '../dashboard/types';
-import {
-  GroupedCategorySelectOptions,
-  isDialogBackdropClickOutside,
-} from './CategorySelectors';
+import { useBackdropDismiss } from '../../ui/useBackdropDismiss';
+import { GroupedCategorySelectOptions } from './CategorySelectors';
 
 export interface BottomSheetNoteDialogProps {
   readonly transaction: Transaction | null;
@@ -57,12 +55,14 @@ export const BottomSheetNoteDialog = memo(function BottomSheetNoteDialog({
   const [category, setCategory] = useState(transaction?.category ?? 'Alimentation');
   const [isInternalTransfer, setIsInternalTransfer] = useState(transaction?.is_internal_transfer ?? false);
   const [noteSavedOffline, setNoteSavedOffline] = useState(false);
+  const [liveFeedback, setLiveFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     setNoteText(currentNote);
     setCategory(transaction?.category ?? 'Alimentation');
     setIsInternalTransfer(transaction?.is_internal_transfer ?? false);
     setNoteSavedOffline(false);
+    setLiveFeedback(null);
   }, [transaction, currentNote]);
 
   useEffect(() => {
@@ -77,30 +77,36 @@ export const BottomSheetNoteDialog = memo(function BottomSheetNoteDialog({
     }
   }, [transaction]);
 
-  const closeSafely = (): void => {
+  const closeSafely = useCallback((): void => {
     if (dialogRef.current) {
       dialogRef.current.returnValue = '';
     }
     onClose();
-  };
+  }, [onClose]);
 
-  const handleBackdropClick = (event: MouseEvent<HTMLDialogElement>): void => {
-    if (isDialogBackdropClickOutside(event, dialogRef.current)) {
-      closeSafely();
-    }
-  };
+  const backdropDismiss = useBackdropDismiss(dialogRef, closeSafely);
 
   const handleNoteSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     if (!transaction) return;
     onSaveQuickNote(transaction.id, noteText.trim());
     setNoteSavedOffline(!isOnline);
+    setLiveFeedback(
+      isOnline
+        ? 'Note enregistrée et synchronisée.'
+        : "Enregistré localement dans l'outbox — synchro auto au retour réseau",
+    );
   };
 
   const handleCategorySubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     if (!transaction) return;
     onUpdateCategory(transaction.id, category, isInternalTransfer);
+    setLiveFeedback(
+      isOnline
+        ? `Catégorie « ${category} » mise à jour.`
+        : `Catégorie « ${category} » enregistrée hors-ligne (outbox).`,
+    );
   };
 
   const accountLabel = account
@@ -115,7 +121,7 @@ export const BottomSheetNoteDialog = memo(function BottomSheetNoteDialog({
       className="cf-dialog"
       style={{ padding: 0 }}
       aria-labelledby={titleId}
-      onClick={handleBackdropClick}
+      {...backdropDismiss}
       onCancel={(e) => {
         e.preventDefault();
         closeSafely();
@@ -175,13 +181,22 @@ export const BottomSheetNoteDialog = memo(function BottomSheetNoteDialog({
               />
             </div>
             <button type="submit" className="cf-btn cf-btn-primary">Enregistrer la note</button>
-            {!isOnline ? (
-              <p role="status" style={{ fontSize: '0.8125rem', color: 'var(--warning)' }}>
-                {noteSavedOffline
-                  ? "Enregistré localement dans l'outbox — synchro auto au retour réseau"
-                  : "Mode hors-ligne : enregistré localement dans l'outbox — synchro auto au retour réseau"}
-              </p>
-            ) : null}
+            <p
+              role="status"
+              aria-live="polite"
+              style={{
+                fontSize: '0.8125rem',
+                color: !isOnline ? 'var(--warning)' : 'var(--accent)',
+                minBlockSize: liveFeedback !== null || !isOnline ? 'auto' : '0px',
+              }}
+            >
+              {liveFeedback ??
+                (!isOnline
+                  ? noteSavedOffline
+                    ? "Enregistré localement dans l'outbox — synchro auto au retour réseau"
+                    : "Mode hors-ligne : enregistré localement dans l'outbox — synchro auto au retour réseau"
+                  : '')}
+            </p>
           </form>
 
           <form

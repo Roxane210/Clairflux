@@ -1,15 +1,7 @@
 import {
-  DEFAULT_FRENCH_CATEGORY_PACK,
-  addMonthsToBudgetMonth,
-  buildStatisticalBudgetProposals,
-  computeBudgetPlanForMonth,
-  computeBudgetTable,
-  computeBudgetYearPlan,
-  computeSavingsGoalProrataCents,
   formatMoney,
   toCents,
   type Account,
-  type BudgetAlertStatus,
   type BudgetConfig,
   type BudgetHistoryWindow,
   type BudgetMonarchGroup,
@@ -33,6 +25,24 @@ import {
   type UpsertBudgetOverrideBody,
 } from '@clairflux/shared';
 import {
+  DEFAULT_FRENCH_CATEGORY_PACK,
+  addMonthsToBudgetMonth,
+  buildStatisticalBudgetProposals,
+  computeBudgetPlanForMonth,
+  computeBudgetTable,
+  computeBudgetYearPlan,
+  computeSavingsGoalProrataCents,
+} from '@clairflux/shared';
+import { resolveCategorySubtreeNames } from './budgetNavigation';
+export { resolveCategorySubtreeNames };
+import {
+  BudgetYearMatrix,
+  MONTH_FULL_LABELS,
+  MONTH_SHORT_LABELS,
+  formatYearCellAriaLabel,
+} from './BudgetYearMatrix';
+export { MONTH_FULL_LABELS, formatYearCellAriaLabel };
+import {
   Suspense,
   lazy,
   memo,
@@ -44,6 +54,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from 'react';
 import type {
@@ -110,76 +121,10 @@ export interface BudgetSectionProps {
   readonly onDeleteRecurringSeries?: ((id: string) => Promise<RecurringActionResult>) | undefined;
 }
 
-const MONTH_SHORT_LABELS = [
-  'Janv.',
-  'Fév.',
-  'Mars',
-  'Avr.',
-  'Mai',
-  'Juin',
-  'Juil.',
-  'Août',
-  'Sept.',
-  'Oct.',
-  'Nov.',
-  'Déc.',
-] as const;
-
-export const MONTH_FULL_LABELS = [
-  'Janvier',
-  'Février',
-  'Mars',
-  'Avril',
-  'Mai',
-  'Juin',
-  'Juillet',
-  'Août',
-  'Septembre',
-  'Octobre',
-  'Novembre',
-  'Décembre',
-] as const;
-
-export function formatYearCellAriaLabel(
-  categoryName: string,
-  monthIndex: number,
-  year: string,
-): string {
-  const monthLabel = MONTH_FULL_LABELS[monthIndex] ?? String(monthIndex + 1);
-  return `${categoryName} — ${monthLabel} ${year} : modifier l'exception mensuelle`;
-}
-
-export function resolveCategorySubtreeNames(
-  categoryId: string,
-  fallbackName: string,
-  categories: readonly Category[],
-): readonly string[] {
-  const target = categories.find((cat) => cat.id === categoryId);
-  const names = new Set<string>();
-  if (target !== undefined) {
-    names.add(target.name);
-    for (const child of categories) {
-      if (child.parent_id === target.id) {
-        names.add(child.name);
-      }
-    }
-  }
-  if (names.size === 0 && fallbackName.trim().length > 0) {
-    names.add(fallbackName.trim());
-  }
-  return [...names];
-}
-
 const PILLAR_LABELS: Readonly<Record<BudgetMonarchGroup, string>> = {
   fixed: 'Charges fixes',
   variable: 'Dépenses variables',
   non_monthly: 'Non-mensuelles',
-};
-
-const ALERT_STATUS_LABELS: Readonly<Record<BudgetAlertStatus, string>> = {
-  ok: 'OK',
-  warning: 'Vigilance',
-  exceeded: 'Dépassé',
 };
 
 function formatSignedMoney(cents: number, currency: Currency): string {
@@ -220,57 +165,6 @@ function resolveBudgetScope(
   if (bankFilter === 'boursobank') return 'bank:boursobank';
   if (bankFilter === 'revolut') return 'bank:revolut';
   return 'all_eur';
-}
-
-function computeAnnualAlertStatus(row: BudgetYearRow): BudgetAlertStatus {
-  if (row.annual_available_cents < 0) return 'exceeded';
-  if (
-    row.annual_budgeted_cents > 0 &&
-    row.annual_spent_cents / row.annual_budgeted_cents >= 0.8
-  ) {
-    return 'warning';
-  }
-  return 'ok';
-}
-
-function GaugeIcon({ status }: { readonly status: BudgetAlertStatus }): ReactElement {
-  if (status === 'exceeded') {
-    return (
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="7" stroke="currentColor" strokeWidth="1.6" />
-        <path
-          d="M8 4.2v4.3M8 11.4v.4"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  if (status === 'warning') {
-    return (
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path
-          d="M8 2L14.5 13.2H1.5L8 2Z"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M8 6.2v3.3M8 11.4v.3"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="8" cy="8" r="7" stroke="currentColor" strokeWidth="1.6" />
-      <path d="M5 8.2l2 2 4-4.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-    </svg>
-  );
 }
 
 function RolloverBreakdownBody({ item }: { readonly item: BudgetPlanItem }): ReactElement {
@@ -372,6 +266,10 @@ export const BudgetSection = memo(function BudgetSection({
   const [openRolloverConfigId, setOpenRolloverConfigId] = useState<string | null>(null);
   const rolloverPopoverId = useId();
   const rolloverPopoverRef = useRef<HTMLDivElement | null>(null);
+  const lastPopoverTriggerRef = useRef<HTMLElement | null>(null);
+  const budgetTabBaseId = useId();
+  const planTabRef = useRef<HTMLButtonElement | null>(null);
+  const recurringTabRef = useRef<HTMLButtonElement | null>(null);
   const historySelectId = useId();
   const customStartId = useId();
   const customEndId = useId();
@@ -475,6 +373,8 @@ export const BudgetSection = memo(function BudgetSection({
     return out;
   }, [budgetConfigs, displayCurrency, draftMonthlyLimits, savedConfigByCategoryId]);
 
+  const deferredConfigs = useDeferredValue(effectiveConfigs);
+
   const tableSnapshot = useMemo(
     () =>
       computeBudgetTable({
@@ -486,7 +386,7 @@ export const BudgetSection = memo(function BudgetSection({
         historyWindow,
         scope: deferredBudgetScope,
         categories: effectiveCategories,
-        configs: effectiveConfigs,
+        configs: deferredConfigs,
         overrides: budgetMonthlyOverrides,
         transactions,
         accounts,
@@ -500,7 +400,7 @@ export const BudgetSection = memo(function BudgetSection({
       historyWindow,
       deferredBudgetScope,
       effectiveCategories,
-      effectiveConfigs,
+      deferredConfigs,
       budgetMonthlyOverrides,
       transactions,
       accounts,
@@ -513,7 +413,7 @@ export const BudgetSection = memo(function BudgetSection({
         month: deferredMonth,
         scope: deferredBudgetScope,
         categories: effectiveCategories,
-        configs: effectiveConfigs,
+        configs: deferredConfigs,
         overrides: budgetMonthlyOverrides,
         transactions,
         accounts,
@@ -522,7 +422,7 @@ export const BudgetSection = memo(function BudgetSection({
       deferredMonth,
       deferredBudgetScope,
       effectiveCategories,
-      effectiveConfigs,
+      deferredConfigs,
       budgetMonthlyOverrides,
       transactions,
       accounts,
@@ -536,7 +436,7 @@ export const BudgetSection = memo(function BudgetSection({
             year: selectedYear,
             scope: deferredBudgetScope,
             categories: effectiveCategories,
-            configs: effectiveConfigs,
+            configs: deferredConfigs,
             overrides: budgetMonthlyOverrides,
             transactions,
             accounts,
@@ -547,7 +447,7 @@ export const BudgetSection = memo(function BudgetSection({
       selectedYear,
       deferredBudgetScope,
       effectiveCategories,
-      effectiveConfigs,
+      deferredConfigs,
       budgetMonthlyOverrides,
       transactions,
       accounts,
@@ -823,6 +723,9 @@ export const BudgetSection = memo(function BudgetSection({
 
   const handleToggleRolloverPopover = useCallback(
     (item: BudgetPlanItem): void => {
+      if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+        lastPopoverTriggerRef.current = document.activeElement;
+      }
       const isOpen = openRolloverConfigId === item.budget_config_id;
       if (supportsNativePopover) {
         if (isOpen) {
@@ -841,6 +744,42 @@ export const BudgetSection = memo(function BudgetSection({
     [openRolloverConfigId, supportsNativePopover],
   );
 
+  const handleCloseRolloverPopover = useCallback((): void => {
+    if (supportsNativePopover) {
+      rolloverPopoverRef.current?.hidePopover?.();
+    }
+    setOpenRolloverConfigId(null);
+    lastPopoverTriggerRef.current?.focus();
+  }, [supportsNativePopover]);
+
+  const handleTabListKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+      let target: BudgetSubTab | null = null;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        target = currentSubTab === 'plan' ? 'recurring' : 'plan';
+      } else if (event.key === 'Home') {
+        target = 'plan';
+      } else if (event.key === 'End') {
+        target = 'recurring';
+      }
+      if (target !== null) {
+        event.preventDefault();
+        handleSelectSubTab(target);
+        if (target === 'plan') {
+          planTabRef.current?.focus();
+        } else {
+          recurringTabRef.current?.focus();
+        }
+      }
+    },
+    [currentSubTab, handleSelectSubTab],
+  );
+
+  const handleSelectYearMonthColumn = useCallback((targetMonth: BudgetMonth): void => {
+    setSelectedMonth(targetMonth);
+    setPeriodMode('month');
+  }, []);
+
   const fallbackRecurringAction = useCallback(
     async (): Promise<RecurringActionResult> => ({
       ok: false,
@@ -854,24 +793,41 @@ export const BudgetSection = memo(function BudgetSection({
     tableSnapshot.summary.total_expense_actual_signed_cents,
   );
 
+  const planTabId = `${budgetTabBaseId}-tab-plan`;
+  const recurringTabId = `${budgetTabBaseId}-tab-recurring`;
+  const budgetPanelId = `${budgetTabBaseId}-panel`;
+
   return (
     <>
       <section className="cf-surface" aria-labelledby="budget-heading">
-        <div className="cf-subtabs" role="tablist" aria-label="Sous-onglets Budget">
+        <div
+          className="cf-subtabs"
+          role="tablist"
+          aria-label="Sous-onglets Budget"
+          onKeyDown={handleTabListKeyDown}
+        >
           <button
+            ref={planTabRef}
+            id={planTabId}
             type="button"
             role="tab"
             className="cf-subtab-btn"
             aria-selected={currentSubTab === 'plan'}
+            aria-controls={budgetPanelId}
+            tabIndex={currentSubTab === 'plan' ? 0 : -1}
             onClick={() => handleSelectSubTab('plan')}
           >
             Plan budgétaire
           </button>
           <button
+            ref={recurringTabRef}
+            id={recurringTabId}
             type="button"
             role="tab"
             className="cf-subtab-btn"
             aria-selected={currentSubTab === 'recurring'}
+            aria-controls={budgetPanelId}
+            tabIndex={currentSubTab === 'recurring' ? 0 : -1}
             onClick={() => handleSelectSubTab('recurring')}
           >
             Récurrents &amp; Calendrier
@@ -1342,6 +1298,11 @@ export const BudgetSection = memo(function BudgetSection({
         ) : null}
       </section>
 
+      <div
+        id={budgetPanelId}
+        role="tabpanel"
+        aria-labelledby={currentSubTab === 'plan' ? planTabId : recurringTabId}
+      >
       {currentSubTab === 'recurring' ? (
         <Suspense
           fallback={
@@ -1389,227 +1350,23 @@ export const BudgetSection = memo(function BudgetSection({
           </section>
 
           {yearPlan !== null && yearPlan.rows.length > 0 ? (
-            <section
-              className="cf-surface cf-budget-year-container"
-              aria-label={`Matrice budgétaire ${selectedYear}`}
-            >
-              <div style={{ padding: '16px', borderBlockEnd: '1px solid var(--border-subtle)' }}>
-                <h3 style={{ fontSize: '1rem' }}>Vue Année {selectedYear} (12 mois)</h3>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-                  Cliquez sur une cellule mensuelle pour éditer directement son exception ou sur une
-                  catégorie pour voir ses opérations.
-                </p>
-              </div>
-              <div className="cf-budget-year-wrap cf-budget-year-desktop">
-                <table className="cf-table cf-budget-year-table">
-                  <thead>
-                    <tr>
-                      <th>Catégorie</th>
-                      {yearPlan.months.map((m, idx) => (
-                        <th key={m}>
-                          <button
-                            type="button"
-                            className="cf-touch-target"
-                            style={{
-                              border: 0,
-                              background: 'transparent',
-                              font: 'inherit',
-                              color: 'inherit',
-                              cursor: 'pointer',
-                              padding: 0,
-                            }}
-                            onClick={() => {
-                              setSelectedMonth(m);
-                              setPeriodMode('month');
-                            }}
-                          >
-                            {MONTH_SHORT_LABELS[idx] ?? m}
-                          </button>
-                        </th>
-                      ))}
-                      <th>Total annuel</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {yearPlan.rows.map((row) => {
-                      const annualStatus = computeAnnualAlertStatus(row);
-                      const rowLabel = row.is_subcap_under_budgeted_parent
-                        ? `↳ ${row.category_name}`
-                        : row.category_name;
-                      return (
-                        <tr key={row.budget_config_id}>
-                          <td
-                            style={{
-                              fontWeight: row.is_subcap_under_budgeted_parent ? 400 : 600,
-                            }}
-                          >
-                            {onNavigateToTransactions !== undefined ? (
-                              <button
-                                type="button"
-                                className="cf-link-btn"
-                                onClick={() => handleSelectRowForTransactions(row)}
-                              >
-                                {rowLabel}
-                              </button>
-                            ) : (
-                              rowLabel
-                            )}
-                          </td>
-                          {row.months.map((cell, monthIdx) => (
-                            <td key={cell.month} className="tabular-amount">
-                              <button
-                                type="button"
-                                className="cf-budget-year-cell-btn tabular-amount"
-                                disabled={!isOnline}
-                                aria-label={formatYearCellAriaLabel(
-                                  row.category_name,
-                                  monthIdx,
-                                  selectedYear,
-                                )}
-                                onClick={() => handleOpenYearCellOverride(row, cell.month)}
-                              >
-                                <div>{formatMoney(toCents(cell.spent_cents), currency)}</div>
-                                <div
-                                  style={{
-                                    fontSize: '0.75rem',
-                                    color:
-                                      cell.available_cents < 0
-                                        ? 'var(--danger)'
-                                        : 'var(--text-secondary)',
-                                  }}
-                                >
-                                  / {formatMoney(toCents(cell.effective_limit_cents), currency)}
-                                </div>
-                                {cell.alert_status === 'warning' ||
-                                cell.alert_status === 'exceeded' ? (
-                                  <div
-                                    className="cf-budget-status"
-                                    data-level={cell.alert_status}
-                                    style={{ fontSize: '0.7rem', justifyContent: 'flex-end' }}
-                                  >
-                                    <GaugeIcon status={cell.alert_status} />
-                                    <span>{ALERT_STATUS_LABELS[cell.alert_status]}</span>
-                                  </div>
-                                ) : null}
-                              </button>
-                            </td>
-                          ))}
-                          <td className="tabular-amount" style={{ fontWeight: 700 }}>
-                            <div>{formatMoney(toCents(row.annual_spent_cents), currency)}</div>
-                            <div
-                              style={{
-                                fontSize: '0.75rem',
-                                color:
-                                  row.annual_available_cents < 0
-                                    ? 'var(--danger)'
-                                    : 'var(--text-secondary)',
-                              }}
-                            >
-                              / {formatMoney(toCents(row.annual_budgeted_cents), currency)}
-                            </div>
-                            {annualStatus === 'warning' || annualStatus === 'exceeded' ? (
-                              <div
-                                className="cf-budget-status"
-                                data-level={annualStatus}
-                                style={{ fontSize: '0.7rem', justifyContent: 'flex-end' }}
-                              >
-                                <GaugeIcon status={annualStatus} />
-                                <span>{ALERT_STATUS_LABELS[annualStatus]}</span>
-                              </div>
-                            ) : null}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="cf-budget-year-mobile">
-                {yearPlan.rows.map((row) => {
-                  const annualStatus = computeAnnualAlertStatus(row);
-                  const rowLabel = row.is_subcap_under_budgeted_parent
-                    ? `↳ ${row.category_name}`
-                    : row.category_name;
-                  return (
-                    <details key={`mobile-${row.budget_config_id}`} className="cf-cat-group-details">
-                      <summary className="cf-cat-group-summary">
-                        <span style={{ overflowWrap: 'anywhere' }}>{rowLabel}</span>
-                        <span
-                          className="tabular-amount"
-                          style={{
-                            fontSize: '0.8125rem',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                          }}
-                        >
-                          <span>
-                            {formatMoney(toCents(row.annual_spent_cents), currency)} /{' '}
-                            {formatMoney(toCents(row.annual_budgeted_cents), currency)}
-                          </span>
-                          {annualStatus === 'warning' || annualStatus === 'exceeded' ? (
-                            <span className="cf-budget-status" data-level={annualStatus}>
-                              <GaugeIcon status={annualStatus} />
-                            </span>
-                          ) : null}
-                        </span>
-                      </summary>
-
-                      <div className="cf-budget-year-mobile-grid">
-                        {row.months.map((cell, monthIdx) => (
-                          <button
-                            key={`mobile-cell-${row.budget_config_id}-${cell.month}`}
-                            type="button"
-                            className="cf-budget-year-mobile-btn tabular-amount"
-                            disabled={!isOnline}
-                            aria-label={formatYearCellAriaLabel(
-                              row.category_name,
-                              monthIdx,
-                              selectedYear,
-                            )}
-                            onClick={() => handleOpenYearCellOverride(row, cell.month)}
-                          >
-                            <span style={{ fontWeight: 700, fontSize: '0.78rem' }}>
-                              {MONTH_SHORT_LABELS[monthIdx] ?? cell.month}
-                            </span>
-                            <span style={{ fontSize: '0.78rem' }}>
-                              {formatMoney(toCents(cell.spent_cents), currency)}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: '0.72rem',
-                                color:
-                                  cell.available_cents < 0
-                                    ? 'var(--danger)'
-                                    : 'var(--text-secondary)',
-                              }}
-                            >
-                              / {formatMoney(toCents(cell.effective_limit_cents), currency)}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-
-                      {onNavigateToTransactions !== undefined ? (
-                        <div style={{ padding: '0 16px 14px' }}>
-                          <button
-                            type="button"
-                            className="cf-btn"
-                            onClick={() => handleSelectRowForTransactions(row)}
-                          >
-                            Voir les opérations ({selectedYear})
-                          </button>
-                        </div>
-                      ) : null}
-                    </details>
-                  );
-                })}
-              </div>
-            </section>
+            <BudgetYearMatrix
+              yearPlan={yearPlan}
+              selectedYear={selectedYear}
+              currency={currency}
+              isOnline={isOnline}
+              onSelectMonthColumn={handleSelectYearMonthColumn}
+              onOpenCellOverride={handleOpenYearCellOverride}
+              onSelectRowForTransactions={
+                onNavigateToTransactions !== undefined
+                  ? handleSelectRowForTransactions
+                  : undefined
+              }
+            />
           ) : null}
         </>
       )}
+      </div>
 
       {supportsNativePopover ? (
         <div
@@ -1617,17 +1374,47 @@ export const BudgetSection = memo(function BudgetSection({
           id={rolloverPopoverId}
           popover="auto"
           className="cf-popover"
+          aria-label="Détail du report budgétaire"
           onToggle={(event) => {
             if ('newState' in event.nativeEvent && event.nativeEvent.newState === 'closed') {
               setOpenRolloverConfigId(null);
             }
           }}
         >
-          {activeRolloverItem ? <RolloverBreakdownBody item={activeRolloverItem} /> : null}
+          {activeRolloverItem ? (
+            <>
+              <RolloverBreakdownBody item={activeRolloverItem} />
+              <div style={{ marginBlockStart: '10px', display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="cf-btn"
+                  style={{ minBlockSize: '44px' }}
+                  onClick={handleCloseRolloverPopover}
+                >
+                  Fermer
+                </button>
+              </div>
+            </>
+          ) : null}
         </div>
       ) : activeRolloverItem !== null ? (
-        <div id={rolloverPopoverId} role="region" className="cf-popover-fallback">
+        <div
+          id={rolloverPopoverId}
+          role="region"
+          aria-label="Détail du report budgétaire"
+          className="cf-popover-fallback"
+        >
           <RolloverBreakdownBody item={activeRolloverItem} />
+          <div style={{ marginBlockStart: '10px', display: 'flex', justifyContent: 'flex-end' }}>
+            <button
+              type="button"
+              className="cf-btn"
+              style={{ minBlockSize: '44px' }}
+              onClick={handleCloseRolloverPopover}
+            >
+              Fermer
+            </button>
+          </div>
         </div>
       ) : null}
 

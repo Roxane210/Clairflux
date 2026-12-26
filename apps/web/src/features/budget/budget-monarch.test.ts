@@ -25,6 +25,7 @@ import { BudgetSection } from './BudgetSection';
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_PATH = resolve(CURRENT_DIR, '../../../index.html');
+const APP_CSS_PATH = resolve(CURRENT_DIR, '../../styles/app.css');
 const MAIN_TSX_PATH = resolve(CURRENT_DIR, '../../main.tsx');
 
 const ROOT_ALIM_ID = 'c1000000-0000-4000-8000-000000000040';
@@ -66,7 +67,7 @@ function makeBudgetOverride(overrides: Partial<BudgetMonthlyOverride> = {}): Bud
 
 describe('Lot 3 — Onglet Budget Monarch, Rollover, Vue Année & 4 Onglets', () => {
   it('expose les 4 onglets principaux (Synthèse, Budget, Transactions, Synchro) et la grille 4 colonnes mobile', () => {
-    const html = readFileSync(INDEX_HTML_PATH, 'utf8');
+    const html = `${readFileSync(INDEX_HTML_PATH, 'utf8')}\n${readFileSync(APP_CSS_PATH, 'utf8')}`;
     expect(html).toContain('grid-template-columns: repeat(4, minmax(0, 1fr))');
     expect(html).toContain('--mobile-nav-height: 64px');
     expect(html).toContain('[popover].cf-popover');

@@ -263,6 +263,32 @@ export const DashboardCharts = memo(function DashboardCharts({
                 </AreaChart>
               </ResponsiveContainer>
             </div>
+
+            <details style={{ fontSize: '0.8125rem' }}>
+              <summary className="cf-btn" style={{ display: 'inline-flex', alignItems: 'center', width: 'fit-content' }}>
+                Données détaillées du solde cumulé (tableau accessible)
+              </summary>
+              <div className="cf-table-wrap" style={{ marginBlockStart: '8px' }}>
+                <table className="cf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Période</th>
+                      <th scope="col" style={{ textAlign: 'end' }}>Solde cumulé ({displayCurrency})</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {balanceSeries.map((pt) => (
+                      <tr key={pt.month}>
+                        <td>{pt.label}</td>
+                        <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                          {formatMoney(pt.closing_balance_cents, displayCurrency)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
           </section>
 
           <section className="cf-surface cf-chart-card" aria-labelledby="chart-expenses-title">
@@ -342,6 +368,40 @@ export const DashboardCharts = memo(function DashboardCharts({
                 </AreaChart>
               </ResponsiveContainer>
             </div>
+
+            <details style={{ fontSize: '0.8125rem' }}>
+              <summary className="cf-btn" style={{ display: 'inline-flex', alignItems: 'center', width: 'fit-content' }}>
+                Données détaillées des dépenses (tableau accessible)
+              </summary>
+              <div className="cf-table-wrap" style={{ marginBlockStart: '8px' }}>
+                <table className="cf-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Période</th>
+                      <th scope="col" style={{ textAlign: 'end' }}>Dépenses ({displayCurrency})</th>
+                      <th scope="col" style={{ textAlign: 'end' }}>Période M-1</th>
+                      <th scope="col" style={{ textAlign: 'end' }}>Moyenne 3M</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {expenseSeries.map((pt) => (
+                      <tr key={pt.label}>
+                        <td>{pt.label}</td>
+                        <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                          {formatMoney(pt.amountCents, displayCurrency)}
+                        </td>
+                        <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                          {formatMoney(pt.prevMonthCents, displayCurrency)}
+                        </td>
+                        <td className="tabular-amount" style={{ textAlign: 'end' }}>
+                          {formatMoney(pt.avg3mCents, displayCurrency)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
 
             {latestExpensePoint ? (
               <div

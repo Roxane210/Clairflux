@@ -73,6 +73,33 @@ export type SubmitLoginOutcome =
 // Environment & Bearer Token Store (Android APK Native Fallback)
 // ============================================================================
 
+const CAPACITOR_BEARER_PREF_KEY = 'clairflux_android_bearer_token';
+
+interface CapacitorPreferencesPluginLike {
+  get?(options: { key: string }): Promise<{ value?: string | null | undefined }>;
+  set?(options: { key: string; value: string }): Promise<void>;
+  remove?(options: { key: string }): Promise<void>;
+}
+
+function getCapacitorPreferencesPlugin(): CapacitorPreferencesPluginLike | null {
+  if (typeof globalThis === 'undefined') {
+    return null;
+  }
+  const capacitor: unknown = Reflect.get(globalThis, 'Capacitor');
+  if (typeof capacitor !== 'object' || capacitor === null) {
+    return null;
+  }
+  const plugins: unknown = Reflect.get(capacitor, 'Plugins');
+  if (typeof plugins !== 'object' || plugins === null) {
+    return null;
+  }
+  const prefs: unknown = Reflect.get(plugins, 'Preferences');
+  if (typeof prefs !== 'object' || prefs === null) {
+    return null;
+  }
+  return prefs as CapacitorPreferencesPluginLike;
+}
+
 let activeBearerToken: string | null = null;
 
 export function getActiveBearerToken(): string | null {
@@ -80,7 +107,37 @@ export function getActiveBearerToken(): string | null {
 }
 
 export function setActiveBearerToken(token: string | null): void {
-  activeBearerToken = token !== null && token.trim().length > 0 ? token.trim() : null;
+  const normalized = token !== null && token.trim().length > 0 ? token.trim() : null;
+  activeBearerToken = normalized;
+  if (detectClientKind() === 'android') {
+    const prefs = getCapacitorPreferencesPlugin();
+    if (prefs !== null) {
+      if (normalized !== null && typeof prefs.set === 'function') {
+        void prefs.set({ key: CAPACITOR_BEARER_PREF_KEY, value: normalized }).catch(() => {});
+      } else if (normalized === null && typeof prefs.remove === 'function') {
+        void prefs.remove({ key: CAPACITOR_BEARER_PREF_KEY }).catch(() => {});
+      }
+    }
+  }
+}
+
+export async function restorePersistedBearerToken(): Promise<void> {
+  if (activeBearerToken !== null || detectClientKind() !== 'android') {
+    return;
+  }
+  const prefs = getCapacitorPreferencesPlugin();
+  if (prefs === null || typeof prefs.get !== 'function') {
+    return;
+  }
+  try {
+    const res = await prefs.get({ key: CAPACITOR_BEARER_PREF_KEY });
+    const val = typeof res.value === 'string' ? res.value.trim() : '';
+    if (val.length > 0) {
+      activeBearerToken = val;
+    }
+  } catch {
+    // Ignore native Preferences read failures
+  }
 }
 
 export function detectClientKind(): 'web' | 'android' {

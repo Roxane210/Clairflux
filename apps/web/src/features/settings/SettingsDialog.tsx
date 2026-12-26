@@ -18,7 +18,6 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type MouseEvent,
   type ReactElement,
 } from 'react';
 import type {
@@ -28,8 +27,8 @@ import type {
   ResolvePendingApprovalActionResult,
   TestGeminiKeyActionResult,
 } from '../../offline/useOfflineStore';
+import { useBackdropDismiss } from '../../ui/useBackdropDismiss';
 import { BANK_LABELS } from '../dashboard/types';
-import { isDialogBackdropClickOutside } from '../ledger/CategorySelectors';
 import { PendingAccountApprovalsList } from './PendingAccountApprovalsList';
 
 export interface SettingsDialogProps {
@@ -189,11 +188,7 @@ export const SettingsDialog = memo(function SettingsDialog({
     };
   }, [open, isOnline, onGetGeminiKeyStatus]);
 
-  const handleBackdropClick = (event: MouseEvent<HTMLDialogElement>): void => {
-    if (isDialogBackdropClickOutside(event, dialogRef.current)) {
-      onClose();
-    }
-  };
+  const backdropDismiss = useBackdropDismiss(dialogRef, onClose);
 
   const handleTestKey = async (): Promise<void> => {
     setGeminiFeedback(null);
@@ -308,14 +303,16 @@ export const SettingsDialog = memo(function SettingsDialog({
     <dialog
       ref={dialogRef}
       className="cf-dialog cf-dialog--modal"
+      style={{ padding: 0 }}
       aria-labelledby={titleId}
+      {...backdropDismiss}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
       }}
-      onClick={handleBackdropClick}
+      onClose={onClose}
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+      <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
         <header
           style={{
             display: 'flex',
@@ -342,10 +339,8 @@ export const SettingsDialog = memo(function SettingsDialog({
           style={{
             display: 'grid',
             gap: '12px',
-            padding: '14px',
-            borderRadius: 'var(--radius-control)',
-            border: '1px solid var(--border-subtle)',
-            background: 'var(--bg-canvas)',
+            paddingBlockStart: '14px',
+            borderBlockStart: '1px solid var(--border-subtle)',
           }}
         >
           <div style={{ display: 'grid', gap: '4px' }}>
@@ -360,10 +355,9 @@ export const SettingsDialog = memo(function SettingsDialog({
             style={{
               display: 'grid',
               gap: '4px',
-              padding: '10px 12px',
-              borderRadius: 'var(--radius-control)',
-              border: '1px solid var(--border-subtle)',
-              background: 'var(--bg-surface)',
+              paddingBlock: '8px',
+              borderBlockStart: '1px dashed var(--border-subtle)',
+              borderBlockEnd: '1px dashed var(--border-subtle)',
               fontSize: '0.8125rem',
             }}
           >
@@ -433,6 +427,7 @@ export const SettingsDialog = memo(function SettingsDialog({
                 <button
                   type="button"
                   className="cf-btn"
+                  aria-label="Afficher la clé API en clair"
                   aria-pressed={showKey}
                   disabled={isBusy}
                   onClick={() => setShowKey((prev) => !prev)}
@@ -476,10 +471,8 @@ export const SettingsDialog = memo(function SettingsDialog({
           style={{
             display: 'grid',
             gap: '10px',
-            padding: '14px',
-            borderRadius: 'var(--radius-control)',
-            border: '1px solid var(--border-subtle)',
-            background: 'var(--bg-canvas)',
+            paddingBlockStart: '14px',
+            borderBlockStart: '1px solid var(--border-subtle)',
           }}
         >
           <div style={{ display: 'grid', gap: '4px' }}>
@@ -526,10 +519,8 @@ export const SettingsDialog = memo(function SettingsDialog({
             style={{
               display: 'grid',
               gap: '10px',
-              padding: '14px',
-              borderRadius: 'var(--radius-control)',
-              border: '1px solid var(--border-subtle)',
-              background: 'var(--bg-canvas)',
+              paddingBlockStart: '14px',
+              borderBlockStart: '1px solid var(--border-subtle)',
             }}
           >
             <div style={{ display: 'grid', gap: '4px' }}>
@@ -555,10 +546,8 @@ export const SettingsDialog = memo(function SettingsDialog({
             style={{
               display: 'grid',
               gap: '12px',
-              padding: '14px',
-              borderRadius: 'var(--radius-control)',
-              border: '1px solid var(--border-subtle)',
-              background: 'var(--bg-canvas)',
+              paddingBlockStart: '14px',
+              borderBlockStart: '1px solid var(--border-subtle)',
             }}
           >
             <div style={{ display: 'grid', gap: '4px' }}>
@@ -713,10 +702,9 @@ export const SettingsDialog = memo(function SettingsDialog({
             {mergePreview !== null ? (
               <div
                 style={{
-                  padding: '10px 12px',
-                  borderRadius: 'var(--radius-control)',
-                  border: '1px solid var(--border-strong)',
-                  background: 'var(--bg-surface)',
+                  paddingBlock: '10px',
+                  borderBlockStart: '1px solid var(--border-control, var(--border-strong))',
+                  borderBlockEnd: '1px solid var(--border-control, var(--border-strong))',
                   fontSize: '0.8125rem',
                   display: 'grid',
                   gap: '4px',

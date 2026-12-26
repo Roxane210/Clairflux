@@ -227,13 +227,20 @@ export function applyDeltaToDataset(
     }
   }
 
-  const driveFiles =
-    delta.drive_sync_status.files.length > 0 || reset
-      ? delta.drive_sync_status.files
-      : current.driveFiles;
+  const driveFileMap = new Map(
+    (reset ? [] : current.driveFiles).map((file) => [file.drive_file_id, file] as const),
+  );
+  for (const file of delta.drive_sync_status.files) {
+    driveFileMap.set(file.drive_file_id, file);
+  }
+  const driveFiles = [...driveFileMap.values()];
 
   const sortedTransactions = [...txMap.values()].sort((left, right) =>
-    right.booking_date.localeCompare(left.booking_date),
+    left.booking_date < right.booking_date
+      ? 1
+      : left.booking_date > right.booking_date
+        ? -1
+        : 0,
   );
   const sortedRules = [...ruleMap.values()].sort((left, right) => left.priority - right.priority);
   const sortedCategories = [...categoryMap.values()].sort((left, right) =>
@@ -394,7 +401,7 @@ export function applyDeltaToDataset(
     ...(nextLatestAiBrief !== undefined ? { latestAiBrief: nextLatestAiBrief } : {}),
     budgets: current.budgets,
     driveFiles,
-    revision: delta.latest_revision,
+    revision: delta.has_more ? delta.batch_end_revision : delta.latest_revision,
     syncedAt: delta.server_time,
   };
 }
@@ -492,27 +499,25 @@ function serializeOutboxBatch(batch: readonly OutboxMutation[]): {
   return { wireMutations, wireToParentId, parentExpectedCount };
 }
 
-export async function flushOutbox(
+async function flushOutboxBatchInternal(
   store: OfflineStore,
   apiBaseUrl: string,
-  fetcher: FetchLike = defaultFetch,
-): Promise<FlushOutboxResult> {
-  const allMutations = await store.listOutbox();
-  const batch = allMutations.filter(
-    (item) => item.status === 'pending' || item.status === 'failed',
-  );
-
-  if (batch.length === 0) {
-    return {
-      ok: true,
-      appliedCount: 0,
-      duplicateCount: 0,
-      rejectedCount: 0,
-      remainingCount: allMutations.length,
-      latestRevision: null,
-    };
-  }
-
+  fetcher: FetchLike,
+  batch: readonly OutboxMutation[],
+): Promise<
+  | {
+      readonly ok: true;
+      readonly appliedCount: number;
+      readonly duplicateCount: number;
+      readonly rejectedCount: number;
+      readonly latestRevision: number | null;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly status?: number | undefined;
+    }
+> {
   const batchIds = batch.map((item) => item.client_mutation_id);
   await store.updateOutboxStatus(batchIds, 'syncing');
 
@@ -534,25 +539,42 @@ export async function flushOutbox(
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Erreur réseau lors du flush outbox.';
     await store.updateOutboxStatus(batchIds, 'pending', message);
-    const remaining = await store.listOutbox();
-    return {
-      ok: false,
-      message,
-      remainingCount: remaining.length,
-    };
+    return { ok: false, message };
   }
 
   if (!response.ok) {
-    const retryable = response.status >= 500 || response.status === 429;
+    const retryable =
+      response.status === 401 || response.status === 429 || response.status >= 500;
     const message = `Échec synchronisation outbox (HTTP ${response.status}).`;
+
+    // Poison-pill isolation: if a multi-item batch fails with 4xx, probe 1-by-1 so valid mutations commit
+    if (!retryable && batch.length > 1) {
+      await store.updateOutboxStatus(batchIds, 'pending');
+      let appliedCount = 0;
+      let duplicateCount = 0;
+      let rejectedCount = 0;
+      let latestRevision: number | null = null;
+      for (const singleItem of batch) {
+        const singleRes = await flushOutboxBatchInternal(store, apiBaseUrl, fetcher, [singleItem]);
+        if (singleRes.ok) {
+          appliedCount += singleRes.appliedCount;
+          duplicateCount += singleRes.duplicateCount;
+          rejectedCount += singleRes.rejectedCount;
+          if (
+            singleRes.latestRevision !== null &&
+            (latestRevision === null || singleRes.latestRevision > latestRevision)
+          ) {
+            latestRevision = singleRes.latestRevision;
+          }
+        } else {
+          rejectedCount += 1;
+        }
+      }
+      return { ok: true, appliedCount, duplicateCount, rejectedCount, latestRevision };
+    }
+
     await store.updateOutboxStatus(batchIds, retryable ? 'pending' : 'failed', message);
-    const remaining = await store.listOutbox();
-    return {
-      ok: false,
-      message,
-      remainingCount: remaining.length,
-      status: response.status,
-    };
+    return { ok: false, message, status: response.status };
   }
 
   let rawJson: unknown;
@@ -561,26 +583,14 @@ export async function flushOutbox(
   } catch {
     const message = 'Réponse JSON invalide depuis POST /api/sync/delta.';
     await store.updateOutboxStatus(batchIds, 'pending', message);
-    const remaining = await store.listOutbox();
-    return {
-      ok: false,
-      message,
-      remainingCount: remaining.length,
-      status: response.status,
-    };
+    return { ok: false, message, status: response.status };
   }
 
   const parsed = PostSyncDeltaResponseSchema.safeParse(rawJson);
   if (!parsed.success) {
     const message = 'Acquittement POST /api/sync/delta invalide.';
     await store.updateOutboxStatus(batchIds, 'pending', message);
-    const remaining = await store.listOutbox();
-    return {
-      ok: false,
-      message,
-      remainingCount: remaining.length,
-      status: response.status,
-    };
+    return { ok: false, message, status: response.status };
   }
 
   let appliedCount = 0;
@@ -640,14 +650,52 @@ export async function flushOutbox(
     );
   }
 
-  const remaining = await store.listOutbox();
   return {
     ok: true,
     appliedCount,
     duplicateCount,
     rejectedCount,
-    remainingCount: remaining.length,
     latestRevision: parsed.data.latest_revision ?? null,
+  };
+}
+
+export async function flushOutbox(
+  store: OfflineStore,
+  apiBaseUrl: string,
+  fetcher: FetchLike = defaultFetch,
+): Promise<FlushOutboxResult> {
+  const allMutations = await store.listOutbox();
+  const batch = allMutations.filter((item) => item.status === 'pending');
+
+  if (batch.length === 0) {
+    return {
+      ok: true,
+      appliedCount: 0,
+      duplicateCount: 0,
+      rejectedCount: 0,
+      remainingCount: allMutations.length,
+      latestRevision: null,
+    };
+  }
+
+  const result = await flushOutboxBatchInternal(store, apiBaseUrl, fetcher, batch);
+  const remaining = await store.listOutbox();
+  if (!result.ok) {
+    return {
+      ok: false,
+      message: result.message,
+      remainingCount: remaining.length,
+      status: result.status,
+    };
+  }
+
+  return {
+    ok: true,
+    appliedCount: result.appliedCount,
+    duplicateCount: result.duplicateCount,
+    rejectedCount: result.rejectedCount,
+    remainingCount: remaining.length,
+    latestRevision: result.latestRevision,
   };
 }
 
@@ -669,7 +717,43 @@ export function canTriggerDriveSync(isOnline: boolean): DriveSyncGuardResult {
 // Pure Retroactive Rule Engine (Respects is_manual_category & transfer locks)
 // ============================================================================
 
-function matchesRulePattern(rule: CategorizationRule, tx: Transaction): boolean {
+const NESTED_QUANTIFIER_PATTERN =
+  /(?:\([^)]*[+*][^)]*\)\s*[+*?{])|(?:[+*]\s*[+*?])/u;
+
+export function isSafeRegexPattern(pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (trimmed.length === 0 || trimmed.length > 120) {
+    return false;
+  }
+  return !NESTED_QUANTIFIER_PATTERN.test(trimmed);
+}
+
+interface CompiledRuleEntry {
+  readonly rule: CategorizationRule;
+  readonly upperPattern: string;
+  readonly regex: RegExp | null;
+}
+
+function compileRuleEntry(rule: CategorizationRule): CompiledRuleEntry | null {
+  const pattern = rule.pattern.trim();
+  if (pattern.length === 0) {
+    return null;
+  }
+  if (rule.match_mode === 'regex') {
+    if (!isSafeRegexPattern(pattern)) {
+      return null;
+    }
+    try {
+      return { rule, upperPattern: '', regex: new RegExp(pattern, 'i') };
+    } catch {
+      return null;
+    }
+  }
+  return { rule, upperPattern: pattern.toUpperCase(), regex: null };
+}
+
+function matchesCompiledRule(entry: CompiledRuleEntry, tx: Transaction): boolean {
+  const { rule } = entry;
   if (rule.bank_filter !== null && rule.bank_filter !== tx.bank) {
     return false;
   }
@@ -681,31 +765,15 @@ function matchesRulePattern(rule: CategorizationRule, tx: Transaction): boolean 
   }
 
   const candidates = [tx.raw_label, tx.clean_label];
-  const pattern = rule.pattern.trim();
-  if (pattern.length === 0) {
-    return false;
-  }
-
-  const upperPattern = pattern.toUpperCase();
-
   switch (rule.match_mode) {
     case 'contains':
-      return candidates.some((label) => label.toUpperCase().includes(upperPattern));
+      return candidates.some((label) => label.toUpperCase().includes(entry.upperPattern));
     case 'starts_with':
-      return candidates.some((label) => label.toUpperCase().startsWith(upperPattern));
+      return candidates.some((label) => label.toUpperCase().startsWith(entry.upperPattern));
     case 'exact':
-      return candidates.some((label) => label.toUpperCase() === upperPattern);
-    case 'regex': {
-      if (pattern.length > 120) {
-        return false;
-      }
-      try {
-        const regex = new RegExp(pattern, 'i');
-        return candidates.some((label) => regex.test(label));
-      } catch {
-        return false;
-      }
-    }
+      return candidates.some((label) => label.toUpperCase() === entry.upperPattern);
+    case 'regex':
+      return entry.regex !== null && candidates.some((label) => entry.regex!.test(label));
   }
 }
 
@@ -719,14 +787,16 @@ export function reapplyRulesOnTransactions(
   transactions: readonly Transaction[],
   rules: readonly CategorizationRule[],
 ): ReapplyRulesResult {
-  const activeSortedRules = [...rules]
+  const compiledSortedRules = [...rules]
     .filter((rule) => rule.is_active)
     .sort((left, right) => {
       if (left.priority !== right.priority) {
         return left.priority - right.priority;
       }
       return left.id.localeCompare(right.id);
-    });
+    })
+    .map(compileRuleEntry)
+    .filter((entry): entry is CompiledRuleEntry => entry !== null);
 
   let updatedCount = 0;
   let skippedManualCount = 0;
@@ -741,7 +811,8 @@ export function reapplyRulesOnTransactions(
       return tx;
     }
 
-    const matchedRule = activeSortedRules.find((rule) => matchesRulePattern(rule, tx));
+    const matchedEntry = compiledSortedRules.find((entry) => matchesCompiledRule(entry, tx));
+    const matchedRule = matchedEntry?.rule;
     if (matchedRule !== undefined) {
       const changed =
         tx.category !== matchedRule.target_category ||

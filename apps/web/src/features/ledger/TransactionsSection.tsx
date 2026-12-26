@@ -13,7 +13,15 @@ import {
   type TransactionId,
   type TransactionNote,
 } from '@clairflux/shared';
-import { memo, useCallback, useDeferredValue, useMemo, useState, type ReactElement } from 'react';
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactElement,
+} from 'react';
 import type {
   AiActionResult,
   CategoryActionResult,
@@ -36,6 +44,7 @@ import { AiReviewTab } from './AiReviewTab';
 import { CategoriesTab } from './CategoriesTab';
 import { exportTransactionsToCsv } from './csvExport';
 import { RulesTab, type SaveRuleInput } from './RulesTab';
+import { useIsDesktopViewport } from '../../ui/useIsDesktopViewport';
 
 export interface LedgerCrossNavigationFilter {
   readonly label: string;
@@ -165,7 +174,13 @@ export const TransactionsSection = memo(function TransactionsSection({
 }: TransactionsSectionProps): ReactElement {
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyWithNotes, setOnlyWithNotes] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState<number>(150);
   const deferredSearch = useDeferredValue(searchQuery);
+  const isDesktop = useIsDesktopViewport();
+
+  useEffect(() => {
+    setVisibleLimit(150);
+  }, [bankFilter, currencyMode, crossNavFilter, dateBounds, onlyWithNotes, deferredSearch]);
 
   const accountsById = useMemo(() => new Map(accounts.map((acc) => [acc.id, acc])), [accounts]);
   const notesByTxId = useMemo(() => new Map(notes.map((n) => [n.transaction_id, n])), [notes]);
@@ -204,6 +219,11 @@ export const TransactionsSection = memo(function TransactionsSection({
     notesByTxId,
     accountsById,
   ]);
+
+  const visibleTransactions = useMemo(
+    () => filteredTransactions.slice(0, visibleLimit),
+    [filteredTransactions, visibleLimit],
+  );
 
   const handleExportCsv = useCallback((): void => {
     const csv = exportTransactionsToCsv(filteredTransactions, accounts, notes);
@@ -364,88 +384,104 @@ export const TransactionsSection = memo(function TransactionsSection({
             </p>
           ) : (
             <>
-              <div className="cf-ledger-table-wrap">
-                <table className="cf-table">
-                  <thead>
-                    <tr>
-                      <th>Date</th>
-                      <th>Banque</th>
-                      <th>Type de compte</th>
-                      <th>Libellé</th>
-                      <th>Catégorie</th>
-                      <th>Note personnalisée</th>
-                      <th style={{ textAlign: 'end' }}>Montant</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredTransactions.map((tx, index) => {
-                      const account = accountsById.get(tx.account_id);
-                      const note = notesByTxId.get(tx.id);
-                      const accountDesc = account ? `${account.nickname} (${ACCOUNT_TYPE_LABELS[account.account_type]})` : ACCOUNT_TYPE_LABELS[tx.account_type];
-                      return (
-                        <tr key={tx.id} className={index >= 8 ? 'cf-tx-row-deferred' : undefined} onClick={() => onSelectTransaction(tx.id)} style={{ cursor: 'pointer' }}>
-                          <td className="tabular-amount">{tx.booking_date}</td>
-                          <td>
+              {isDesktop !== false ? (
+                <div className="cf-ledger-table-wrap">
+                  <table className="cf-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Date</th>
+                        <th scope="col">Banque</th>
+                        <th scope="col">Type de compte</th>
+                        <th scope="col">Libellé</th>
+                        <th scope="col">Catégorie</th>
+                        <th scope="col">Note personnalisée</th>
+                        <th scope="col" style={{ textAlign: 'end' }}>Montant</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleTransactions.map((tx) => {
+                        const account = accountsById.get(tx.account_id);
+                        const note = notesByTxId.get(tx.id);
+                        const accountDesc = account ? `${account.nickname} (${ACCOUNT_TYPE_LABELS[account.account_type]})` : ACCOUNT_TYPE_LABELS[tx.account_type];
+                        return (
+                          <tr key={tx.id} onClick={() => onSelectTransaction(tx.id)} style={{ cursor: 'pointer' }}>
+                            <td className="tabular-amount">{tx.booking_date}</td>
+                            <td>
+                              <span className="cf-bank-label" data-bank={tx.bank}>
+                                {BANK_LABELS[tx.bank]}
+                              </span>
+                            </td>
+                            <td>{accountDesc}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className="cf-touch-target"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSelectTransaction(tx.id);
+                                }}
+                                style={{ border: 0, background: 'transparent', color: 'inherit', font: 'inherit', fontWeight: 600, padding: 0, textAlign: 'start', cursor: 'pointer' }}
+                              >
+                                {tx.clean_label}
+                              </button>
+                            </td>
+                            <td>{tx.category}{formatCategorySourceSuffix(tx)}</td>
+                            <td style={{ color: 'var(--text-secondary)' }}>{note ? note.content : '—'}</td>
+                            <td style={{ textAlign: 'end' }} className="tabular-amount">
+                              <div>{formatMoney(tx.amount_cents, tx.currency)}</div>
+                              {tx.currency === 'USD' && currencyMode === 'eur_consolidated' ? (
+                                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>≈ {formatMoney(tx.amount_eur_cents, 'EUR')}</div>
+                              ) : null}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+
+              {isDesktop !== true ? (
+                <div className="cf-ledger-mobile-list">
+                  {visibleTransactions.map((tx, index) => {
+                    const account = accountsById.get(tx.account_id);
+                    const note = notesByTxId.get(tx.id);
+                    const accountLabel = account ? `${account.nickname} · ${ACCOUNT_TYPE_LABELS[account.account_type]}` : ACCOUNT_TYPE_LABELS[tx.account_type];
+                    return (
+                      <button key={tx.id} type="button" className={`cf-tx-trigger ${index >= 8 ? 'cf-tx-row-deferred' : ''}`} onClick={() => onSelectTransaction(tx.id)}>
+                        <span className="cf-row-line">
+                          <span className="cf-truncate" style={{ fontWeight: 600 }}>{tx.clean_label}</span>
+                          <span className="tabular-amount" style={{ fontWeight: 600, flexShrink: 0 }}>{formatMoney(tx.amount_cents, tx.currency)}</span>
+                        </span>
+                        <span className="cf-row-line" style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', minInlineSize: 0 }}>
                             <span className="cf-bank-label" data-bank={tx.bank}>
                               {BANK_LABELS[tx.bank]}
                             </span>
-                          </td>
-                          <td>{accountDesc}</td>
-                          <td>
-                            <button
-                              type="button"
-                              className="cf-touch-target"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectTransaction(tx.id);
-                              }}
-                              style={{ border: 0, background: 'transparent', color: 'inherit', font: 'inherit', fontWeight: 600, padding: 0, textAlign: 'start', cursor: 'pointer' }}
-                            >
-                              {tx.clean_label}
-                            </button>
-                          </td>
-                          <td>{tx.category}{formatCategorySourceSuffix(tx)}</td>
-                          <td style={{ color: 'var(--text-secondary)' }}>{note ? note.content : '—'}</td>
-                          <td style={{ textAlign: 'end' }} className="tabular-amount">
-                            <div>{formatMoney(tx.amount_cents, tx.currency)}</div>
-                            {tx.currency === 'USD' && currencyMode === 'eur_consolidated' ? (
-                              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>≈ {formatMoney(tx.amount_eur_cents, 'EUR')}</div>
-                            ) : null}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="cf-ledger-mobile-list">
-                {filteredTransactions.map((tx, index) => {
-                  const account = accountsById.get(tx.account_id);
-                  const note = notesByTxId.get(tx.id);
-                  const accountLabel = account ? `${account.nickname} · ${ACCOUNT_TYPE_LABELS[account.account_type]}` : ACCOUNT_TYPE_LABELS[tx.account_type];
-                  return (
-                    <button key={tx.id} type="button" className={`cf-tx-trigger ${index >= 8 ? 'cf-tx-row-deferred' : ''}`} onClick={() => onSelectTransaction(tx.id)}>
-                      <span className="cf-row-line">
-                        <span className="cf-truncate" style={{ fontWeight: 600 }}>{tx.clean_label}</span>
-                        <span className="tabular-amount" style={{ fontWeight: 600, flexShrink: 0 }}>{formatMoney(tx.amount_cents, tx.currency)}</span>
-                      </span>
-                      <span className="cf-row-line" style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)' }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', minInlineSize: 0 }}>
-                          <span className="cf-bank-label" data-bank={tx.bank}>
-                            {BANK_LABELS[tx.bank]}
+                            <span className="cf-truncate">{tx.booking_date} · {accountLabel} · {tx.category}{formatCategorySourceSuffix(tx)}</span>
                           </span>
-                          <span className="cf-truncate">{tx.booking_date} · {accountLabel} · {tx.category}{formatCategorySourceSuffix(tx)}</span>
+                          {tx.currency === 'USD' && currencyMode === 'eur_consolidated' ? (
+                            <span className="tabular-amount" style={{ flexShrink: 0 }}>≈ {formatMoney(tx.amount_eur_cents, 'EUR')}</span>
+                          ) : null}
                         </span>
-                        {tx.currency === 'USD' && currencyMode === 'eur_consolidated' ? (
-                          <span className="tabular-amount" style={{ flexShrink: 0 }}>≈ {formatMoney(tx.amount_eur_cents, 'EUR')}</span>
-                        ) : null}
-                      </span>
-                      {note ? <span className="cf-truncate" style={{ fontSize: '0.8125rem', color: 'var(--accent)' }}>Note : {note.content}</span> : null}
-                    </button>
-                  );
-                })}
-              </div>
+                        {note ? <span className="cf-truncate" style={{ fontSize: '0.8125rem', color: 'var(--accent)' }}>Note : {note.content}</span> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {filteredTransactions.length > visibleTransactions.length ? (
+                <div style={{ padding: '14px 16px', display: 'flex', justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="cf-btn"
+                    onClick={() => setVisibleLimit((prev) => prev + 150)}
+                  >
+                    Afficher plus ({filteredTransactions.length - visibleTransactions.length} restante(s))
+                  </button>
+                </div>
+              ) : null}
             </>
           )}
         </>

@@ -351,37 +351,71 @@ export const RecurringCalendarTab = memo(function RecurringCalendarTab({
           </div>
 
           <div className="cf-cal-scroll">
-            <div className="cf-cal-grid" role="grid" aria-label={`Jours de ${formatMonthLabel(deferredMonth)}`}>
-              {WEEKDAY_HEADERS.map((wd) => (
-                <div key={wd} className="cf-cal-head" role="columnheader">
-                  {wd}
-                </div>
-              ))}
-              {Array.from({ length: calendarGrid.leadingBlanks }).map((_, idx) => (
-                <div key={`blank-${idx}`} aria-hidden="true" />
-              ))}
-              {calendarGrid.days.map(({ day, isoDate }) => {
-                const dayOccs = occurrencesByDate.get(isoDate) ?? [];
-                const isSelected = selectedDay === isoDate;
-                return (
-                  <button
-                    key={isoDate}
-                    type="button"
-                    className="cf-cal-day tabular-amount"
-                    aria-pressed={isSelected}
-                    aria-label={`${isoDate} (${dayOccs.length} échéance(s))`}
-                    onClick={() => setSelectedDay((prev) => (prev === isoDate ? null : isoDate))}
-                  >
-                    <span style={{ fontWeight: 700 }}>{day}</span>
-                    {dayOccs.length > 0 ? (
-                      <span className="cf-cal-dot" style={{ fontSize: '0.7rem' }}>
-                        • {dayOccs.length}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
+            <table className="cf-cal-table" aria-label={`Jours de ${formatMonthLabel(deferredMonth)}`}>
+              <thead>
+                <tr>
+                  {WEEKDAY_HEADERS.map((wd) => (
+                    <th key={wd} scope="col" className="cf-cal-head">
+                      {wd}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {(() => {
+                  const cells: Array<{ readonly key: string; readonly day: number | null; readonly isoDate: string | null }> = [
+                    ...Array.from({ length: calendarGrid.leadingBlanks }).map((_, idx) => ({
+                      key: `blank-lead-${idx}`,
+                      day: null,
+                      isoDate: null,
+                    })),
+                    ...calendarGrid.days.map((d) => ({
+                      key: d.isoDate,
+                      day: d.day,
+                      isoDate: d.isoDate,
+                    })),
+                  ];
+                  while (cells.length % 7 !== 0) {
+                    cells.push({ key: `blank-tail-${cells.length}`, day: null, isoDate: null });
+                  }
+                  const weeks: typeof cells[] = [];
+                  for (let i = 0; i < cells.length; i += 7) {
+                    weeks.push(cells.slice(i, i + 7));
+                  }
+                  return weeks.map((week, wIdx) => (
+                    <tr key={`week-${wIdx}`}>
+                      {week.map((cell) => {
+                        if (cell.isoDate === null || cell.day === null) {
+                          return <td key={cell.key} aria-hidden="true" style={{ padding: '2px' }} />;
+                        }
+                        const dayIso = cell.isoDate;
+                        const dayOccs = occurrencesByDate.get(dayIso) ?? [];
+                        const isSelected = selectedDay === dayIso;
+                        return (
+                          <td key={cell.key} style={{ padding: '2px', verticalAlign: 'top' }}>
+                            <button
+                              type="button"
+                              className="cf-cal-day tabular-amount"
+                              style={{ inlineSize: '100%' }}
+                              aria-pressed={isSelected}
+                              aria-label={`${dayIso} (${dayOccs.length} échéance(s))`}
+                              onClick={() => setSelectedDay((prev) => (prev === dayIso ? null : dayIso))}
+                            >
+                              <span style={{ fontWeight: 700 }}>{cell.day}</span>
+                              {dayOccs.length > 0 ? (
+                                <span className="cf-cal-dot" style={{ fontSize: '0.7rem' }}>
+                                  • {dayOccs.length}
+                                </span>
+                              ) : null}
+                            </button>
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ));
+                })()}
+              </tbody>
+            </table>
           </div>
         </section>
 

@@ -46,6 +46,7 @@ import { createOfflineController, reapplyRulesOnTransactions } from './offline/u
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_PATH = resolve(CURRENT_DIR, '../index.html');
+const APP_CSS_PATH = resolve(CURRENT_DIR, './styles/app.css');
 const DASHBOARD_CHROME_PATH = resolve(CURRENT_DIR, './features/dashboard/DashboardChrome.tsx');
 
 const TEST_SESSION_SECRET = 'clairflux-e2e-audit-session-secret-min-32-chars';
@@ -390,7 +391,7 @@ function createInMemoryApiBridge() {
 describe('ClairFlux E2E Audit — Jalon 3', () => {
   describe('1. Invariants géométriques Desktop (1440×900) & Mobile (390×844) + Baseline', () => {
     it('respecte breakpoint 1024px, sticky <= 15 %, hitboxes 44px, <dialog> et content-visibility: auto', () => {
-      const html = readFileSync(INDEX_HTML_PATH, 'utf8');
+      const html = `${readFileSync(INDEX_HTML_PATH, 'utf8')}\n${readFileSync(APP_CSS_PATH, 'utf8')}`;
 
       // Desktop 1440x900 rail & breakpoint
       expect(html).toContain('@media (min-width: 1024px)');
@@ -765,7 +766,7 @@ describe('ClairFlux E2E Audit — Jalon 3', () => {
       expect(listSection).not.toContain('cf-surface');
 
       // Verify Pixel 8 Portrait (412x915), Landscape (915x412) and 320px responsive CSS contracts
-      const indexHtml = readFileSync(INDEX_HTML_PATH, 'utf8');
+      const indexHtml = `${readFileSync(INDEX_HTML_PATH, 'utf8')}\n${readFileSync(APP_CSS_PATH, 'utf8')}`;
       expect(indexHtml).toContain('@media (orientation: landscape) and (max-height: 500px)');
       expect(indexHtml).toContain('env(safe-area-inset-left, 0px)');
       expect(indexHtml).toContain('env(safe-area-inset-right, 0px)');

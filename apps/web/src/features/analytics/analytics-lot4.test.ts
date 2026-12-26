@@ -36,6 +36,7 @@ import {
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_PATH = resolve(CURRENT_DIR, '../../../index.html');
+const APP_CSS_PATH = resolve(CURRENT_DIR, '../../styles/app.css');
 
 const SERIES_NETFLIX_ID = parseRecurringSeriesId('a1000000-0000-4000-8000-000000000001');
 const SERIES_ASSURANCE_ID = parseRecurringSeriesId('a1000000-0000-4000-8000-000000000002');
@@ -134,7 +135,7 @@ function makeBriefFixture(): AiMonthlyBrief {
 
 describe('Lot 4 — Analytique Monarch, Sankey Desktop, Simulateur Offline & Récurrents', () => {
   it('valide les contrats CSS Pixel 8 Portrait/Paysage, 320px et migration Delta Sync v2 (local_schema_version !== 2.0.0)', async () => {
-    const html = readFileSync(INDEX_HTML_PATH, 'utf8');
+    const html = `${readFileSync(INDEX_HTML_PATH, 'utf8')}\n${readFileSync(APP_CSS_PATH, 'utf8')}`;
     expect(html).toContain('.cf-recurring-layout');
     expect(html).toContain('.cf-cal-scroll');
     expect(html).toContain('.cf-cal-grid');
@@ -309,7 +310,11 @@ describe('Lot 4 — Analytique Monarch, Sankey Desktop, Simulateur Offline & Ré
   });
 
   it('rend OverviewAnalyticsPanel (fallback mobile + simulateur offline + radar + bilan IA) et CashflowSankeyDesktop', () => {
-    const dateBounds = resolveDateBounds({ preset: '1m' }, INITIAL_SEED_DATASET.transactions);
+    const dateBounds = resolveDateBounds(
+      { preset: '1m' },
+      INITIAL_SEED_DATASET.transactions,
+      '2026-11-30',
+    );
     const series = makeRecurringFixtures();
     const brief = makeBriefFixture();
 
