@@ -154,7 +154,7 @@ function makeCheck(label, passed, detail) {
 // Execute Point 5 first so apps/web/dist/ is freshly built for Point 1 scan
 // ============================================================================
 
-console.log('=== ClairFlux Audit Bot (6 Points — v1.5.0) ===\n');
+console.log('=== ClairFlux Audit Bot (6 Points — v1.5.1) ===\n');
 console.log('[Préparation] Exécution typecheck, Vitest, Vite build & validation YAML...');
 
 const typecheckRun = runShellCommand('npm', ['run', 'typecheck']);

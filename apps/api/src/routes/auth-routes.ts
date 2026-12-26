@@ -123,9 +123,7 @@ export function registerAuthRoutes(
 
     const isValid =
       deps.accessSecretHash !== undefined &&
-      (await verifyAccessSecretAsync(parsedBody.data.secret, deps.accessSecretHash, {
-        allowLegacySha256: process.env['NODE_ENV'] !== 'production',
-      }));
+      (await verifyAccessSecretAsync(parsedBody.data.secret, deps.accessSecretHash));
 
     if (!isValid) {
       rateLimiter.recordFailure(clientIp);

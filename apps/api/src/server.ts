@@ -7292,6 +7292,16 @@ export function startServer(
   rawEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): RunningApiServer {
   const env = parseApiEnv(rawEnv);
+  if (
+    env.NODE_ENV === 'production' &&
+    !env.CLAIRFLUX_ACCESS_SECRET_HASH.startsWith('$argon2id$') &&
+    !env.CLAIRFLUX_ACCESS_SECRET_HASH.startsWith('$scrypt$') &&
+    !env.CLAIRFLUX_ACCESS_SECRET_HASH.startsWith('scrypt:')
+  ) {
+    console.warn(
+      '[api] AVERTISSEMENT SÉCURITÉ : CLAIRFLUX_ACCESS_SECRET_HASH utilise un format legacy (SHA-256) ou un hash altéré par interpolation `$` dans Docker Compose/Arcane. Utilisez `scrypt:<salt>:<hash>` ou doublez les `$$` pour `$argon2id$`.',
+    );
+  }
   const internalWorkerToken = parseInternalWorkerToken(rawEnv);
   const clients = createNeonClients(env.DATABASE_URL);
   let schemaReady = false;

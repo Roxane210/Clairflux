@@ -4,6 +4,14 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.5.1] - 2026-12-26 — Correctif Déploiement Arcane / Synology (`budget-api-1`)
+
+### Compatibilité `.env` Production & Réseau (`apps/api`, `docker-compose.yml`)
+- **Rétablissement du démarrage `api` sur instances déployées (`parseApiEnv` / `auth-routes.ts`)** : suppression du blocage strict au démarrage sur le format exact `$argon2id$` / `$scrypt$` de `CLAIRFLUX_ACCESS_SECRET_HASH` qui faisait échouer le conteneur (`unhealthy`) avec des hashes existants en format `scrypt:<salt>:<hash>` ou `sha256:`. Le rejet des placeholders `CHANGE_ME` reste actif et un avertissement explicite est journalisé au démarrage en cas de format legacy.
+- **Bind réseau Docker par défaut (`0.0.0.0`)** : rétablissement de `${CLAIRFLUX_BIND_HOST:-0.0.0.0}` dans `docker-compose.yml` pour préserver l'accès LAN NAS sans variable supplémentaire (`CLAIRFLUX_BIND_HOST=127.0.0.1` restant configurable derrière reverse proxy).
+
+---
+
 ## [1.5.0] - 2026-12-25 — Consolidation Sécurité, Fiabilité, Accessibilité WCAG 2.1 AA, Scalabilité & CI (`P0`–`P3`)
 
 ### Fiabilité & Règles / Delta Sync (`P0`)

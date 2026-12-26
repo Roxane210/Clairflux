@@ -622,6 +622,36 @@ describe('ClairFlux API (@clairflux/api)', () => {
         }),
       ).toThrow(EnvValidationError);
     });
+
+    it('accepte les formats scrypt:, sha256: et $argon2id$ en production mais rejette les placeholders CHANGE_ME', () => {
+      const baseProd = {
+        DATABASE_URL: 'postgresql://user:pass@ep-cool.neon.tech/clairflux?sslmode=require',
+        CLAIRFLUX_SESSION_SECRET: TEST_SESSION_SECRET,
+        NODE_ENV: 'production',
+      };
+
+      expect(
+        parseApiEnv({
+          ...baseProd,
+          CLAIRFLUX_ACCESS_SECRET_HASH:
+            'scrypt:0011223344556677:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff',
+        }).CLAIRFLUX_ACCESS_SECRET_HASH,
+      ).toMatch(/^scrypt:/);
+
+      expect(
+        parseApiEnv({
+          ...baseProd,
+          CLAIRFLUX_ACCESS_SECRET_HASH: `sha256:${'a'.repeat(64)}`,
+        }).CLAIRFLUX_ACCESS_SECRET_HASH,
+      ).toMatch(/^sha256:/);
+
+      expect(() =>
+        parseApiEnv({
+          ...baseProd,
+          CLAIRFLUX_ACCESS_SECRET_HASH: 'CHANGE_ME_HASH_VALUE_123456',
+        }),
+      ).toThrow(EnvValidationError);
+    });
   });
 
   describe('Flux complet /api/auth/login, session, logout & non-régression HTTP 401', () => {

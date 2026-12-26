@@ -92,17 +92,6 @@ export const ApiEnvSchema = z.object({
       message: 'APP_SECRETS_ENCRYPTION_KEY ne peut pas contenir un placeholder CHANGE_ME en production.',
     });
   }
-  if (
-    !env.CLAIRFLUX_ACCESS_SECRET_HASH.startsWith('$argon2id$') &&
-    !env.CLAIRFLUX_ACCESS_SECRET_HASH.startsWith('$scrypt$')
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['CLAIRFLUX_ACCESS_SECRET_HASH'],
-      message:
-        'En production, CLAIRFLUX_ACCESS_SECRET_HASH doit utiliser Argon2id ($argon2id$...) ou scrypt ($scrypt$...).',
-    });
-  }
 });
 
 export type ApiEnv = Readonly<z.infer<typeof ApiEnvSchema>>;
