@@ -3341,4 +3341,120 @@ describe('Lot 1 v1.4.0 — Approbation compte avant création, alias & resume-co
     });
     expect(resumeSpy).toHaveBeenCalledWith(cpId);
   });
+
+  it('importe un relevé CSV Revolut USD directement sans appeler Gemini ni pdfjs et l archive dans Archives', async () => {
+    const store = new InMemoryNeonCheckpointStore();
+    const fxRateService = createFxRateService({
+      store,
+      fetchReferenceRate: async (rateDate) => ({
+        rateDate,
+        rateMicro: toFxRateMicro(920_000),
+        source: 'ecb_reference',
+      }),
+    });
+
+    const csvBytes = new TextEncoder().encode(
+      [
+        'Type,Produit,Date de début,Date de fin,Description,Montant,Frais,Devise,État,Solde',
+        'Virement,Valeur actuelle,2026-10-01 10:00:00,2026-10-01 10:00:00,Paiement envoyé par Employeur,1000.00,0.00,USD,TERMINÉ,1000.00',
+        'Paiement par carte,Valeur actuelle,2026-10-03 13:24:48,2026-10-04 13:48:02,Openrouter,-20.00,0.00,USD,TERMINÉ,980.00',
+      ].join('\n'),
+    );
+
+    const csvFile: DiscoveredDrivePdf = {
+      driveFileId: parseDriveFileId('drive-revolut-csv-usd-1'),
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.revolut,
+      bank: 'revolut',
+      fileName: 'account-statement_2026-10.csv',
+      md5Checksum: 'cccccccccccccccccccccccccccccccc',
+      fileSizeBytes: csvBytes.byteLength,
+      driveModifiedTime: new Date('2026-10-31T18:00:00.000Z'),
+      fileFormat: 'csv',
+    };
+
+    const geminiSpy = vi.fn<GeminiModelClient['generateStructuredStatement']>();
+    const pdfExtractSpy = vi.fn();
+    const archiveSpy = vi.fn(async () => ({
+      archivesFolderId: 'archives-revolut-id',
+      archivedFileName: csvFile.fileName,
+    }));
+
+    const driveClient: GoogleDriveClient = {
+      listFolderPdfFiles: vi.fn(async () => [csvFile]),
+      discoverAllAllowedPdfs: vi.fn(async () => [csvFile]),
+      downloadPdfFile: vi.fn(async () => csvBytes),
+      archivePdfFile: archiveSpy,
+    };
+
+    const result = await runIngestionPipeline({
+      driveClient,
+      geminiClient: { generateStructuredStatement: geminiSpy },
+      checkpointStore: store,
+      fxRateService,
+      extractPdfPages: pdfExtractSpy,
+    });
+
+    expect(result.status).toBe('completed');
+    expect(result.filesCommitted).toBe(1);
+    expect(result.filesFailed).toBe(0);
+    expect(result.fileResults[0]?.insertedTxCount).toBe(2);
+    expect(result.fileResults[0]?.archiveStatus).toBe('archived');
+    expect(geminiSpy).not.toHaveBeenCalled();
+    expect(pdfExtractSpy).not.toHaveBeenCalled();
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('importe un relevé CSV BoursoBank EUR directement sans appeler Gemini et masque le numéro de compte', async () => {
+    const store = new InMemoryNeonCheckpointStore();
+    const fxRateService = createFxRateService({
+      store,
+      fetchReferenceRate: async () => null,
+    });
+
+    const boursoCsvBytes = new TextEncoder().encode(
+      [
+        'dateOp;dateVal;label;amount;accountNum;accountLabel;accountbalance',
+        '2026-11-20;2026-11-20;"CARTE 19/11 BIOCOOP";-42,50;00040123456;Compte Bancaire;1 957,50',
+        '2026-11-15;2026-11-15;"VIR SEPA SALAIRE";2 000,00;00040123456;Compte Bancaire;2 000,00',
+      ].join('\r\n'),
+    );
+
+    const csvFile: DiscoveredDrivePdf = {
+      driveFileId: parseDriveFileId('drive-bourso-csv-eur-1'),
+      driveFolderId: ALLOWED_DRIVE_FOLDERS.boursobank,
+      bank: 'boursobank',
+      fileName: 'export-bourso-2026-11.csv',
+      md5Checksum: 'dddddddddddddddddddddddddddddddd',
+      fileSizeBytes: boursoCsvBytes.byteLength,
+      driveModifiedTime: new Date('2026-11-30T18:00:00.000Z'),
+      fileFormat: 'csv',
+    };
+
+    const geminiSpy = vi.fn<GeminiModelClient['generateStructuredStatement']>();
+    const archiveSpy = vi.fn(async () => ({
+      archivesFolderId: 'archives-bourso-id',
+      archivedFileName: csvFile.fileName,
+    }));
+
+    const driveClient: GoogleDriveClient = {
+      listFolderPdfFiles: vi.fn(async () => [csvFile]),
+      discoverAllAllowedPdfs: vi.fn(async () => [csvFile]),
+      downloadPdfFile: vi.fn(async () => boursoCsvBytes),
+      archivePdfFile: archiveSpy,
+    };
+
+    const result = await runIngestionPipeline({
+      driveClient,
+      geminiClient: { generateStructuredStatement: geminiSpy },
+      checkpointStore: store,
+      fxRateService,
+    });
+
+    expect(result.status).toBe('completed');
+    expect(result.filesCommitted).toBe(1);
+    expect(result.fileResults[0]?.insertedTxCount).toBe(2);
+    expect(result.fileResults[0]?.archiveStatus).toBe('archived');
+    expect(geminiSpy).not.toHaveBeenCalled();
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+  });
 });

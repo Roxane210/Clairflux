@@ -2,7 +2,9 @@ import { ALLOWED_DRIVE_FOLDERS } from '@clairflux/shared';
 import { describe, expect, it } from 'vitest';
 import {
   DriveDownloadError,
+  buildDuplicateArchiveFileName,
   createGoogleDriveClient,
+  isSupportedStatementFile,
   redactBankingPiiLine,
   resolveAllowedGoogleTokenUri,
   stripBankingBoilerplate,
@@ -122,5 +124,65 @@ describe('drive-pdf security, PII redaction, size cap & cache invalidation', () 
     expect(result.archivesFolderId).toBe('fresh-archive-id');
     expect(createFolderCalls).toBe(1);
     expect(moveCalls).toBe(2);
+  });
+
+  it('reconnaît PDF et CSV (Revolut/BoursoBank) tout en ignorant les autres types et préserve .csv à l archivage', async () => {
+    expect(isSupportedStatementFile({ name: 'releve.pdf', mimeType: 'application/pdf' })).toBe('pdf');
+    expect(isSupportedStatementFile({ name: 'account-statement.csv', mimeType: 'text/csv' })).toBe('csv');
+    expect(
+      isSupportedStatementFile({ name: 'export.CSV', mimeType: 'application/vnd.ms-excel' }),
+    ).toBe('csv');
+    expect(
+      isSupportedStatementFile({ name: 'android.csv', mimeType: 'application/octet-stream' }),
+    ).toBe('csv');
+    expect(
+      isSupportedStatementFile({ name: 'rfc.csv', mimeType: 'text/comma-separated-values' }),
+    ).toBe('csv');
+    expect(isSupportedStatementFile({ name: 'notes.txt', mimeType: 'text/plain' })).toBeNull();
+    expect(isSupportedStatementFile({ name: 'photo.png', mimeType: 'image/png' })).toBeNull();
+
+    expect(
+      buildDuplicateArchiveFileName('account-statement.csv', '0123456789abcdef0123456789abcdef'),
+    ).toBe('account-statement_copie_01234567.csv');
+
+    let capturedQuery = '';
+    const client = createGoogleDriveClient({
+      getAccessToken: async () => 'test-token',
+      fetchFn: async (url) => {
+        capturedQuery = new URL(String(url)).searchParams.get('q') ?? '';
+        return new Response(
+          JSON.stringify({
+            files: [
+              {
+                id: 'drive-csv-1',
+                name: 'account-statement_2026-07.csv',
+                mimeType: 'application/octet-stream',
+                md5Checksum: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                size: '2048',
+                modifiedTime: '2026-12-29T10:00:00.000Z',
+                parents: [ALLOWED_DRIVE_FOLDERS.revolut],
+              },
+              {
+                id: 'drive-txt-ignore',
+                name: 'readme.txt',
+                mimeType: 'text/plain',
+                md5Checksum: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                size: '128',
+                modifiedTime: '2026-12-29T10:00:00.000Z',
+                parents: [ALLOWED_DRIVE_FOLDERS.revolut],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const files = await client.listFolderPdfFiles(ALLOWED_DRIVE_FOLDERS.revolut);
+    expect(capturedQuery).toContain("mimeType = 'application/octet-stream'");
+    expect(capturedQuery).toContain("mimeType = 'text/comma-separated-values'");
+    expect(files).toHaveLength(1);
+    expect(files[0]?.fileName).toBe('account-statement_2026-07.csv');
+    expect(files[0]?.fileFormat).toBe('csv');
   });
 });

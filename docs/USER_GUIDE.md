@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.6.0`)
+# Mode d'emploi ClairFlux (`v1.7.0`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -287,7 +287,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 - **Revolut** (`1cO74NPbgA7kp67Z3rkjAOMqFMDe_Ujus`)
 
 ### Importer vos nouveaux relevés PDF et archivage automatique dans `Archives`
-1. Déposez vos relevés bancaires PDF dans le dossier **BoursoBank** ou **Revolut** sur votre Google Drive.
+1. Déposez vos relevés bancaires **PDF ou CSV** dans le dossier **BoursoBank** ou **Revolut** sur votre Google Drive. Les fichiers `.csv` sont lus instantanément sans consommer de quota Gemini (seules les opérations terminées sont importées côté Revolut) et suivent exactement la même déduplication et le même archivage dans `Archives`.
 2. Dans ClairFlux (avec une connexion Internet active — la synchro Drive est verrouillée hors-ligne), cliquez sur **Synchroniser Drive / Gemini** dans l'onglet **Synchro** (ou **Synchroniser** depuis le bandeau).
 3. ClairFlux détecte uniquement les nouveaux fichiers (ou ceux qui avaient échoué), extrait les opérations (EUR et USD avec taux historique), puis **déplace automatiquement chaque PDF importé dans le sous-dossier `Archives`** de sa banque (créé automatiquement s'il n'existe pas).
    - **Protection anti-doublon MD5** : si vous re-déposez par erreur une copie d'un PDF déjà importé (même banque + même empreinte MD5, quel que soit le nom ou l'identifiant du fichier), ClairFlux bloque toute ré-extraction Gemini, le comptabilise en fichier inchangé et le range dans `Archives` (avec suffixe discret `_copie_<empreinte>.pdf` si un fichier de même nom s'y trouve déjà). **Aucun fichier n'est jamais supprimé ni mis à la corbeille.**
@@ -298,7 +298,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.6.0`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.7.0`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

@@ -4,6 +4,16 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.7.0] - 2026-12-29 — Synchronisation des relevés CSV (Revolut & BoursoBank)
+
+### Ingestion Google Drive CSV déterministe (`apps/sync-worker`)
+- **Découverte & archivage `.pdf` + `.csv`** ([drive-pdf.ts](file:///d:/Applications/Clairflux/apps/sync-worker/src/drive-pdf.ts)) : les deux dossiers exclusifs **BoursoBank** et **Revolut** acceptent désormais les relevés `.csv` (MIME `text/csv`, `application/csv`, `application/vnd.ms-excel`, `text/plain`) en complément des `.pdf`, avec protection anti-doublon MD5 et rangement automatique dans `Archives` en préservant l'extension `.csv`.
+- **Parseur déterministe sans coût Gemini** ([csv-statement.ts](file:///d:/Applications/Clairflux/apps/sync-worker/src/csv-statement.ts), [gemini-pipeline.ts](file:///d:/Applications/Clairflux/apps/sync-worker/src/gemini-pipeline.ts)) :
+  - **Revolut FR & EN** (`Type,Produit,Date de début,Date de fin,Description,Montant,Frais,Devise,État,Solde`) : filtrage strict sur les lignes terminées (`TERMINÉ` / `COMPLETED`), calcul exact en centimes entiers (frais inclus), canonicalisation de compte identique aux PDF (`REVOLUT-COURANT-USD`, `REVOLUT-COURANT-EUR`, etc.) et conversion historique USD→EUR.
+  - **BoursoBank FR** (`dateOp;dateVal;label;...;amount;...;accountNum;accountLabel;accountbalance` et variante `Débit`/`Crédit`) : support UTF-8 et Windows-1252, virgule décimale française, masquage automatique des numéros de compte (`****XXXX`) et remise en ordre chronologique.
+
+---
+
 ## [1.6.0] - 2026-12-29 — Choix du modèle Gemini 4 & niveau d'effort (`SettingsDialog`)
 
 ### Paramètres IA (`packages/shared`, `apps/api`, `apps/sync-worker`, `apps/web`)

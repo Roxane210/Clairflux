@@ -93,6 +93,7 @@ import {
   createGoogleDriveClient,
   extractPdfPagesInSubprocess,
   inferAccountMetadata,
+  isSupportedStatementFile,
   prepareDrivePdfBatches,
   type DiscoveredDrivePdf,
   type FetchLike,
@@ -101,6 +102,7 @@ import {
   type PdfTextExtractor,
   type PreparedPdfStatement,
 } from './drive-pdf.js';
+import { parseBankCsvStatement } from './csv-statement.js';
 import {
   NeonAiCategorizationStore,
   createHttpGeminiCategorizerClient,
@@ -3720,99 +3722,123 @@ export async function runIngestionPipeline(
             runId,
           });
 
+          const isCsvFile =
+            file.fileFormat === 'csv' ||
+            isSupportedStatementFile({ name: file.fileName }) === 'csv';
+
           console.info(
-            `[sync-worker] Téléchargement PDF: [${file.bank}] ${file.fileName} (${file.fileSizeBytes} o)...`,
+            `[sync-worker] Téléchargement ${isCsvFile ? 'CSV' : 'PDF'}: [${file.bank}] ${file.fileName} (${file.fileSizeBytes} o)...`,
           );
           const pdfBytes = await deps.driveClient.downloadPdfFile({
             driveFileId: file.driveFileId,
             driveFolderId: file.driveFolderId,
           });
-          console.info(
-            `[sync-worker] PDF téléchargé (${file.fileName}): ${pdfBytes.byteLength} o, extraction texte pdfjs isolée...`,
-          );
 
-          let prepared: PreparedPdfStatement;
-          let pdfInlineBase64: string | undefined;
-          try {
-            prepared = await prepareDrivePdfBatches({
-              file,
-              pdfBytes,
-              extractPdfPages: deps.extractPdfPages ?? extractPdfPagesInSubprocess,
-            });
+          let parsedTotalPages = 1;
+          if (isCsvFile) {
             console.info(
-              `[sync-worker] PDF extrait (${file.fileName}): ${prepared.totalPages} page(s), ${prepared.batches.length} lot(s).`,
+              `[sync-worker] CSV téléchargé (${file.fileName}): ${pdfBytes.byteLength} o, parsing déterministe sans Gemini...`,
             );
-          } catch (pdfErr) {
-            const pdfMsg = pdfErr instanceof Error ? pdfErr.message : String(pdfErr);
-            const allowRawPdfOcr = deps.allowRawPdfOcr === true;
-            if (!allowRawPdfOcr || pdfBytes.byteLength > MAX_INLINE_GEMINI_PDF_BYTES) {
-              if (!allowRawPdfOcr) {
-                console.warn(
-                  `[sync-worker] Extraction pdfjs indisponible (${file.fileName}: ${pdfMsg}) — bascule OCR binaire désactivée (ALLOW_RAW_PDF_GEMINI_OCR=true requis).`,
-                );
+            statementToCommit = GeminiStatementExtractionSchema.parse(
+              parseBankCsvStatement({
+                bank: file.bank,
+                fileName: file.fileName,
+                csvBytes: pdfBytes,
+              }),
+            );
+            console.info(
+              `[sync-worker] CSV parsé (${file.fileName}): ${statementToCommit.accounts.length} compte(s), ${statementToCommit.transactions.length} op.`,
+            );
+          } else {
+            console.info(
+              `[sync-worker] PDF téléchargé (${file.fileName}): ${pdfBytes.byteLength} o, extraction texte pdfjs isolée...`,
+            );
+
+            let prepared: PreparedPdfStatement;
+            let pdfInlineBase64: string | undefined;
+            try {
+              prepared = await prepareDrivePdfBatches({
+                file,
+                pdfBytes,
+                extractPdfPages: deps.extractPdfPages ?? extractPdfPagesInSubprocess,
+              });
+              console.info(
+                `[sync-worker] PDF extrait (${file.fileName}): ${prepared.totalPages} page(s), ${prepared.batches.length} lot(s).`,
+              );
+            } catch (pdfErr) {
+              const pdfMsg = pdfErr instanceof Error ? pdfErr.message : String(pdfErr);
+              const allowRawPdfOcr = deps.allowRawPdfOcr === true;
+              if (!allowRawPdfOcr || pdfBytes.byteLength > MAX_INLINE_GEMINI_PDF_BYTES) {
+                if (!allowRawPdfOcr) {
+                  console.warn(
+                    `[sync-worker] Extraction pdfjs indisponible (${file.fileName}: ${pdfMsg}) — bascule OCR binaire désactivée (ALLOW_RAW_PDF_GEMINI_OCR=true requis).`,
+                  );
+                }
+                throw pdfErr;
               }
-              throw pdfErr;
-            }
-            console.warn(
-              `[sync-worker] Extraction pdfjs indisponible (${file.fileName}: ${pdfMsg}) — bascule OCR natif Gemini PDF...`,
-            );
-            prepared = buildNativePdfOcrFallbackPrepared(file);
-            pdfInlineBase64 = Buffer.from(pdfBytes).toString('base64');
-          }
-
-          const existingCompletedBatches =
-            checkpoint.parsedPayload?.kind === 'partial_batches' &&
-            checkpoint.parsedPayload.totalBatches === prepared.batches.length
-              ? checkpoint.parsedPayload.completedBatches
-              : [];
-
-          const batchMap = new Map<number, CheckpointBatchRecord>();
-          for (const prior of existingCompletedBatches) {
-            batchMap.set(prior.batchIndex, prior);
-          }
-
-          for (const batch of prepared.batches) {
-            if (batchMap.has(batch.batchIndex)) {
-              continue;
+              console.warn(
+                `[sync-worker] Extraction pdfjs indisponible (${file.fileName}: ${pdfMsg}) — bascule OCR natif Gemini PDF...`,
+              );
+              prepared = buildNativePdfOcrFallbackPrepared(file);
+              pdfInlineBase64 = Buffer.from(pdfBytes).toString('base64');
             }
 
-            console.info(
-              `[sync-worker] Extraction Gemini lot ${batch.batchIndex + 1}/${prepared.batches.length} (${file.fileName}, pages ${batch.pageStart}-${batch.pageEnd}${pdfInlineBase64 !== undefined ? ', OCR PDF natif' : ''})...`,
-            );
-            const batchModelConfig =
-              deps.getModelConfig !== undefined ? await deps.getModelConfig() : undefined;
-            const batchExtraction = await extractBatchWithFallback({
-              client: deps.geminiClient,
-              bank: file.bank,
-              fileName: file.fileName,
-              inferredAccountType: prepared.metadata.accountType,
-              inferredCurrency: prepared.metadata.currency,
-              batch,
-              timeoutMs: deps.geminiTimeoutMs,
-              pdfInlineBase64,
-              modelConfig: batchModelConfig,
-            });
-            console.info(
-              `[sync-worker] Lot ${batch.batchIndex + 1}/${prepared.batches.length} extrait via ${batchExtraction.modelUsed} (${batchExtraction.extraction.transactions.length} op.).`,
-            );
+            const existingCompletedBatches =
+              checkpoint.parsedPayload?.kind === 'partial_batches' &&
+              checkpoint.parsedPayload.totalBatches === prepared.batches.length
+                ? checkpoint.parsedPayload.completedBatches
+                : [];
 
-            const batchRecord: CheckpointBatchRecord = {
-              batchIndex: batch.batchIndex,
-              pageStart: batch.pageStart,
-              pageEnd: batch.pageEnd,
-              extraction: batchExtraction.extraction,
-            };
+            const batchMap = new Map<number, CheckpointBatchRecord>();
+            for (const prior of existingCompletedBatches) {
+              batchMap.set(prior.batchIndex, prior);
+            }
 
-            batchMap.set(batch.batchIndex, batchRecord);
-            await deps.checkpointStore.savePartialBatch({
-              checkpointId: checkpoint.checkpointId,
-              totalPages: prepared.totalPages,
-              totalBatches: prepared.batches.length,
-              batchRecord,
-            });
+            for (const batch of prepared.batches) {
+              if (batchMap.has(batch.batchIndex)) {
+                continue;
+              }
+
+              console.info(
+                `[sync-worker] Extraction Gemini lot ${batch.batchIndex + 1}/${prepared.batches.length} (${file.fileName}, pages ${batch.pageStart}-${batch.pageEnd}${pdfInlineBase64 !== undefined ? ', OCR PDF natif' : ''})...`,
+              );
+              const batchModelConfig =
+                deps.getModelConfig !== undefined ? await deps.getModelConfig() : undefined;
+              const batchExtraction = await extractBatchWithFallback({
+                client: deps.geminiClient,
+                bank: file.bank,
+                fileName: file.fileName,
+                inferredAccountType: prepared.metadata.accountType,
+                inferredCurrency: prepared.metadata.currency,
+                batch,
+                timeoutMs: deps.geminiTimeoutMs,
+                pdfInlineBase64,
+                modelConfig: batchModelConfig,
+              });
+              console.info(
+                `[sync-worker] Lot ${batch.batchIndex + 1}/${prepared.batches.length} extrait via ${batchExtraction.modelUsed} (${batchExtraction.extraction.transactions.length} op.).`,
+              );
+
+              const batchRecord: CheckpointBatchRecord = {
+                batchIndex: batch.batchIndex,
+                pageStart: batch.pageStart,
+                pageEnd: batch.pageEnd,
+                extraction: batchExtraction.extraction,
+              };
+
+              batchMap.set(batch.batchIndex, batchRecord);
+              await deps.checkpointStore.savePartialBatch({
+                checkpointId: checkpoint.checkpointId,
+                totalPages: prepared.totalPages,
+                totalBatches: prepared.batches.length,
+                batchRecord,
+              });
+            }
+
+            statementToCommit = mergeBatchExtractions([...batchMap.values()]);
+            parsedTotalPages = prepared.totalPages;
           }
 
-          statementToCommit = mergeBatchExtractions([...batchMap.values()]);
           const coherenceWarnings = checkStatementBalanceCoherence(statementToCommit);
           for (const warn of coherenceWarnings) {
             console.warn(
@@ -3823,7 +3849,7 @@ export async function runIngestionPipeline(
 
           await deps.checkpointStore.markFileParsed({
             checkpointId: checkpoint.checkpointId,
-            totalPages: prepared.totalPages,
+            totalPages: parsedTotalPages,
             statement: statementToCommit,
             payloadHash,
           });

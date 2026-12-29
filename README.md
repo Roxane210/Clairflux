@@ -2,12 +2,18 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.6.0` (Sélection du modèle Gemini 4 & niveau d'effort dans Paramètres)
+- **Version active** : `v1.7.0` (Synchronisation des relevés CSV Revolut & BoursoBank sur Google Drive)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.7.0`
+
+- **Relevés `.csv` BoursoBank & Revolut (`apps/sync-worker`)** : les fichiers `.csv` déposés dans vos deux dossiers surveillés **BoursoBank** et **Revolut** sont désormais importés directement de manière déterministe (**0 appel Gemini**, centimes entiers exacts, filtrage `TERMINÉ` / `COMPLETED`, masquage des numéros de compte, taux FX USD→EUR, déduplication et archivage automatique dans `Archives`).
 
 ---
 

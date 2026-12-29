@@ -111,6 +111,37 @@ const DriveApiListResponseSchema = z.object({
   files: z.array(DriveApiFileSchema).default([]),
 });
 
+export type StatementFileFormat = 'pdf' | 'csv';
+
+const ALLOWED_CSV_MIME_TYPES: ReadonlySet<string> = new Set([
+  '',
+  'text/csv',
+  'text/comma-separated-values',
+  'application/csv',
+  'application/vnd.ms-excel',
+  'text/plain',
+  'application/octet-stream',
+]);
+
+/**
+ * Classifies a Google Drive file as a supported statement (`'pdf'` or `'csv'`),
+ * or returns `null` for unsupported file types.
+ */
+export function isSupportedStatementFile(file: {
+  readonly name: string;
+  readonly mimeType?: string | undefined;
+}): StatementFileFormat | null {
+  const lowerName = file.name.trim().toLowerCase();
+  const lowerMime = file.mimeType?.trim().toLowerCase() ?? '';
+  if (lowerMime === 'application/pdf' || lowerName.endsWith('.pdf')) {
+    return 'pdf';
+  }
+  if (lowerName.endsWith('.csv') && ALLOWED_CSV_MIME_TYPES.has(lowerMime)) {
+    return 'csv';
+  }
+  return null;
+}
+
 export interface DiscoveredDrivePdf {
   readonly driveFileId: DriveFileId;
   readonly driveFolderId: AllowedDriveFolderId;
@@ -119,6 +150,7 @@ export interface DiscoveredDrivePdf {
   readonly md5Checksum: string;
   readonly fileSizeBytes: number;
   readonly driveModifiedTime: Date;
+  readonly fileFormat?: StatementFileFormat | undefined;
 }
 
 export type FetchLike = (
@@ -428,13 +460,14 @@ export function escapeDriveQueryString(value: string): string {
 }
 
 /**
- * Generates an unambiguous archive file name (`<basename>_copie_<md5.slice(0,8)>.pdf`)
+ * Generates an unambiguous archive file name (`<basename>_copie_<md5.slice(0,8)>.pdf` or `.csv`)
  * when a homonym already exists in the `Archives` folder.
  */
 export function buildDuplicateArchiveFileName(fileName: string, md5Checksum: string): string {
   const shortMd5 = md5Checksum.trim().toLowerCase().slice(0, 8);
   const suffix = `_copie_${shortMd5}`;
-  if (fileName.toLowerCase().endsWith('.pdf')) {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.pdf') || lower.endsWith('.csv')) {
     const ext = fileName.slice(-4);
     const base = fileName.slice(0, -4);
     const maxBaseLength = Math.max(1, 255 - suffix.length - ext.length);
@@ -484,7 +517,7 @@ export function createGoogleDriveClient(
       const url = new URL(`${GOOGLE_DRIVE_API_BASE}/files`);
       url.searchParams.set(
         'q',
-        `'${scope.folderId}' in parents and mimeType = 'application/pdf' and trashed = false`,
+        `'${scope.folderId}' in parents and (mimeType = 'application/pdf' or mimeType = 'text/csv' or mimeType = 'text/comma-separated-values' or mimeType = 'application/csv' or mimeType = 'application/vnd.ms-excel' or mimeType = 'text/plain' or mimeType = 'application/octet-stream') and trashed = false`,
       );
       url.searchParams.set(
         'fields',
@@ -541,7 +574,11 @@ export function createGoogleDriveClient(
       }
 
       for (const file of parsed.data.files) {
-        if (file.mimeType !== 'application/pdf') {
+        const fileFormat = isSupportedStatementFile({
+          name: file.name,
+          mimeType: file.mimeType,
+        });
+        if (fileFormat === null) {
           continue;
         }
         if (file.parents !== undefined && !file.parents.includes(scope.folderId)) {
@@ -549,7 +586,7 @@ export function createGoogleDriveClient(
         }
         if (file.md5Checksum === undefined) {
           throw new DriveDownloadError(
-            `Empreinte md5Checksum absente pour le PDF Drive "${file.name}" (${file.id}).`,
+            `Empreinte md5Checksum absente pour le fichier Drive "${file.name}" (${file.id}).`,
           );
         }
 
@@ -561,6 +598,7 @@ export function createGoogleDriveClient(
           md5Checksum: file.md5Checksum.toLowerCase(),
           fileSizeBytes: parseFileSizeBytes(file.size),
           driveModifiedTime: new Date(file.modifiedTime),
+          fileFormat,
         });
       }
 
