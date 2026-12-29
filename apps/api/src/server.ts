@@ -17,9 +17,14 @@ import {
   BudgetScopeSchema,
   CLAIRFLUX_BUILD_VERSION,
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
+  GEMINI_MODEL_SETTING_KEY,
   INTERNAL_TRANSFER_SUBCATEGORY_ID,
   TRANSFERS_ROOT_CATEGORY_ID,
   UNCATEGORIZED_CATEGORY_ID,
+  UpdateGeminiModelSettingsBodySchema,
+  parseStoredGeminiModelSettings,
   addMonthsToBudgetMonth,
   computeBudgetPlanForMonth,
   computeBudgetYearPlan,
@@ -66,6 +71,7 @@ import {
   type DeltaSyncResponse,
   type DetectedTransferPair,
   type GeminiKeyStatus,
+  type GeminiModelSettings,
   type PendingAccountApproval,
   type PendingAccountApprovalStatus,
   type RecurringSeries,
@@ -73,6 +79,7 @@ import {
   type RuleId,
   type SyncRevision,
   type TransactionId,
+  type UpdateGeminiModelSettingsBody,
 } from '@clairflux/shared';
 import {
   and,
@@ -98,6 +105,7 @@ import { createNeonClients, type NeonClients } from './db/client.js';
 import { consolidateRevolutAccountsInTx } from './db/consolidate-revolut.js';
 import {
   ensureAppSecretsSchema,
+  ensureAppSettingsSchema,
   ensureBalanceAnchorsSchema,
   ensureDriveArchivesSchema,
   ensureGovernanceAndBudgetSettingsSchema,
@@ -115,6 +123,7 @@ import {
   aiMonthlyBriefs,
   aiRuleSuggestions,
   appSecrets,
+  appSettings,
   appliedClientMutations,
   budgetConfigs,
   budgetLimits,
@@ -2892,9 +2901,9 @@ export function createNeonAppDependencies(
     }
   };
 
-  const callWorkerGeminiKeyReload = async (): Promise<void> => {
+  const notifyWorkerReload = async (path: string, label: string): Promise<void> => {
     try {
-      await fetch(`${env.SYNC_WORKER_URL}/internal/settings/gemini-key/reload`, {
+      const response = await fetch(`${env.SYNC_WORKER_URL}${path}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2904,9 +2913,14 @@ export function createNeonAppDependencies(
         body: '{}',
         signal: AbortSignal.timeout(5_000),
       });
+      if (!response.ok) {
+        console.warn(
+          `[api] Notification reload ${label} vers sync-worker refusée (HTTP ${response.status} — sera rafraîchie sous 10s).`,
+        );
+      }
     } catch (err) {
       console.warn(
-        '[api] Notification reload clé Gemini vers sync-worker échouée (sera rafraîchie sous 10s):',
+        `[api] Notification reload ${label} vers sync-worker échouée (sera rafraîchie sous 10s):`,
         err instanceof Error ? err.message : String(err),
       );
     }
@@ -2968,7 +2982,7 @@ export function createNeonAppDependencies(
           },
         });
 
-      await callWorkerGeminiKeyReload();
+      await notifyWorkerReload('/internal/settings/gemini-key/reload', 'clé Gemini');
 
       return {
         ok: true,
@@ -2983,7 +2997,7 @@ export function createNeonAppDependencies(
 
     async resetGeminiKey(): Promise<GeminiKeyStatus> {
       await clients.httpDb.delete(appSecrets).where(eq(appSecrets.key, GEMINI_SECRET_KEY));
-      await callWorkerGeminiKeyReload();
+      await notifyWorkerReload('/internal/settings/gemini-key/reload', 'clé Gemini');
       return {
         configured: true,
         source: 'env',
@@ -3005,6 +3019,84 @@ export function createNeonAppDependencies(
         valid: testOutcome.valid,
         message: testOutcome.message,
         status_code: testOutcome.statusCode,
+      };
+    },
+
+    async getGeminiModelSettings(): Promise<GeminiModelSettings> {
+      const rows = await clients.httpDb
+        .select()
+        .from(appSettings)
+        .where(eq(appSettings.key, GEMINI_MODEL_SETTING_KEY))
+        .limit(1);
+      const row = rows[0];
+      if (row !== undefined) {
+        const parsed = parseStoredGeminiModelSettings(row.valueJson);
+        if (parsed.ok) {
+          return {
+            model: parsed.value.model,
+            thinking_level: parsed.value.thinking_level,
+            source: 'database',
+            updated_at: row.updatedAt.toISOString(),
+          };
+        }
+        console.warn(
+          '[api] Configuration modèle Gemini invalide en base, repli par défaut:',
+          parsed.reason,
+        );
+      }
+      return {
+        model: DEFAULT_GEMINI_4_MODEL,
+        thinking_level: DEFAULT_GEMINI_THINKING_LEVEL,
+        source: 'default',
+        updated_at: null,
+      };
+    },
+
+    async updateGeminiModelSettings(
+      input: UpdateGeminiModelSettingsBody,
+    ): Promise<GeminiModelSettings> {
+      const validated = UpdateGeminiModelSettingsBodySchema.parse(input);
+      const now = new Date();
+      const valueJson: Record<string, unknown> = {
+        model: validated.model,
+        thinking_level: validated.thinking_level,
+      };
+
+      await clients.httpDb
+        .insert(appSettings)
+        .values({
+          key: GEMINI_MODEL_SETTING_KEY,
+          valueJson,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: appSettings.key,
+          set: {
+            valueJson,
+            updatedAt: now,
+          },
+        });
+
+      await notifyWorkerReload('/internal/settings/gemini-model/reload', 'modèle Gemini');
+
+      return {
+        model: validated.model,
+        thinking_level: validated.thinking_level,
+        source: 'database',
+        updated_at: now.toISOString(),
+      };
+    },
+
+    async resetGeminiModelSettings(): Promise<GeminiModelSettings> {
+      await clients.httpDb
+        .delete(appSettings)
+        .where(eq(appSettings.key, GEMINI_MODEL_SETTING_KEY));
+      await notifyWorkerReload('/internal/settings/gemini-model/reload', 'modèle Gemini');
+      return {
+        model: DEFAULT_GEMINI_4_MODEL,
+        thinking_level: DEFAULT_GEMINI_THINKING_LEVEL,
+        source: 'default',
+        updated_at: null,
       };
     },
   };
@@ -7278,6 +7370,7 @@ async function ensureAllStartupSchemas(clients: NeonClients): Promise<void> {
   await ensureDriveArchivesSchema(clients);
   await ensureBalanceAnchorsSchema(clients);
   await ensureAppSecretsSchema(clients);
+  await ensureAppSettingsSchema(clients);
   await ensureGovernanceAndBudgetSettingsSchema(clients);
   try {
     await clients.poolDb

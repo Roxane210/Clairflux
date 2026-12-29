@@ -11,18 +11,25 @@ import {
   CentsSchema,
   CheckpointErrorCodeSchema,
   CurrencySchema,
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
   EUR_FX_RATE_MICRO,
   FxRateMicroSchema,
   FxSourceSchema,
+  GEMINI_MODEL_SETTING_KEY,
   INTERNAL_TRANSFER_SUBCATEGORY_ID,
   IsoDateSchema,
   RuleMatchModeSchema,
   TRANSFERS_ROOT_CATEGORY_ID,
   UNCATEGORIZED_CATEGORY_ID,
   assertNever,
+  buildGeminiFallbackChain,
   classifyRevolutAccountCanonical,
   convertToEurCents,
+  extractGeminiOutputText,
   isAllowedDriveFolderId,
+  parseStoredGeminiModelSettings,
+  resolveThinkingLevelForModel,
   toCents,
   toFxRateMicro,
   type AccountType,
@@ -36,6 +43,10 @@ import {
   type Currency,
   type DetectedTransferPair,
   type FxRateMicro,
+  type Gemini4Model,
+  type GeminiGenerativeModelName,
+  type GeminiModelSettingsSource,
+  type GeminiThinkingLevel,
   type PendingAccountSampleTx,
   type FxSource,
   type RuleMatchMode,
@@ -96,6 +107,7 @@ import {
   runAiCategorizationBackfill,
   type AiCategorizationRunResult,
   type CancelAiBackfillResult,
+  type GeminiModelExecutionConfig,
   type TriggerAiBackfillResult,
 } from './ai-categorizer.js';
 import {
@@ -122,13 +134,10 @@ import { decryptSecret } from './secret-crypto.js';
 // Constants & Canonical Error Types
 // ============================================================================
 
-export const GEMINI_FALLBACK_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
-] as const;
+export const GEMINI_FALLBACK_MODELS: readonly GeminiGenerativeModelName[] =
+  buildGeminiFallbackChain(DEFAULT_GEMINI_4_MODEL);
 
-export type GeminiModelName = (typeof GEMINI_FALLBACK_MODELS)[number];
+export type GeminiModelName = GeminiGenerativeModelName;
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 120_000;
 const MS_PER_DAY = 86_400_000;
@@ -353,7 +362,7 @@ export const CheckpointPayloadEnvelopeSchema = z.discriminatedUnion('kind', [
 export type CheckpointPayloadEnvelope = z.infer<typeof CheckpointPayloadEnvelopeSchema>;
 
 // ============================================================================
-// Gemini Client & 3-Model Fallback Extraction Engine
+// Gemini Client & Multi-Model Fallback Extraction Engine
 // ============================================================================
 
 export type GeminiCallErrorCode = Extract<
@@ -367,6 +376,7 @@ export interface GeminiGenerateRequest {
   readonly systemInstruction?: string | undefined;
   readonly timeoutMs: number;
   readonly pdfInlineBase64?: string | undefined;
+  readonly thinkingLevel?: GeminiThinkingLevel | undefined;
 }
 
 export type GeminiModelResponse =
@@ -394,6 +404,7 @@ const GeminiRestApiResponseSchema = z.object({
               .array(
                 z.object({
                   text: z.string().optional(),
+                  thought: z.boolean().optional(),
                 }),
               )
               .optional(),
@@ -556,6 +567,11 @@ export function createHttpGeminiClient(options: {
             ]
           : [{ text: request.prompt }];
 
+      const resolvedThinkingLevel =
+        request.thinkingLevel !== undefined
+          ? resolveThinkingLevelForModel(request.model, request.thinkingLevel)
+          : undefined;
+
       let response: Response;
       try {
         response = await fetchFn(endpoint, {
@@ -577,6 +593,9 @@ export function createHttpGeminiClient(options: {
               temperature: 0,
               maxOutputTokens: 65536,
               responseMimeType: 'application/json',
+              ...(resolvedThinkingLevel !== undefined
+                ? { thinkingConfig: { thinkingLevel: resolvedThinkingLevel } }
+                : {}),
             },
           }),
           signal: AbortSignal.timeout(request.timeoutMs),
@@ -650,7 +669,7 @@ export function createHttpGeminiClient(options: {
 
       const envelope = GeminiRestApiResponseSchema.safeParse(rawBody);
       const rawText = envelope.success
-        ? envelope.data.candidates?.[0]?.content?.parts?.[0]?.text
+        ? extractGeminiOutputText(envelope.data.candidates?.[0]?.content?.parts)
         : undefined;
 
       if (rawText === undefined || rawText.trim().length === 0) {
@@ -930,8 +949,13 @@ export async function extractBatchWithFallback(input: {
   readonly batch: PdfTextBatch;
   readonly timeoutMs?: number | undefined;
   readonly pdfInlineBase64?: string | undefined;
+  readonly modelConfig?: GeminiModelExecutionConfig | undefined;
 }): Promise<BatchExtractionResult> {
   const timeoutMs = input.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
+  const primaryModel: Gemini4Model = input.modelConfig?.model ?? DEFAULT_GEMINI_4_MODEL;
+  const thinkingLevel: GeminiThinkingLevel =
+    input.modelConfig?.thinkingLevel ?? DEFAULT_GEMINI_THINKING_LEVEL;
+  const fallbackChain = buildGeminiFallbackChain(primaryModel);
   const prompt = buildStatementExtractionPrompt({
     bank: input.bank,
     fileName: input.fileName,
@@ -946,7 +970,8 @@ export async function extractBatchWithFallback(input: {
     readonly message?: string | undefined;
   }> = [];
 
-  for (const model of GEMINI_FALLBACK_MODELS) {
+  for (const model of fallbackChain) {
+    const resolvedThinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
     const response = await input.client.generateStructuredStatement({
       model,
       prompt,
@@ -955,6 +980,7 @@ export async function extractBatchWithFallback(input: {
       ...(input.pdfInlineBase64 !== undefined
         ? { pdfInlineBase64: input.pdfInlineBase64 }
         : {}),
+      ...(resolvedThinkingLevel !== undefined ? { thinkingLevel: resolvedThinkingLevel } : {}),
     });
 
     if (!response.ok) {
@@ -1028,7 +1054,7 @@ export async function extractBatchWithFallback(input: {
 
   throw new PipelineStepError(
     fallbackCode,
-    `Échec d'extraction Gemini après fallback complet [${GEMINI_FALLBACK_MODELS.join(' -> ')}] : ${summary}`,
+    `Échec d'extraction Gemini après fallback complet [${fallbackChain.join(' -> ')}] : ${summary}`,
   );
 }
 
@@ -1888,6 +1914,12 @@ export const appSecretsTable = pgTable('app_secrets', {
   updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
 });
 
+export const appSettingsTable = pgTable('app_settings', {
+  key: varchar('key', { length: 64 }).primaryKey(),
+  valueJson: jsonb('value_json').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
+});
+
 export const accountAliasesTable = pgTable('account_aliases', {
   id: uuid('id').primaryKey().defaultRandom(),
   bank: bankEnum('bank').notNull(),
@@ -1931,6 +1963,7 @@ const workerSchema = {
   categorizationRules: categorizationRulesTable,
   transactions: transactionsTable,
   appSecrets: appSecretsTable,
+  appSettings: appSettingsTable,
   accountAliases: accountAliasesTable,
   pendingAccountApprovals: pendingAccountApprovalsTable,
 } as const;
@@ -2295,6 +2328,12 @@ export class NeonCheckpointStore implements CheckpointStore {
         updated_at timestamptz NOT NULL DEFAULT now(),
         CONSTRAINT chk_app_secrets_key_non_empty CHECK (char_length(trim(key)) > 0),
         CONSTRAINT chk_app_secrets_value_non_empty CHECK (char_length(trim(encrypted_value)) > 0)
+      );`,
+      `CREATE TABLE IF NOT EXISTS app_settings (
+        key varchar(64) PRIMARY KEY,
+        value_json jsonb NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT chk_app_settings_key_non_empty CHECK (char_length(trim(key)) > 0)
       );`,
       `ALTER TYPE checkpoint_status_enum ADD VALUE IF NOT EXISTS 'awaiting_account_approval';`,
       `CREATE TABLE IF NOT EXISTS account_aliases (
@@ -3426,6 +3465,9 @@ export interface IngestionPipelineDependencies {
   readonly extractPdfPages?: PdfTextExtractor | undefined;
   readonly geminiTimeoutMs?: number | undefined;
   readonly allowRawPdfOcr?: boolean | undefined;
+  readonly getModelConfig?:
+    | (() => Promise<GeminiModelExecutionConfig> | GeminiModelExecutionConfig)
+    | undefined;
 }
 
 async function resolveTransactionsFx(
@@ -3737,6 +3779,8 @@ export async function runIngestionPipeline(
             console.info(
               `[sync-worker] Extraction Gemini lot ${batch.batchIndex + 1}/${prepared.batches.length} (${file.fileName}, pages ${batch.pageStart}-${batch.pageEnd}${pdfInlineBase64 !== undefined ? ', OCR PDF natif' : ''})...`,
             );
+            const batchModelConfig =
+              deps.getModelConfig !== undefined ? await deps.getModelConfig() : undefined;
             const batchExtraction = await extractBatchWithFallback({
               client: deps.geminiClient,
               bank: file.bank,
@@ -3746,6 +3790,7 @@ export async function runIngestionPipeline(
               batch,
               timeoutMs: deps.geminiTimeoutMs,
               pdfInlineBase64,
+              modelConfig: batchModelConfig,
             });
             console.info(
               `[sync-worker] Lot ${batch.batchIndex + 1}/${prepared.batches.length} extrait via ${batchExtraction.modelUsed} (${batchExtraction.extraction.transactions.length} op.).`,
@@ -4092,6 +4137,95 @@ export function createDynamicGeminiApiKeyProvider(options: {
   };
 }
 
+const GEMINI_CONFIG_CACHE_TTL_MS = 10_000;
+
+export interface ResolvedGeminiModelConfig extends GeminiModelExecutionConfig {
+  readonly source: GeminiModelSettingsSource;
+}
+
+export interface DynamicGeminiConfigProvider {
+  getModelConfig(): Promise<ResolvedGeminiModelConfig>;
+  invalidateCache(): void;
+}
+
+export function createDynamicGeminiConfigProvider(options: {
+  readonly databaseUrl: string;
+  readonly httpDb?: NeonHttpDatabase<typeof workerSchema> | undefined;
+  readonly nowMs?: (() => number) | undefined;
+}): DynamicGeminiConfigProvider {
+  const validatedUrl = NeonDatabaseUrlSchema.parse(options.databaseUrl);
+  const httpDb = options.httpDb ?? drizzleHttp(neon(validatedUrl), { schema: workerSchema });
+  const getNowMs = options.nowMs ?? (() => Date.now());
+
+  let cached: (ResolvedGeminiModelConfig & { readonly expiresAtMs: number }) | null = null;
+  let cacheGeneration = 0;
+
+  const refresh = async (): Promise<ResolvedGeminiModelConfig> => {
+    const nowMs = getNowMs();
+    if (cached !== null && nowMs < cached.expiresAtMs) {
+      return {
+        model: cached.model,
+        thinkingLevel: cached.thinkingLevel,
+        source: cached.source,
+      };
+    }
+
+    const reqGeneration = cacheGeneration;
+    const fallback: ResolvedGeminiModelConfig = {
+      model: DEFAULT_GEMINI_4_MODEL,
+      thinkingLevel: DEFAULT_GEMINI_THINKING_LEVEL,
+      source: 'default',
+    };
+
+    try {
+      const rows = await httpDb
+        .select({ valueJson: appSettingsTable.valueJson })
+        .from(appSettingsTable)
+        .where(eq(appSettingsTable.key, GEMINI_MODEL_SETTING_KEY))
+        .limit(1);
+
+      const rawValue = rows[0]?.valueJson;
+      if (rawValue !== undefined) {
+        const parsed = parseStoredGeminiModelSettings(rawValue);
+        if (parsed.ok) {
+          const resolved: ResolvedGeminiModelConfig = {
+            model: parsed.value.model,
+            thinkingLevel: parsed.value.thinking_level,
+            source: 'database',
+          };
+          if (reqGeneration === cacheGeneration) {
+            cached = { ...resolved, expiresAtMs: getNowMs() + GEMINI_CONFIG_CACHE_TTL_MS };
+          }
+          return resolved;
+        }
+        console.warn(
+          '[sync-worker] Configuration modèle Gemini invalide en base, repli par défaut:',
+          parsed.reason,
+        );
+      }
+
+      if (reqGeneration === cacheGeneration) {
+        cached = { ...fallback, expiresAtMs: getNowMs() + GEMINI_CONFIG_CACHE_TTL_MS };
+      }
+      return fallback;
+    } catch (err) {
+      console.warn(
+        '[sync-worker] Lecture configuration modèle Gemini en base indisponible, repli par défaut:',
+        err instanceof Error ? err.message : String(err),
+      );
+      return fallback;
+    }
+  };
+
+  return {
+    getModelConfig: refresh,
+    invalidateCache(): void {
+      cached = null;
+      cacheGeneration += 1;
+    },
+  };
+}
+
 export interface WorkerAppDependencies {
   readonly internalWorkerToken: string;
   readonly now?: (() => Date) | undefined;
@@ -4121,6 +4255,7 @@ export interface WorkerAppDependencies {
     | ((apiKey?: string | undefined) => Promise<GeminiKeyTestResult>)
     | undefined;
   readonly reloadGeminiKey?: (() => void) | undefined;
+  readonly reloadGeminiModelConfig?: (() => void) | undefined;
   readonly resumeCheckpointCommit?:
     | ((checkpointId: string) => Promise<ResumeCheckpointOutcome>)
     | undefined;
@@ -4771,6 +4906,23 @@ export function createWorkerApp(deps: WorkerAppDependencies): Hono {
     return c.json({ ok: true as const }, 200);
   });
 
+  app.post('/internal/settings/gemini-model/reload', (c) => {
+    if (!isAuthorizedInternalRequest(c, deps.internalWorkerToken)) {
+      return c.json(
+        {
+          error: {
+            code: 'UNAUTHORIZED' as const,
+            message: 'Jeton interne sync-worker absent ou invalide.',
+          },
+        },
+        401,
+      );
+    }
+
+    deps.reloadGeminiModelConfig?.();
+    return c.json({ ok: true as const }, 200);
+  });
+
   app.post('/internal/checkpoints/:checkpointId/resume-commit', async (c) => {
     if (!isAuthorizedInternalRequest(c, deps.internalWorkerToken)) {
       return c.json(
@@ -4859,6 +5011,10 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
     internalWorkerToken: env.INTERNAL_WORKER_TOKEN,
     encryptionKey: env.APP_SECRETS_ENCRYPTION_KEY,
     fallbackEnvKey: env.GEMINI_API_KEY,
+    httpDb: store.getHttpDb(),
+  });
+  const geminiConfigProvider = createDynamicGeminiConfigProvider({
+    databaseUrl: env.DATABASE_URL,
     httpDb: store.getHttpDb(),
   });
   const geminiClient = createHttpGeminiClient({
@@ -4951,6 +5107,7 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
         store: aiStore,
         geminiClient: aiGeminiClient,
         isCancelRequested: () => activeAiCancelRequested,
+        getModelConfig: () => geminiConfigProvider.getModelConfig(),
       },
       {
         runId,
@@ -5006,9 +5163,11 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
     cancelAiBackfill,
     async generateMonthlyBrief(request): Promise<GenerateWorkerMonthlyBriefResult> {
       try {
+        const modelConfig = await geminiConfigProvider.getModelConfig();
         const generated = await generateAiMonthlyBrief({
           request,
           client: aiMonthlyBriefClient,
+          modelConfig,
         });
         return {
           ok: true,
@@ -5055,6 +5214,9 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
     },
     reloadGeminiKey(): void {
       geminiKeyProvider.invalidateCache();
+    },
+    reloadGeminiModelConfig(): void {
+      geminiConfigProvider.invalidateCache();
     },
     async resumeCheckpointCommit(checkpointId): Promise<ResumeCheckpointOutcome> {
       await startupReconcilePromise;
@@ -5126,6 +5288,7 @@ export function startWorkerRuntime(rawEnv: Readonly<Record<string, string | unde
           checkpointStore: store,
           fxRateService,
           allowRawPdfOcr: rawEnv['ALLOW_RAW_PDF_GEMINI_OCR'] === 'true',
+          getModelConfig: () => geminiConfigProvider.getModelConfig(),
         },
         {
           runId,

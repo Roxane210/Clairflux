@@ -534,7 +534,7 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
     expect(appliedRow?.category).toBe('Courses & Supermarché');
     expect(appliedRow?.aiConfidenceBp).toBe(8500);
     expect(appliedRow?.aiReason?.length).toBe(AI_MAX_REASON_LENGTH);
-    expect(appliedRow?.aiModel).toBe('gemini-4-hydrogen');
+    expect(appliedRow?.aiModel).toBe('gemini-helium');
     expect(appliedRow?.revision).toBeGreaterThan(1);
 
     const reviewRow = store.transactions.get(txJustBelow.id);
@@ -548,7 +548,7 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
     expect(reviewRow?.revision).toBeGreaterThan(1);
   });
 
-  it('bascule sur la chaîne de repli 3 modèles (decisions 503 -> 429 -> JSON invalide -> succès) et envoie x-goog-api-key en header uniquement', async () => {
+  it('bascule sur la chaîne de repli complète (decisions 503 -> helium 429 -> hydrogen 429 -> 3.8-flash JSON invalide -> succès 3.1-flash-lite) et envoie x-goog-api-key en header uniquement', async () => {
     const calledUrls: string[] = [];
     const calledHeaders: Array<HeadersInit | undefined> = [];
 
@@ -562,8 +562,13 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
           status: 503,
         });
       }
+      if (urlStr.includes('gemini-helium')) {
+        return new Response(JSON.stringify({ error: { message: 'Quota exceeded Helium' } }), {
+          status: 429,
+        });
+      }
       if (urlStr.includes('gemini-4-hydrogen')) {
-        return new Response(JSON.stringify({ error: { message: 'Quota exceeded' } }), {
+        return new Response(JSON.stringify({ error: { message: 'Quota exceeded Hydrogen' } }), {
           status: 429,
         });
       }
@@ -634,7 +639,7 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
       expect(outcome.validation.decisions[0]?.subcategoryId).toBe(SUB_CARBURANT);
     }
 
-    expect(calledUrls).toHaveLength(4);
+    expect(calledUrls).toHaveLength(5);
     for (const url of calledUrls) {
       expect(url).not.toContain('key=');
       expect(url).not.toContain('secret-gemini-api-key-123');
@@ -1194,7 +1199,7 @@ describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optim
 
         expect(outcome.ok, scenario.label).toBe(true);
         if (outcome.ok) {
-          expect(outcome.modelUsed, scenario.label).toBe('gemini-4-hydrogen');
+          expect(outcome.modelUsed, scenario.label).toBe('gemini-helium');
           expect(outcome.attempts[0]?.model, scenario.label).toBe(AI_GEMINI_DECISION_MODEL);
           expect(outcome.attempts[0]?.errorCode, scenario.label).toBeDefined();
         }
@@ -1281,11 +1286,11 @@ describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optim
 
       expect(calledUrls.some((u) => u.includes('/v1beta/decisions'))).toBe(false);
       expect(calledUrls).toHaveLength(1);
-      expect(calledUrls[0]).toContain('gemini-4-hydrogen');
+      expect(calledUrls[0]).toContain('gemini-helium');
 
       expect(outcome.ok).toBe(true);
       if (outcome.ok) {
-        expect(outcome.modelUsed).toBe('gemini-4-hydrogen');
+        expect(outcome.modelUsed).toBe('gemini-helium');
         expect(outcome.validation.decisions).toHaveLength(1);
         expect(outcome.validation.decisions[0]?.subcategoryId).toBe(firstSubId);
       }
@@ -1571,6 +1576,89 @@ describe('HTTP 401/403 fail-fast et fournisseur dynamique apiKey', () => {
 
       expect(seenKeys).toEqual(['rotated-key-v1', 'rotated-key-v2']);
     } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('transmet thinkingConfig.thinkingLevel adapté à chaque modèle Gemini 4 en repli et l’omet sur legacy', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      const sentConfigs: Array<{ readonly url: string; readonly generationConfig: Record<string, unknown> }> = [];
+
+      const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+        const urlStr = String(url);
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          generationConfig?: Record<string, unknown>;
+        };
+        if (!urlStr.includes('/v1beta/decisions')) {
+          sentConfigs.push({
+            url: urlStr,
+            generationConfig: body.generationConfig ?? {},
+          });
+        }
+        if (urlStr.includes('/v1beta/decisions')) {
+          return new Response(JSON.stringify({ error: { message: 'Decisions unavailable' } }), { status: 503 });
+        }
+        if (urlStr.includes('gemini-helium')) {
+          return new Response(JSON.stringify({ error: { message: 'Helium 429' } }), { status: 429 });
+        }
+        if (urlStr.includes('gemini-4-hydrogen')) {
+          return new Response(JSON.stringify({ error: { message: 'Hydrogen 429' } }), { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        results: [
+                          {
+                            key: 'k1',
+                            category_id: CAT_ALIMENTATION,
+                            subcategory_id: SUB_COURSES,
+                            confidence_bp: 9200,
+                            reason: 'Supermarché',
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { totalTokenCount: 111 },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const client = createHttpGeminiCategorizerClient({
+        apiKey: 'secret-model-effort-key',
+        fetchImpl,
+      });
+
+      const outcome = await categorizeBatchWithFallback({
+        client,
+        catalog,
+        batch: [makeCandidate({ cleanLabel: 'CARREFOUR MARKET' })],
+        modelConfig: { model: 'gemini-helium', thinkingLevel: 'minimal' },
+      });
+
+      expect(outcome.ok).toBe(true);
+      expect(sentConfigs).toHaveLength(3);
+      expect(sentConfigs[0]?.url).toContain('gemini-helium');
+      expect(sentConfigs[0]?.generationConfig['thinkingConfig']).toEqual({ thinkingLevel: 'minimal' });
+      expect(sentConfigs[1]?.url).toContain('gemini-4-hydrogen');
+      // minimal is clamped to low on gemini-4-hydrogen
+      expect(sentConfigs[1]?.generationConfig['thinkingConfig']).toEqual({ thinkingLevel: 'low' });
+      expect(sentConfigs[2]?.url).toContain('gemini-3.8-flash');
+      expect(sentConfigs[2]?.generationConfig['thinkingConfig']).toBeUndefined();
+    } finally {
+      warnSpy.mockRestore();
       infoSpy.mockRestore();
     }
   });

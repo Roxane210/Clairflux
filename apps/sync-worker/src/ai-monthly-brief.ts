@@ -4,14 +4,22 @@ import {
   BudgetMonthSchema,
   BudgetScopeSchema,
   CurrencySchema,
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
+  buildGeminiFallbackChain,
+  extractGeminiOutputText,
+  resolveThinkingLevelForModel,
   sanitizeBankLabelForAi,
   type AiMonthlyBriefSummary,
+  type Gemini4Model,
+  type GeminiGenerativeModelName,
+  type GeminiThinkingLevel,
 } from '@clairflux/shared';
 import { z } from 'zod';
 import {
-  AI_GEMINI_FALLBACK_MODELS,
   type AiGeminiErrorCode,
   type AiGeminiModelName,
+  type GeminiModelExecutionConfig,
 } from './ai-categorizer.js';
 import type { FetchLike } from './drive-pdf.js';
 
@@ -98,9 +106,10 @@ export type GenerateWorkerMonthlyBriefResult =
     };
 
 export interface GeminiMonthlyBriefModelRequest {
-  readonly model: AiGeminiModelName;
+  readonly model: GeminiGenerativeModelName;
   readonly prompt: string;
   readonly timeoutMs: number;
+  readonly thinkingLevel?: GeminiThinkingLevel | undefined;
 }
 
 export type GeminiMonthlyBriefModelResponse =
@@ -305,6 +314,7 @@ const GeminiBriefRestResponseSchema = z.object({
               .array(
                 z.object({
                   text: z.string().optional(),
+                  thought: z.boolean().optional(),
                 }),
               )
               .optional(),
@@ -372,6 +382,12 @@ export function createHttpGeminiMonthlyBriefClient(options: {
         };
       }
 
+      const resolvedThinkingLevel =
+        request.thinkingLevel !== undefined
+          ? resolveThinkingLevelForModel(request.model, request.thinkingLevel)
+          : undefined;
+      const maxOutputTokens = resolvedThinkingLevel !== undefined ? 8192 : 2048;
+
       let response: Response;
       try {
         response = await fetchImpl(endpoint, {
@@ -384,8 +400,11 @@ export function createHttpGeminiMonthlyBriefClient(options: {
             contents: [{ role: 'user', parts: [{ text: request.prompt }] }],
             generationConfig: {
               temperature: 0.2,
-              maxOutputTokens: 2048,
+              maxOutputTokens,
               responseMimeType: 'application/json',
+              ...(resolvedThinkingLevel !== undefined
+                ? { thinkingConfig: { thinkingLevel: resolvedThinkingLevel } }
+                : {}),
             },
           }),
           signal: AbortSignal.timeout(effectiveTimeoutMs),
@@ -448,7 +467,7 @@ export function createHttpGeminiMonthlyBriefClient(options: {
 
       const envelope = GeminiBriefRestResponseSchema.safeParse(rawBody);
       const rawText = envelope.success
-        ? envelope.data.candidates?.[0]?.content?.parts?.[0]?.text
+        ? extractGeminiOutputText(envelope.data.candidates?.[0]?.content?.parts)
         : undefined;
 
       if (rawText === undefined || rawText.trim().length === 0) {
@@ -468,7 +487,7 @@ export function createHttpGeminiMonthlyBriefClient(options: {
 }
 
 // ============================================================================
-// 3-Model Fallback Orchestrator (`generateAiMonthlyBrief`)
+// Multi-Model Fallback Orchestrator (`generateAiMonthlyBrief`)
 // ============================================================================
 
 export type GenerateAiMonthlyBriefInput =
@@ -476,24 +495,31 @@ export type GenerateAiMonthlyBriefInput =
       readonly request: AiMonthlyBriefRequest;
       readonly client: GeminiMonthlyBriefClient;
       readonly timeoutMs?: number | undefined;
+      readonly modelConfig?: GeminiModelExecutionConfig | undefined;
     }
   | {
       readonly request: AiMonthlyBriefRequest;
       readonly apiKey: string | (() => Promise<string> | string);
       readonly fetchImpl?: FetchLike | undefined;
       readonly timeoutMs?: number | undefined;
+      readonly modelConfig?: GeminiModelExecutionConfig | undefined;
     };
 
 /**
- * Generates an anonymized plain-text French Monthly Brief using Gemini's 3-model
- * fallback chain (`gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite`)
- * authenticated strictly via `'x-goog-api-key'`.
+ * Generates an anonymized plain-text French Monthly Brief using Gemini's fallback
+ * chain starting with the configured Gemini 4 model (default `gemini-helium ->
+ * gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite`) authenticated
+ * strictly via `'x-goog-api-key'`.
  */
 export async function generateAiMonthlyBrief(
   input: GenerateAiMonthlyBriefInput,
 ): Promise<GenerateAiMonthlyBriefOutput> {
   const validatedRequest = AiMonthlyBriefRequestSchema.parse(input.request);
   const timeoutMs = input.timeoutMs ?? DEFAULT_MONTHLY_BRIEF_TIMEOUT_MS;
+  const primaryModel: Gemini4Model = input.modelConfig?.model ?? DEFAULT_GEMINI_4_MODEL;
+  const thinkingLevel: GeminiThinkingLevel =
+    input.modelConfig?.thinkingLevel ?? DEFAULT_GEMINI_THINKING_LEVEL;
+  const fallbackChain = buildGeminiFallbackChain(primaryModel);
   const client: GeminiMonthlyBriefClient =
     'client' in input
       ? input.client
@@ -510,11 +536,13 @@ export async function generateAiMonthlyBrief(
     readonly message: string;
   }> = [];
 
-  for (const model of AI_GEMINI_FALLBACK_MODELS) {
+  for (const model of fallbackChain) {
+    const resolvedThinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
     const response = await client.generateBrief({
       model,
       prompt,
       timeoutMs,
+      ...(resolvedThinkingLevel !== undefined ? { thinkingLevel: resolvedThinkingLevel } : {}),
     });
 
     if (!response.ok) {
@@ -553,7 +581,7 @@ export async function generateAiMonthlyBrief(
 
   throw new AiMonthlyBriefGenerationError(
     finalCode,
-    `Échec génération bilan IA mensuel après fallback [${AI_GEMINI_FALLBACK_MODELS.join(' -> ')}] : ${summaryMessage}`,
+    `Échec génération bilan IA mensuel après fallback [${fallbackChain.join(' -> ')}] : ${summaryMessage}`,
     attempts,
   );
 }

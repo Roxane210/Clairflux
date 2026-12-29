@@ -43,6 +43,7 @@ import {
   UnmarkTransferGroupBodySchema,
   UpdateBudgetSettingsBodySchema,
   UpdateGeminiKeyBodySchema,
+  UpdateGeminiModelSettingsBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpsertBudgetConfigBodySchema,
   UpsertBudgetOverrideBodySchema,
@@ -91,6 +92,7 @@ import {
   type ForecastResponse,
   type FxRateMicro,
   type GeminiKeyStatus,
+  type GeminiModelSettings,
   type GenerateAiMonthlyBriefBody,
   type MergeAccountsBody,
   type MergeAccountsResult,
@@ -114,6 +116,7 @@ import {
   type TopMerchantsResponse,
   type TransactionId,
   type UpdateBudgetSettingsBody,
+  type UpdateGeminiModelSettingsBody,
   type UpdateRecurringSeriesBody,
   type UpsertBalanceAnchorBody,
   type UpsertBudgetConfigBody,
@@ -346,6 +349,7 @@ export {
   ResolvePendingAccountApprovalBodySchema,
   UpdateBudgetSettingsBodySchema,
   UpdateGeminiKeyBodySchema,
+  UpdateGeminiModelSettingsBodySchema,
 };
 
 export interface SettingsService {
@@ -356,6 +360,9 @@ export interface SettingsService {
   >;
   resetGeminiKey(): Promise<GeminiKeyStatus>;
   testActiveGeminiKey(): Promise<TestGeminiKeyResponse>;
+  getGeminiModelSettings?(): Promise<GeminiModelSettings>;
+  updateGeminiModelSettings?(input: UpdateGeminiModelSettingsBody): Promise<GeminiModelSettings>;
+  resetGeminiModelSettings?(): Promise<GeminiModelSettings>;
 }
 
 export const AccountsQuerySchema = z.object({

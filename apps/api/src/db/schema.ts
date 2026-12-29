@@ -896,6 +896,21 @@ export const appSecrets = pgTable(
   ],
 );
 
+export const appSettings = pgTable(
+  'app_settings',
+  {
+    key: varchar('key', { length: 64 }).primaryKey(),
+    valueJson: jsonb('value_json').$type<Record<string, unknown>>().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    check('chk_app_settings_key_non_empty', sql`char_length(trim(key)) > 0`),
+    check('chk_app_settings_value_object', sql`jsonb_typeof(value_json) = 'object'`),
+  ],
+);
+
 export const accountAliases = pgTable(
   'account_aliases',
   {
@@ -1225,6 +1240,9 @@ export type NewAccountBalanceAnchorRow = typeof accountBalanceAnchors.$inferInse
 export type AppSecretRow = typeof appSecrets.$inferSelect;
 export type NewAppSecretRow = typeof appSecrets.$inferInsert;
 
+export type AppSettingRow = typeof appSettings.$inferSelect;
+export type NewAppSettingRow = typeof appSettings.$inferInsert;
+
 export type AccountAliasRow = typeof accountAliases.$inferSelect;
 export type NewAccountAliasRow = typeof accountAliases.$inferInsert;
 
@@ -1273,6 +1291,7 @@ export const schema = {
   aiMonthlyBriefs,
   accountBalanceAnchors,
   appSecrets,
+  appSettings,
   accountAliases,
   pendingAccountApprovals,
   budgetSettings,

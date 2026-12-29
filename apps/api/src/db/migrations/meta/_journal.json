@@ -43,6 +43,13 @@
       "when": 1735150000000,
       "tag": "0006_v13_v14_anchors_secrets_governance_expand",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1766966400000,
+      "tag": "0007_app_settings_gemini_config_expand",
+      "breakpoints": true
     }
   ]
 }

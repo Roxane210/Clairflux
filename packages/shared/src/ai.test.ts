@@ -14,11 +14,25 @@ import {
   AiRuleSuggestionStatusSchema,
   ApiErrorCodeSchema,
   CLAIRFLUX_BUILD_VERSION,
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
   DeltaSyncResponseSchema,
+  GEMINI_4_MODELS,
+  GEMINI_4_MODEL_CATALOG,
+  GEMINI_4_MODEL_CATALOG_BY_ID,
+  GEMINI_4_MODEL_THINKING_LEVELS,
+  GEMINI_MODEL_SETTING_KEY,
+  GEMINI_THINKING_LEVELS,
+  GeminiModelSettingsSchema,
   ResolveAiReviewBatchSchema,
   ResolveAiReviewDecisionSchema,
   TransactionSchema,
+  UpdateGeminiModelSettingsBodySchema,
+  buildGeminiFallbackChain,
+  extractGeminiOutputText,
   extractMerchantPatternForRule,
+  parseStoredGeminiModelSettings,
+  resolveThinkingLevelForModel,
   sanitizeBankLabelForAi,
   shouldAutoApplyAiSuggestion,
 } from './index.js';
@@ -263,5 +277,140 @@ describe('Lot 2 Zod contracts & v1 backward compatibility', () => {
       ],
     });
     expect(deltaWithAi.success).toBe(true);
+  });
+});
+
+describe('Gemini 4 model & thinkingLevel configuration helpers', () => {
+  it('defines gemini-helium + medium as defaults and catalogs all 4 Gemini 4 models', () => {
+    expect(DEFAULT_GEMINI_4_MODEL).toBe('gemini-helium');
+    expect(DEFAULT_GEMINI_THINKING_LEVEL).toBe('medium');
+    expect(GEMINI_4_MODELS).toEqual([
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+    ]);
+    expect(GEMINI_THINKING_LEVELS).toEqual(['minimal', 'low', 'medium', 'high', 'xhigh']);
+    expect(GEMINI_4_MODEL_CATALOG.map((m) => m.id)).toEqual([...GEMINI_4_MODELS]);
+    expect(GEMINI_4_MODEL_THINKING_LEVELS['gemini-helium']).toContain('minimal');
+    expect(GEMINI_4_MODEL_THINKING_LEVELS['gemini-4-carbon']).not.toContain('xhigh');
+  });
+
+  it('builds deduplicated fallback chains starting from the chosen Gemini 4 model', () => {
+    expect(buildGeminiFallbackChain('gemini-helium')).toEqual([
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(buildGeminiFallbackChain('gemini-4-hydrogen')).toEqual([
+      'gemini-4-hydrogen',
+      'gemini-helium',
+      'gemini-3.8-flash',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(buildGeminiFallbackChain('gemini-4-neon')).toEqual([
+      'gemini-4-neon',
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(buildGeminiFallbackChain('gemini-4-carbon')).toEqual([
+      'gemini-4-carbon',
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.1-flash-lite',
+    ]);
+  });
+
+  it('resolves thinkingLevel with safe bounds on Gemini 4 models and omits it on legacy models', () => {
+    expect(resolveThinkingLevelForModel('gemini-helium', 'minimal')).toBe('minimal');
+    expect(resolveThinkingLevelForModel('gemini-helium', 'xhigh')).toBe('xhigh');
+    expect(resolveThinkingLevelForModel('gemini-4-hydrogen', 'minimal')).toBe('low');
+    expect(resolveThinkingLevelForModel('gemini-4-neon', 'minimal')).toBe('low');
+    expect(resolveThinkingLevelForModel('gemini-4-neon', 'xhigh')).toBe('xhigh');
+    expect(resolveThinkingLevelForModel('gemini-4-carbon', 'minimal')).toBe('low');
+    expect(resolveThinkingLevelForModel('gemini-4-carbon', 'xhigh')).toBe('high');
+    expect(resolveThinkingLevelForModel('gemini-4-carbon', 'high')).toBe('high');
+    expect(resolveThinkingLevelForModel('gemini-3.8-flash', 'high')).toBeUndefined();
+    expect(resolveThinkingLevelForModel('gemini-3.1-flash-lite', 'minimal')).toBeUndefined();
+  });
+
+  it('validates UpdateGeminiModelSettingsBodySchema and GeminiModelSettingsSchema', () => {
+    expect(
+      UpdateGeminiModelSettingsBodySchema.safeParse({
+        model: 'gemini-helium',
+        thinking_level: 'minimal',
+      }).success,
+    ).toBe(true);
+    expect(
+      UpdateGeminiModelSettingsBodySchema.safeParse({
+        model: 'gemini-4-neon',
+        thinking_level: 'xhigh',
+      }).success,
+    ).toBe(true);
+    expect(
+      UpdateGeminiModelSettingsBodySchema.safeParse({
+        model: 'gemini-4-carbon',
+        thinking_level: 'xhigh',
+      }).success,
+    ).toBe(false);
+    expect(
+      UpdateGeminiModelSettingsBodySchema.safeParse({
+        model: 'gemini-4-hydrogen',
+        thinking_level: 'minimal',
+      }).success,
+    ).toBe(false);
+    expect(
+      GeminiModelSettingsSchema.safeParse({
+        model: 'gemini-helium',
+        thinking_level: 'medium',
+        source: 'default',
+        updated_at: null,
+      }).success,
+    ).toBe(true);
+    expect(GEMINI_MODEL_SETTING_KEY).toBe('gemini_model_config');
+    expect(GEMINI_4_MODEL_CATALOG_BY_ID['gemini-helium'].id).toBe('gemini-helium');
+  });
+
+  it('extractGeminiOutputText skips thought parts, joins multi-part text, and handles blank responses', () => {
+    expect(extractGeminiOutputText(undefined)).toBeUndefined();
+    expect(extractGeminiOutputText([])).toBeUndefined();
+    expect(
+      extractGeminiOutputText([
+        { thought: true, text: 'Internal reasoning...' },
+        { text: '   ' },
+      ]),
+    ).toBeUndefined();
+    expect(
+      extractGeminiOutputText([
+        { thought: true, text: '{"ignored":true}' },
+        { text: '{"headline":' },
+        { thought: false, text: '"Bilan OK"}' },
+      ]),
+    ).toBe('{"headline":"Bilan OK"}');
+  });
+
+  it('parseStoredGeminiModelSettings validates valid objects and explains invalid stored payloads', () => {
+    expect(
+      parseStoredGeminiModelSettings({
+        model: 'gemini-4-neon',
+        thinking_level: 'xhigh',
+      }),
+    ).toEqual({
+      ok: true,
+      value: { model: 'gemini-4-neon', thinking_level: 'xhigh' },
+    });
+
+    const invalidCombo = parseStoredGeminiModelSettings({
+      model: 'gemini-4-carbon',
+      thinking_level: 'xhigh',
+    });
+    expect(invalidCombo.ok).toBe(false);
+
+    const wrongType = parseStoredGeminiModelSettings('not-an-object');
+    expect(wrongType.ok).toBe(false);
   });
 });

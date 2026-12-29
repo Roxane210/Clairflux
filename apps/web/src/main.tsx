@@ -919,6 +919,9 @@ function ClairFluxApp(): ReactElement {
             onUpdateGeminiKey={store.updateGeminiKey}
             onResetGeminiKey={store.resetGeminiKey}
             onTestGeminiKey={store.testGeminiKey}
+            onGetGeminiModelSettings={store.getGeminiModelSettings}
+            onUpdateGeminiModelSettings={store.updateGeminiModelSettings}
+            onResetGeminiModelSettings={store.resetGeminiModelSettings}
             onConsolidateRevolut={store.consolidateRevolutAccounts}
             onMergeAccounts={handleMergeAccounts}
             onResolvePendingAccountApproval={store.resolvePendingAccountApproval}

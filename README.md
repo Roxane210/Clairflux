@@ -2,12 +2,18 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.5.1` (Correctif compatibilité déploiement Arcane/Synology sur socle `v1.5.0`)
+- **Version active** : `v1.6.0` (Sélection du modèle Gemini 4 & niveau d'effort dans Paramètres)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.6.0`
+
+- **Choix du modèle Gemini 4 & niveau d'effort (`SettingsDialog`, `app_settings`, `/api/settings/gemini-model`)** : sélection dans **Paramètres** du modèle Gemini 4 (`gemini-helium` par défaut, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`) et de son niveau d'effort (`minimal` à `xhigh` selon le modèle, `medium` par défaut), avec persistance PostgreSQL Neon et rechargement à chaud dans `sync-worker`.
 
 ---
 

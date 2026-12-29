@@ -12,6 +12,161 @@ export const AI_MAX_REASON_LENGTH = 240;
 export const AI_MAX_LABEL_LENGTH = 160;
 
 // ============================================================================
+// Normative Constants & Helpers (Gemini 4 Model & Effort Selection)
+// ============================================================================
+
+export const GEMINI_4_MODELS = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+] as const;
+
+export const Gemini4ModelSchema = z.enum(GEMINI_4_MODELS);
+export type Gemini4Model = z.infer<typeof Gemini4ModelSchema>;
+
+export const DEFAULT_GEMINI_4_MODEL: Gemini4Model = 'gemini-helium';
+
+export const GEMINI_THINKING_LEVELS = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const;
+
+export const GeminiThinkingLevelSchema = z.enum(GEMINI_THINKING_LEVELS);
+export type GeminiThinkingLevel = z.infer<typeof GeminiThinkingLevelSchema>;
+
+export const DEFAULT_GEMINI_THINKING_LEVEL: GeminiThinkingLevel = 'medium';
+
+export const GEMINI_LEGACY_FALLBACK_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+] as const;
+
+export type GeminiLegacyFallbackModel = (typeof GEMINI_LEGACY_FALLBACK_MODELS)[number];
+export type GeminiGenerativeModelName = Gemini4Model | GeminiLegacyFallbackModel;
+
+export const GEMINI_4_MODEL_THINKING_LEVELS: Readonly<
+  Record<Gemini4Model, readonly GeminiThinkingLevel[]>
+> = {
+  'gemini-helium': ['minimal', 'low', 'medium', 'high', 'xhigh'],
+  'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-carbon': ['low', 'medium', 'high'],
+};
+
+export interface Gemini4ModelCatalogEntry {
+  readonly id: Gemini4Model;
+  readonly label: string;
+  readonly description: string;
+  readonly supportedThinkingLevels: readonly GeminiThinkingLevel[];
+}
+
+export const GEMINI_MODEL_SETTING_KEY = 'gemini_model_config' as const;
+
+export const GEMINI_4_MODEL_CATALOG_BY_ID: Readonly<
+  Record<Gemini4Model, Gemini4ModelCatalogEntry>
+> = {
+  'gemini-helium': {
+    id: 'gemini-helium',
+    label: 'Gemini Helium (défaut)',
+    description: 'Rapide, économique et polyvalent — recommandé par défaut.',
+    supportedThinkingLevels: GEMINI_4_MODEL_THINKING_LEVELS['gemini-helium'],
+  },
+  'gemini-4-hydrogen': {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    description: 'Exécution courante et structuration fiable.',
+    supportedThinkingLevels: GEMINI_4_MODEL_THINKING_LEVELS['gemini-4-hydrogen'],
+  },
+  'gemini-4-neon': {
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    description: 'Raisonnement approfondi et analyse détaillée.',
+    supportedThinkingLevels: GEMINI_4_MODEL_THINKING_LEVELS['gemini-4-neon'],
+  },
+  'gemini-4-carbon': {
+    id: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon',
+    description: 'Raisonnement avancé pour les relevés ou cas complexes.',
+    supportedThinkingLevels: GEMINI_4_MODEL_THINKING_LEVELS['gemini-4-carbon'],
+  },
+};
+
+export const GEMINI_4_MODEL_CATALOG: readonly Gemini4ModelCatalogEntry[] =
+  GEMINI_4_MODELS.map((id) => GEMINI_4_MODEL_CATALOG_BY_ID[id]);
+
+export const GEMINI_THINKING_LEVEL_LABELS: Readonly<Record<GeminiThinkingLevel, string>> = {
+  minimal: 'Minimal — ultra-rapide et économique',
+  low: 'Faible — rapide pour cas simples',
+  medium: 'Moyen (défaut) — équilibré',
+  high: 'Élevé — raisonnement approfondi',
+  xhigh: 'Très élevé — réflexion maximale',
+};
+
+export function isGemini4Model(model: string): model is Gemini4Model {
+  return (GEMINI_4_MODELS as readonly string[]).includes(model);
+}
+
+export function isThinkingLevelSupportedForModel(
+  model: Gemini4Model,
+  level: GeminiThinkingLevel,
+): boolean {
+  return GEMINI_4_MODEL_THINKING_LEVELS[model].includes(level);
+}
+
+/**
+ * Resolves the effective `thinkingLevel` for a generative Gemini model.
+ * Legacy fallback models (`gemini-3.8-flash`, `gemini-3.1-flash-lite`) receive `undefined`
+ * so no incompatible `thinkingConfig` payload is sent. Unsupported bounds on Gemini 4
+ * models are safely clamped (`minimal -> low`, `xhigh -> high`).
+ */
+export function resolveThinkingLevelForModel(
+  model: GeminiGenerativeModelName,
+  level: GeminiThinkingLevel,
+): GeminiThinkingLevel | undefined {
+  if (!isGemini4Model(model)) {
+    return undefined;
+  }
+  if (isThinkingLevelSupportedForModel(model, level)) {
+    return level;
+  }
+  if (level === 'minimal') {
+    return 'low';
+  }
+  if (level === 'xhigh') {
+    return 'high';
+  }
+  return DEFAULT_GEMINI_THINKING_LEVEL;
+}
+
+/**
+ * Builds the ordered, deduplicated generative fallback chain starting with `primaryModel`,
+ * followed by `gemini-helium`, `gemini-4-hydrogen`, and legacy Flash fallbacks.
+ */
+export function buildGeminiFallbackChain(
+  primaryModel: Gemini4Model,
+): readonly GeminiGenerativeModelName[] {
+  const candidates: readonly GeminiGenerativeModelName[] = [
+    primaryModel,
+    'gemini-helium',
+    'gemini-4-hydrogen',
+    ...GEMINI_LEGACY_FALLBACK_MODELS,
+  ];
+  const chain: GeminiGenerativeModelName[] = [];
+  const seen = new Set<GeminiGenerativeModelName>();
+  for (const candidate of candidates) {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      chain.push(candidate);
+    }
+  }
+  return chain;
+}
+
+// ============================================================================
 // Normative Enums & Zod Schemas
 // ============================================================================
 
@@ -152,6 +307,80 @@ export const AiErrorCodeSchema = z.enum([
   'AI_INVALID_DECISION',
 ]);
 export type AiErrorCode = z.infer<typeof AiErrorCodeSchema>;
+
+export const GeminiModelSettingsSourceSchema = z.enum(['default', 'database']);
+export type GeminiModelSettingsSource = z.infer<typeof GeminiModelSettingsSourceSchema>;
+
+export const GeminiModelSettingsSchema = z.object({
+  model: Gemini4ModelSchema,
+  thinking_level: GeminiThinkingLevelSchema,
+  source: GeminiModelSettingsSourceSchema,
+  updated_at: AiIsoDateTimeSchema.nullable(),
+});
+export type GeminiModelSettings = z.infer<typeof GeminiModelSettingsSchema>;
+
+export const UpdateGeminiModelSettingsBodySchema = z
+  .object({
+    model: Gemini4ModelSchema,
+    thinking_level: GeminiThinkingLevelSchema,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (!isThinkingLevelSupportedForModel(value.model, value.thinking_level)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['thinking_level'],
+        message: `Le niveau d’effort '${value.thinking_level}' n’est pas supporté par le modèle '${value.model}'.`,
+      });
+    }
+  });
+export type UpdateGeminiModelSettingsBody = z.infer<typeof UpdateGeminiModelSettingsBodySchema>;
+
+export interface GeminiContentPart {
+  readonly text?: string | undefined;
+  readonly thought?: boolean | undefined;
+}
+
+/**
+ * Extracts and concatenates non-thought text parts returned by Gemini `generateContent`,
+ * safely skipping `thought: true` reasoning blocks and returning `undefined` when blank.
+ */
+export function extractGeminiOutputText(
+  parts: readonly GeminiContentPart[] | undefined,
+): string | undefined {
+  if (parts === undefined || parts.length === 0) {
+    return undefined;
+  }
+  const outputChunks: string[] = [];
+  for (const part of parts) {
+    if (part.thought !== true && typeof part.text === 'string' && part.text.length > 0) {
+      outputChunks.push(part.text);
+    }
+  }
+  const combined = outputChunks.join('');
+  return combined.trim().length > 0 ? combined : undefined;
+}
+
+/**
+ * Validates a persisted `app_settings` JSON payload against `UpdateGeminiModelSettingsBodySchema`
+ * and returns a structured reason on failure so callers can log a warning before falling back.
+ */
+export function parseStoredGeminiModelSettings(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly value: UpdateGeminiModelSettingsBody }
+  | { readonly ok: false; readonly reason: string } {
+  const parsed = UpdateGeminiModelSettingsBodySchema.safeParse(raw);
+  if (parsed.success) {
+    return { ok: true, value: parsed.data };
+  }
+  const first = parsed.error.issues[0];
+  const path = first !== undefined && first.path.length > 0 ? `${first.path.join('.')}: ` : '';
+  return {
+    ok: false,
+    reason: `${path}${first?.message ?? 'format invalide'}`,
+  };
+}
 
 // ============================================================================
 // Pure Anti-Prompt-Injection, Confidence & Pattern Helpers

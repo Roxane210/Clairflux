@@ -1,13 +1,20 @@
 import {
   CLAIRFLUX_DELTA_SCHEMA_VERSION,
   ConsolidateRevolutResultSchema,
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
   GeminiKeyStatusSchema,
+  GeminiModelSettingsSchema,
   TestGeminiKeyResponseSchema,
   toSyncRevision,
   type DeltaSyncResponse,
+  type Gemini4Model,
+  type GeminiThinkingLevel,
+  type UpdateGeminiModelSettingsBody,
 } from '@clairflux/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp, signSessionToken, type AppDependencies } from './app.js';
+import { SESSION_COOKIE_NAME } from './routes/auth-routes.js';
 import { decryptSecret, encryptSecret, maskApiKey } from './config/secret-crypto.js';
 import {
   classifyRevolutAccountCanonical,
@@ -151,6 +158,10 @@ describe('Routes /api/settings/gemini-key et /api/accounts/consolidate-revolut',
     let source: 'env' | 'database' = 'env';
     let currentKey = 'env-default-key-1234';
     let updatedAt: string | null = null;
+    let modelSource: 'default' | 'database' = 'default';
+    let currentModel: Gemini4Model = DEFAULT_GEMINI_4_MODEL;
+    let currentThinkingLevel: GeminiThinkingLevel = DEFAULT_GEMINI_THINKING_LEVEL;
+    let modelUpdatedAt: string | null = null;
 
     const consolidateSpy = vi.fn(async () => ({
       groups_consolidated: 2,
@@ -209,10 +220,43 @@ describe('Routes /api/settings/gemini-key et /api/accounts/consolidate-revolut',
           status_code: 200,
         };
       },
+      async getGeminiModelSettings() {
+        return {
+          model: currentModel,
+          thinking_level: currentThinkingLevel,
+          source: modelSource,
+          updated_at: modelUpdatedAt,
+        };
+      },
+      async updateGeminiModelSettings(input: UpdateGeminiModelSettingsBody) {
+        modelSource = 'database';
+        currentModel = input.model;
+        currentThinkingLevel = input.thinking_level;
+        modelUpdatedAt = FIXED_NOW.toISOString();
+        return {
+          model: currentModel,
+          thinking_level: currentThinkingLevel,
+          source: modelSource,
+          updated_at: modelUpdatedAt,
+        };
+      },
+      async resetGeminiModelSettings() {
+        modelSource = 'default';
+        currentModel = DEFAULT_GEMINI_4_MODEL;
+        currentThinkingLevel = DEFAULT_GEMINI_THINKING_LEVEL;
+        modelUpdatedAt = null;
+        return {
+          model: currentModel,
+          thinking_level: currentThinkingLevel,
+          source: modelSource,
+          updated_at: modelUpdatedAt,
+        };
+      },
     };
 
     const deps: AppDependencies = {
       sessionSecret: TEST_SESSION_SECRET,
+      allowedWebOrigin: 'http://localhost:8080',
       now: () => FIXED_NOW,
       healthRepository: { async ping() { return true; } },
       accountsRepository: {
@@ -332,5 +376,108 @@ describe('Routes /api/settings/gemini-key et /api/accounts/consolidate-revolut',
     const body = ConsolidateRevolutResultSchema.parse(await okRes.json());
     expect(body.merged_accounts_count).toBe(20);
     expect(body.remaining_revolut_accounts).toBe(5);
+  });
+
+  it('gère le cycle GET/PUT/DELETE /api/settings/gemini-model et valide le couple modèle/effort', async () => {
+    const { app } = createSettingsHarness();
+    const token = createWebToken();
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'X-Clairflux-Client': 'web',
+    };
+
+    const unauth = await app.request('/api/settings/gemini-model');
+    expect(unauth.status).toBe(401);
+
+    const unauthPut = await app.request('/api/settings/gemini-model', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-4-neon', thinking_level: 'high' }),
+    });
+    expect(unauthPut.status).toBe(401);
+
+    const unauthDelete = await app.request('/api/settings/gemini-model', {
+      method: 'DELETE',
+    });
+    expect(unauthDelete.status).toBe(401);
+
+    const csrfMismatchPut = await app.request('/api/settings/gemini-model', {
+      method: 'PUT',
+      headers: {
+        Cookie: `${SESSION_COOKIE_NAME}=${token}`,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'gemini-4-neon', thinking_level: 'high' }),
+    });
+    expect(csrfMismatchPut.status).toBe(403);
+
+    const csrfMissingClientDelete = await app.request('/api/settings/gemini-model', {
+      method: 'DELETE',
+      headers: {
+        Cookie: `${SESSION_COOKIE_NAME}=${token}`,
+        Origin: 'http://localhost:8080',
+      },
+    });
+    expect(csrfMissingClientDelete.status).toBe(403);
+
+    const defaultRes = await app.request('/api/settings/gemini-model', { headers });
+    expect(defaultRes.status).toBe(200);
+    const defaultBody = GeminiModelSettingsSchema.parse(await defaultRes.json());
+    expect(defaultBody).toEqual({
+      model: 'gemini-helium',
+      thinking_level: 'medium',
+      source: 'default',
+      updated_at: null,
+    });
+
+    const invalidCarbonXhigh = await app.request('/api/settings/gemini-model', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ model: 'gemini-4-carbon', thinking_level: 'xhigh' }),
+    });
+    expect(invalidCarbonXhigh.status).toBe(400);
+
+    const invalidHydrogenMinimal = await app.request('/api/settings/gemini-model', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ model: 'gemini-4-hydrogen', thinking_level: 'minimal' }),
+    });
+    expect(invalidHydrogenMinimal.status).toBe(400);
+
+    const invalidUnknownModel = await app.request('/api/settings/gemini-model', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ model: 'gemini-2.5-flash', thinking_level: 'low' }),
+    });
+    expect(invalidUnknownModel.status).toBe(400);
+
+    const updateRes = await app.request('/api/settings/gemini-model', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ model: 'gemini-4-neon', thinking_level: 'xhigh' }),
+    });
+    expect(updateRes.status).toBe(200);
+    const updatedBody = GeminiModelSettingsSchema.parse(await updateRes.json());
+    expect(updatedBody).toEqual({
+      model: 'gemini-4-neon',
+      thinking_level: 'xhigh',
+      source: 'database',
+      updated_at: FIXED_NOW.toISOString(),
+    });
+
+    const resetRes = await app.request('/api/settings/gemini-model', {
+      method: 'DELETE',
+      headers,
+    });
+    expect(resetRes.status).toBe(200);
+    const resetBody = GeminiModelSettingsSchema.parse(await resetRes.json());
+    expect(resetBody).toEqual({
+      model: 'gemini-helium',
+      thinking_level: 'medium',
+      source: 'default',
+      updated_at: null,
+    });
   });
 });

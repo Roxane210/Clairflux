@@ -4,6 +4,15 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.6.0] - 2026-12-29 — Choix du modèle Gemini 4 & niveau d'effort (`SettingsDialog`)
+
+### Paramètres IA (`packages/shared`, `apps/api`, `apps/sync-worker`, `apps/web`)
+- **Sélection du modèle Gemini 4 (`gemini-helium` par défaut)** : possibilité de choisir dans **Paramètres** entre `gemini-helium` (défaut), `gemini-4-hydrogen`, `gemini-4-neon` et `gemini-4-carbon`, avec bascule automatique vers les modèles de repli (`gemini-helium` / `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.1-flash-lite`) pour l'extraction PDF Drive, le bilan IA mensuel et la catégorisation générative.
+- **Sélection du niveau d'effort (`thinkingLevel`, défaut `medium`)** : choix dynamique parmi les niveaux supportés par le modèle retenu (`minimal`, `low`, `medium`, `high`, `xhigh` sur Helium ; sans `minimal` sur Hydrogen/Neon ; `low`, `medium`, `high` sur Carbon), transmis via `generationConfig.thinkingConfig.thinkingLevel` sur les appels Gemini 4 uniquement.
+- **Persistance Neon & rechargement à chaud** : nouvelle table `app_settings` (migration `0007_app_settings_gemini_config_expand.sql`), routes `/api/settings/gemini-model` (`GET`/`PUT`/`DELETE`) et synchronisation instantanée du `sync-worker` via `POST /internal/settings/gemini-model/reload` (cache 10 s).
+
+---
+
 ## [1.5.1] - 2026-12-26 — Correctif Déploiement Arcane / Synology (`budget-api-1`)
 
 ### Compatibilité `.env` Production & Réseau (`apps/api`, `docker-compose.yml`)

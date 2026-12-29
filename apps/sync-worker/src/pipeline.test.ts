@@ -42,6 +42,7 @@ import {
   canonicalizeRevolutAccount,
   computeDedupHash,
   convertAmountCents,
+  createDynamicGeminiConfigProvider,
   createEcbReferenceFxFetcher,
   createFxRateService,
   createHttpGeminiClient,
@@ -843,11 +844,18 @@ describe('Gemini 3-model fallback chain & strict Zod zero-float validation', () 
     charCount: 31,
   };
 
-  it('falls back across gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite and succeeds on 3rd model', async () => {
+  it('falls back across gemini-helium -> gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite and succeeds on 4th model', async () => {
     const calledModels: string[] = [];
     const client: GeminiModelClient = {
       async generateStructuredStatement(req) {
         calledModels.push(req.model);
+        if (req.model === 'gemini-helium') {
+          return {
+            ok: false,
+            errorCode: 'GEMINI_QUOTA_EXCEEDED',
+            message: '429 Helium Quota',
+          };
+        }
         if (req.model === 'gemini-4-hydrogen') {
           return {
             ok: false,
@@ -1915,7 +1923,7 @@ describe('Worker internal HTTP server & INTERNAL_WORKER_TOKEN auth', () => {
     await expect(
       extractPdfPagesInSubprocess(new Uint8Array([1, 2, 3, 4])),
     ).rejects.toThrowError();
-  });
+  }, 15_000);
 
   it('normalise les réponses Gemini en tableau, external_ref_masked null et masques d astérisques variables', async () => {
     const arrayAndNullRefClient: GeminiModelClient = {
@@ -2748,9 +2756,10 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
     });
   });
 
-  it('sécurise et exécute POST /internal/settings/gemini-key/test et /reload dans le worker', async () => {
+  it('sécurise et exécute POST /internal/settings/gemini-key/test et /reload + /gemini-model/reload dans le worker', async () => {
     const token = 'worker-internal-secret-token-minimum-32-chars';
     const reloadSpy = vi.fn();
+    const reloadModelSpy = vi.fn();
     const testGeminiKeySpy = vi.fn(async (candidate?: string) =>
       candidate === 'bad-key-value-12345'
         ? { ok: false, statusCode: 401, message: 'Clé rejetée par Gemini' }
@@ -2767,6 +2776,7 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
       }),
       testGeminiKey: testGeminiKeySpy,
       reloadGeminiKey: reloadSpy,
+      reloadGeminiModelConfig: reloadModelSpy,
     });
 
     const unauthorized = await app.request('/internal/settings/gemini-key/test', {
@@ -2775,6 +2785,11 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
       body: JSON.stringify({}),
     });
     expect(unauthorized.status).toBe(401);
+
+    const unauthorizedModelReload = await app.request('/internal/settings/gemini-model/reload', {
+      method: 'POST',
+    });
+    expect(unauthorizedModelReload.status).toBe(401);
 
     const authHeaders = {
       'X-Internal-Worker-Token': token,
@@ -2812,6 +2827,229 @@ describe('Canonicalisation Revolut, règles (categoryId) & endpoints internes cl
     expect(reloadRes.status).toBe(200);
     expect(await reloadRes.json()).toEqual({ ok: true });
     expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+    const reloadModelRes = await app.request('/internal/settings/gemini-model/reload', {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(reloadModelRes.status).toBe(200);
+    expect(await reloadModelRes.json()).toEqual({ ok: true });
+    expect(reloadModelSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('applique modelConfig + thinkingConfig uniquement aux modèles Gemini 4 et omet thinkingConfig sur les modèles legacy', async () => {
+    const capturedBodies: Array<{ readonly url: string; readonly generationConfig: Record<string, unknown> }> = [];
+    const fetchMock: typeof fetch = vi.fn(async (url, init) => {
+      const urlStr = String(url);
+      const parsedBody = JSON.parse(String(init?.body ?? '{}')) as {
+        generationConfig?: Record<string, unknown>;
+      };
+      capturedBodies.push({
+        url: urlStr,
+        generationConfig: parsedBody.generationConfig ?? {},
+      });
+      if (urlStr.includes('gemini-4-carbon') || urlStr.includes('gemini-helium') || urlStr.includes('gemini-4-hydrogen')) {
+        return new Response(JSON.stringify({ error: { message: 'Quota' } }), { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { thought: true, text: 'Analyse du relevé bancaire en cours...' },
+                  {
+                    text: JSON.stringify({
+                      statement_period_start: '2026-11-01',
+                      statement_period_end: '2026-11-30',
+                      accounts: [
+                        {
+                          detected_name: 'Revolut USD',
+                          external_ref_masked: 'REV-USD-01',
+                          account_type: 'courant',
+                          currency: 'USD',
+                          closing_balance_cents: 185000,
+                        },
+                      ],
+                      transactions: [
+                        {
+                          account_ref_masked: 'REV-USD-01',
+                          currency: 'USD',
+                          booking_date: '2026-11-18',
+                          raw_label: 'CURSOR AI',
+                          clean_label: 'Cursor AI',
+                          amount_cents: -2000,
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const httpClient = createHttpGeminiClient({
+      apiKey: 'secret-thinking-test',
+      fetchFn: fetchMock,
+    });
+
+    const extraction = await extractBatchWithFallback({
+      client: httpClient,
+      bank: 'revolut',
+      fileName: 'Revolut_USD_2026_11.pdf',
+      inferredAccountType: 'courant',
+      inferredCurrency: 'USD',
+      batch: {
+        batchIndex: 0,
+        totalBatches: 1,
+        pageStart: 1,
+        pageEnd: 1,
+        text: '18/11/2026 CURSOR AI -20.00 USD',
+        charCount: 31,
+      },
+      modelConfig: { model: 'gemini-4-carbon', thinkingLevel: 'high' },
+    });
+
+    expect(extraction.modelUsed).toBe('gemini-3.8-flash');
+    expect(capturedBodies).toHaveLength(4);
+    expect(capturedBodies[0]?.url).toContain('gemini-4-carbon');
+    expect(capturedBodies[0]?.generationConfig['thinkingConfig']).toEqual({ thinkingLevel: 'high' });
+    expect(capturedBodies[1]?.url).toContain('gemini-helium');
+    expect(capturedBodies[1]?.generationConfig['thinkingConfig']).toEqual({ thinkingLevel: 'high' });
+    expect(capturedBodies[2]?.url).toContain('gemini-4-hydrogen');
+    expect(capturedBodies[2]?.generationConfig['thinkingConfig']).toEqual({ thinkingLevel: 'high' });
+    expect(capturedBodies[3]?.url).toContain('gemini-3.8-flash');
+    expect(capturedBodies[3]?.generationConfig['thinkingConfig']).toBeUndefined();
+  });
+
+  it('createDynamicGeminiConfigProvider gère TTL 10s, race invalidateCache, JSON corrompu et récupération erreur DB', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let currentNowMs = 1_000_000;
+      type QueryHandler = () => Promise<Array<{ valueJson: unknown }>>;
+      let nextQuery: QueryHandler = async () => [
+        { valueJson: { model: 'gemini-4-neon', thinking_level: 'xhigh' } },
+      ];
+      let dbCalls = 0;
+
+      const fakeHttpDb = {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => {
+                dbCalls += 1;
+                return nextQuery();
+              },
+            }),
+          }),
+        }),
+      } as unknown as NonNullable<Parameters<typeof createDynamicGeminiConfigProvider>[0]['httpDb']>;
+
+      const provider = createDynamicGeminiConfigProvider({
+        databaseUrl: 'postgres://user:pass@ep-test.neon.tech/clairflux?sslmode=require',
+        httpDb: fakeHttpDb,
+        nowMs: () => currentNowMs,
+      });
+
+      // 1. Initial load from DB + 10s TTL cache hit
+      const first = await provider.getModelConfig();
+      expect(first).toEqual({
+        model: 'gemini-4-neon',
+        thinkingLevel: 'xhigh',
+        source: 'database',
+      });
+      expect(dbCalls).toBe(1);
+
+      currentNowMs += 5_000;
+      const cachedHit = await provider.getModelConfig();
+      expect(cachedHit).toEqual(first);
+      expect(dbCalls).toBe(1);
+
+      // 2. TTL expiry at +10s triggers fresh read
+      currentNowMs += 6_000;
+      nextQuery = async () => [
+        { valueJson: { model: 'gemini-4-carbon', thinking_level: 'high' } },
+      ];
+      const refreshed = await provider.getModelConfig();
+      expect(refreshed).toEqual({
+        model: 'gemini-4-carbon',
+        thinkingLevel: 'high',
+        source: 'database',
+      });
+      expect(dbCalls).toBe(2);
+
+      // 3. In-flight invalidateCache() race: stale read must not poison cache
+      provider.invalidateCache();
+      let resolveInFlight!: (rows: Array<{ valueJson: unknown }>) => void;
+      nextQuery = () =>
+        new Promise<Array<{ valueJson: unknown }>>((resolve) => {
+          resolveInFlight = resolve;
+        });
+      const inFlightPromise = provider.getModelConfig();
+      // Invalidate while query is in flight
+      provider.invalidateCache();
+      resolveInFlight([{ valueJson: { model: 'gemini-4-hydrogen', thinking_level: 'low' } }]);
+      await inFlightPromise;
+
+      // Subsequent read must NOT hit stale cache — it queries updated DB row
+      nextQuery = async () => [
+        { valueJson: { model: 'gemini-helium', thinking_level: 'minimal' } },
+      ];
+      const afterRace = await provider.getModelConfig();
+      expect(afterRace).toEqual({
+        model: 'gemini-helium',
+        thinkingLevel: 'minimal',
+        source: 'database',
+      });
+      expect(dbCalls).toBe(4);
+
+      // 4. Empty row -> default fallback
+      provider.invalidateCache();
+      nextQuery = async () => [];
+      const emptyDefault = await provider.getModelConfig();
+      expect(emptyDefault).toEqual({
+        model: 'gemini-helium',
+        thinkingLevel: 'medium',
+        source: 'default',
+      });
+
+      // 5. Corrupted DB JSON -> default + console.warn
+      provider.invalidateCache();
+      nextQuery = async () => [
+        { valueJson: { model: 'gemini-4-carbon', thinking_level: 'xhigh' } },
+      ];
+      const corruptedFallback = await provider.getModelConfig();
+      expect(corruptedFallback).toEqual({
+        model: 'gemini-helium',
+        thinkingLevel: 'medium',
+        source: 'default',
+      });
+      expect(warnSpy).toHaveBeenCalled();
+
+      // 6. Transient DB error -> fallback NOT cached so next call recovers immediately
+      provider.invalidateCache();
+      nextQuery = async () => {
+        throw new Error('Neon connection reset');
+      };
+      const dbErrorFallback = await provider.getModelConfig();
+      expect(dbErrorFallback.source).toBe('default');
+
+      nextQuery = async () => [
+        { valueJson: { model: 'gemini-4-neon', thinking_level: 'high' } },
+      ];
+      const recovered = await provider.getModelConfig();
+      expect(recovered).toEqual({
+        model: 'gemini-4-neon',
+        thinkingLevel: 'high',
+        source: 'database',
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 

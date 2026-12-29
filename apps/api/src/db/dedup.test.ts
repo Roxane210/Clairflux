@@ -11,10 +11,12 @@ import {
 import { describe, expect, it } from 'vitest';
 import { assertValidNeonDatabaseUrl, type NeonClients } from './client.js';
 import {
+  APP_SETTINGS_DDL_STATEMENTS,
   DRIVE_ARCHIVES_DDL_STATEMENTS,
+  ensureAppSettingsSchema,
   ensureDriveArchivesSchema,
 } from './ensure-v2-schema.js';
-import { driveFiles } from './schema.js';
+import { appSettings, driveFiles } from './schema.js';
 import {
   assignStatementDedupHashes,
   computeDedupHash,
@@ -556,6 +558,49 @@ describe('Drive Archives & MD5 Dedup Schema + Migration 0005', () => {
     expect(executedCounts).toEqual([
       DRIVE_ARCHIVES_DDL_STATEMENTS.length,
       DRIVE_ARCHIVES_DDL_STATEMENTS.length,
+    ]);
+  });
+
+  it('defines 100% additive idempotent SQL migration 0007 and Drizzle app_settings schema', async () => {
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const sqlPath = resolve(currentDir, './migrations/0007_app_settings_gemini_config_expand.sql');
+    const migrationSql = readFileSync(sqlPath, 'utf8');
+
+    expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS app_settings');
+    expect(migrationSql).toContain('key varchar(64) PRIMARY KEY');
+    expect(migrationSql).toContain('value_json jsonb NOT NULL');
+    expect(migrationSql).toContain('chk_app_settings_key_non_empty');
+    expect(migrationSql).toContain('chk_app_settings_value_object');
+    expect(migrationSql).not.toMatch(/\b(?:DROP|TRUNCATE|DELETE)\b/iu);
+
+    expect(appSettings.key.name).toBe('key');
+    expect(appSettings.valueJson.name).toBe('value_json');
+    expect(appSettings.updatedAt.name).toBe('updated_at');
+
+    const executedCounts: number[] = [];
+    const fakeClients = {
+      poolDb: {
+        transaction: async <T>(
+          fn: (tx: { execute: (stmt: unknown) => Promise<void> }) => Promise<T>,
+        ): Promise<T> => {
+          let count = 0;
+          const result = await fn({
+            execute: async () => {
+              count += 1;
+            },
+          });
+          executedCounts.push(count);
+          return result;
+        },
+      },
+    } as unknown as NeonClients;
+
+    await ensureAppSettingsSchema(fakeClients);
+    await ensureAppSettingsSchema(fakeClients);
+
+    expect(executedCounts).toEqual([
+      APP_SETTINGS_DDL_STATEMENTS.length,
+      APP_SETTINGS_DDL_STATEMENTS.length,
     ]);
   });
 });

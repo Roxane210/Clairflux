@@ -105,7 +105,7 @@ describe('ai-monthly-brief — strict anonymized schema, prompt & Gemini fallbac
       timeoutMs: 5000,
     });
 
-    expect(result.model_used).toBe('gemini-4-hydrogen');
+    expect(result.model_used).toBe('gemini-helium');
     expect(result.summary).toEqual(VALID_GEMINI_SUMMARY);
 
     expect(calledUrls).toHaveLength(1);
@@ -197,11 +197,17 @@ describe('ai-monthly-brief — strict anonymized schema, prompt & Gemini fallbac
     expect(missingSavingsNote.ok).toBe(false);
   });
 
-  it('bascule sur la chaîne de fallback 3 modèles sur 429 puis JSON invalide/HTML et réussit sur le 3e modèle', async () => {
+  it('bascule sur la chaîne de fallback complète sur 429 puis JSON invalide/HTML et réussit sur le dernier modèle', async () => {
     const modelsTried: string[] = [];
 
     const fetchImpl = vi.fn<typeof fetch>(async (url) => {
       const urlStr = String(url);
+      if (urlStr.includes('gemini-helium')) {
+        modelsTried.push('gemini-helium');
+        return new Response(JSON.stringify({ error: { message: 'Quota exceeded Helium' } }), {
+          status: 429,
+        });
+      }
       if (urlStr.includes('gemini-4-hydrogen')) {
         modelsTried.push('gemini-4-hydrogen');
         return new Response(JSON.stringify({ error: { message: 'Quota exceeded' } }), {
@@ -343,5 +349,44 @@ describe('createWorkerApp — POST /internal/ai/monthly-brief', () => {
       model_used: 'gemini-4-hydrogen',
     });
     expect(generateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('applique modelConfig personnalisé et envoie thinkingConfig uniquement aux modèles Gemini 4', async () => {
+    const calls: Array<{ readonly url: string; readonly generationConfig: Record<string, unknown> }> = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        generationConfig?: Record<string, unknown>;
+      };
+      calls.push({ url: String(url), generationConfig: body.generationConfig ?? {} });
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { thought: true, text: 'Synthèse des agrégats en cours...' },
+                  { text: JSON.stringify(VALID_GEMINI_SUMMARY) },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const result = await generateAiMonthlyBrief({
+      request: SAMPLE_BRIEF_REQUEST,
+      apiKey: 'secret-brief-custom-model',
+      fetchImpl,
+      modelConfig: { model: 'gemini-4-neon', thinkingLevel: 'xhigh' },
+    });
+
+    expect(result.model_used).toBe('gemini-4-neon');
+    expect(result.summary).toEqual(VALID_GEMINI_SUMMARY);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toContain('gemini-4-neon');
+    expect(calls[0]?.generationConfig['maxOutputTokens']).toBe(8192);
+    expect(calls[0]?.generationConfig['thinkingConfig']).toEqual({ thinkingLevel: 'xhigh' });
   });
 });

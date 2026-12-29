@@ -13,6 +13,7 @@ import {
   CategorySchema,
   ConsolidateRevolutResultSchema,
   GeminiKeyStatusSchema,
+  GeminiModelSettingsSchema,
   MergeAccountsResultSchema,
   ReconcileTransfersResponseSchema,
   RecurringSeriesSchema,
@@ -41,6 +42,7 @@ import {
   type DetectedTransferPair,
   type DriveSyncRunSummary,
   type GeminiKeyStatus,
+  type GeminiModelSettings,
   type GenerateAiMonthlyBriefBody,
   type MergeAccountsBody,
   type MergeAccountsResult,
@@ -56,6 +58,7 @@ import {
   type TransactionNote,
   type UpdateBudgetSettingsBody,
   type UpdateGeminiKeyBody,
+  type UpdateGeminiModelSettingsBody,
   type UpdateRecurringSeriesBody,
   type UpsertBalanceAnchorBody,
   type UpsertBudgetConfigBody,
@@ -108,7 +111,7 @@ export const TRANSFER_OFFLINE_MESSAGE =
   'La réconciliation des virements inter-comptes nécessite une connexion active.' as const;
 
 export const SETTINGS_OFFLINE_MESSAGE =
-  'La configuration de la clé IA nécessite une connexion active.' as const;
+  'La configuration des paramètres IA nécessite une connexion active.' as const;
 
 export const REVOLUT_CONSOLIDATION_OFFLINE_MESSAGE =
   'La consolidation des comptes Revolut nécessite une connexion active.' as const;
@@ -159,6 +162,10 @@ export type AiBriefActionResult =
 
 export type GeminiKeyActionResult =
   | { readonly ok: true; readonly status: GeminiKeyStatus; readonly message: string }
+  | { readonly ok: false; readonly message: string };
+
+export type GeminiModelSettingsActionResult =
+  | { readonly ok: true; readonly settings: GeminiModelSettings; readonly message: string }
   | { readonly ok: false; readonly message: string };
 
 export type TestGeminiKeyActionResult =
@@ -299,6 +306,11 @@ export interface OfflineStoreApi {
   readonly updateGeminiKey: (payload: UpdateGeminiKeyBody) => Promise<GeminiKeyActionResult>;
   readonly resetGeminiKey: () => Promise<GeminiKeyActionResult>;
   readonly testGeminiKey: () => Promise<TestGeminiKeyActionResult>;
+  readonly getGeminiModelSettings: () => Promise<GeminiModelSettingsActionResult>;
+  readonly updateGeminiModelSettings: (
+    payload: UpdateGeminiModelSettingsBody,
+  ) => Promise<GeminiModelSettingsActionResult>;
+  readonly resetGeminiModelSettings: () => Promise<GeminiModelSettingsActionResult>;
   readonly consolidateRevolutAccounts: () => Promise<ConsolidateRevolutActionResult>;
   readonly mergeAccounts: (payload: MergeAccountsBody) => Promise<MergeAccountsActionResult>;
   readonly resolvePendingAccountApproval: (
@@ -392,6 +404,11 @@ export interface OfflineController {
   updateGeminiKey(payload: UpdateGeminiKeyBody): Promise<GeminiKeyActionResult>;
   resetGeminiKey(): Promise<GeminiKeyActionResult>;
   testGeminiKey(): Promise<TestGeminiKeyActionResult>;
+  getGeminiModelSettings(): Promise<GeminiModelSettingsActionResult>;
+  updateGeminiModelSettings(
+    payload: UpdateGeminiModelSettingsBody,
+  ): Promise<GeminiModelSettingsActionResult>;
+  resetGeminiModelSettings(): Promise<GeminiModelSettingsActionResult>;
   consolidateRevolutAccounts(): Promise<ConsolidateRevolutActionResult>;
   mergeAccounts(payload: MergeAccountsBody): Promise<MergeAccountsActionResult>;
   resolvePendingAccountApproval(
@@ -1810,6 +1827,66 @@ export function createOfflineController(
       return { ok: true, result: parsed.data };
     }
 
+    async function getGeminiModelSettings(): Promise<GeminiModelSettingsActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/settings/gemini-model',
+        'GET',
+        null,
+        'Impossible de lire le modèle Gemini configuré',
+        SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = GeminiModelSettingsSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        return { ok: false, message: 'Réponse configuration modèle Gemini invalide.' };
+      }
+      return { ok: true, settings: parsed.data, message: 'Configuration modèle Gemini chargée.' };
+    }
+
+    async function updateGeminiModelSettings(
+      payload: UpdateGeminiModelSettingsBody,
+    ): Promise<GeminiModelSettingsActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/settings/gemini-model',
+        'PUT',
+        { ...payload },
+        'Impossible d’enregistrer le modèle Gemini',
+        SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = GeminiModelSettingsSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        return { ok: false, message: 'Réponse mise à jour modèle Gemini invalide.' };
+      }
+      const message = `Modèle Gemini enregistré : ${parsed.data.model} (effort ${parsed.data.thinking_level}).`;
+      emit({ syncMessage: message });
+      return { ok: true, settings: parsed.data, message };
+    }
+
+    async function resetGeminiModelSettings(): Promise<GeminiModelSettingsActionResult> {
+      const apiOutcome = await requestJsonApi(
+        '/api/settings/gemini-model',
+        'DELETE',
+        null,
+        'Impossible de réinitialiser le modèle Gemini',
+        SETTINGS_OFFLINE_MESSAGE,
+      );
+      if (!apiOutcome.ok) {
+        return apiOutcome;
+      }
+      const parsed = GeminiModelSettingsSchema.safeParse(apiOutcome.json);
+      if (!parsed.success) {
+        return { ok: false, message: 'Réponse réinitialisation modèle Gemini invalide.' };
+      }
+      const message = `Modèle Gemini réinitialisé par défaut (${parsed.data.model} · effort ${parsed.data.thinking_level}).`;
+      emit({ syncMessage: message });
+      return { ok: true, settings: parsed.data, message };
+    }
+
     async function consolidateRevolutAccounts(): Promise<ConsolidateRevolutActionResult> {
       const apiOutcome = await requestJsonApi(
         '/api/accounts/consolidate-revolut',
@@ -2542,6 +2619,9 @@ export function createOfflineController(
     updateGeminiKey,
     resetGeminiKey,
     testGeminiKey,
+    getGeminiModelSettings,
+    updateGeminiModelSettings,
+    resetGeminiModelSettings,
     consolidateRevolutAccounts,
     mergeAccounts,
     resolvePendingAccountApproval,
@@ -2854,6 +2934,18 @@ export function useOfflineStore(
     () => controller.testGeminiKey(),
     [controller],
   );
+  const getGeminiModelSettings = useCallback(
+    () => controller.getGeminiModelSettings(),
+    [controller],
+  );
+  const updateGeminiModelSettings = useCallback(
+    (payload: UpdateGeminiModelSettingsBody) => controller.updateGeminiModelSettings(payload),
+    [controller],
+  );
+  const resetGeminiModelSettings = useCallback(
+    () => controller.resetGeminiModelSettings(),
+    [controller],
+  );
   const consolidateRevolutAccounts = useCallback(
     () => controller.consolidateRevolutAccounts(),
     [controller],
@@ -2922,6 +3014,9 @@ export function useOfflineStore(
       updateGeminiKey,
       resetGeminiKey,
       testGeminiKey,
+      getGeminiModelSettings,
+      updateGeminiModelSettings,
+      resetGeminiModelSettings,
       consolidateRevolutAccounts,
       mergeAccounts,
       resolvePendingAccountApproval,
@@ -2976,6 +3071,9 @@ export function useOfflineStore(
       updateGeminiKey,
       resetGeminiKey,
       testGeminiKey,
+      getGeminiModelSettings,
+      updateGeminiModelSettings,
+      resetGeminiModelSettings,
       consolidateRevolutAccounts,
       mergeAccounts,
       resolvePendingAccountApproval,

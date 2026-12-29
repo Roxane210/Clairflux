@@ -1,14 +1,21 @@
 import {
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
   formatMoney,
+  resolveThinkingLevelForModel,
   type Account,
   type AccountBalanceMergeMode,
   type AccountId,
+  type Gemini4Model,
   type GeminiKeyStatus,
+  type GeminiModelSettings,
+  type GeminiThinkingLevel,
   type MergeAccountsBody,
   type MergeAccountsResult,
   type PendingAccountApproval,
   type ResolvePendingAccountApprovalBody,
   type UpdateGeminiKeyBody,
+  type UpdateGeminiModelSettingsBody,
 } from '@clairflux/shared';
 import {
   memo,
@@ -23,12 +30,14 @@ import {
 import type {
   ConsolidateRevolutActionResult,
   GeminiKeyActionResult,
+  GeminiModelSettingsActionResult,
   MergeAccountsActionResult,
   ResolvePendingApprovalActionResult,
   TestGeminiKeyActionResult,
 } from '../../offline/useOfflineStore';
 import { useBackdropDismiss } from '../../ui/useBackdropDismiss';
 import { BANK_LABELS } from '../dashboard/types';
+import { GeminiModelSettingsSection } from './GeminiModelSettingsSection';
 import { PendingAccountApprovalsList } from './PendingAccountApprovalsList';
 
 export interface SettingsDialogProps {
@@ -41,6 +50,11 @@ export interface SettingsDialogProps {
   readonly onUpdateGeminiKey: (payload: UpdateGeminiKeyBody) => Promise<GeminiKeyActionResult>;
   readonly onResetGeminiKey: () => Promise<GeminiKeyActionResult>;
   readonly onTestGeminiKey: () => Promise<TestGeminiKeyActionResult>;
+  readonly onGetGeminiModelSettings?: (() => Promise<GeminiModelSettingsActionResult>) | undefined;
+  readonly onUpdateGeminiModelSettings?:
+    | ((payload: UpdateGeminiModelSettingsBody) => Promise<GeminiModelSettingsActionResult>)
+    | undefined;
+  readonly onResetGeminiModelSettings?: (() => Promise<GeminiModelSettingsActionResult>) | undefined;
   readonly onConsolidateRevolut: () => Promise<ConsolidateRevolutActionResult>;
   readonly onMergeAccounts?:
     | ((payload: MergeAccountsBody) => Promise<MergeAccountsActionResult>)
@@ -53,9 +67,9 @@ export interface SettingsDialogProps {
     | undefined;
 }
 
-function formatSourceLabel(status: GeminiKeyStatus | null): string {
+function formatSourceLabel(status: GeminiKeyStatus | null, isOnline: boolean): string {
   if (status === null) {
-    return 'Chargement…';
+    return isOnline ? 'Chargement…' : 'Indisponible hors-ligne';
   }
   if (!status.configured) {
     return 'Aucune clé configurée';
@@ -75,11 +89,15 @@ export const SettingsDialog = memo(function SettingsDialog({
   onUpdateGeminiKey,
   onResetGeminiKey,
   onTestGeminiKey,
+  onGetGeminiModelSettings,
+  onUpdateGeminiModelSettings,
+  onResetGeminiModelSettings,
   onConsolidateRevolut,
   onMergeAccounts,
   onResolvePendingAccountApproval,
 }: SettingsDialogProps): ReactElement {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const modelSettingsRef = useRef<GeminiModelSettings | null>(null);
   const titleId = useId();
   const keyInputId = useId();
   const mergeTargetSelectId = useId();
@@ -88,10 +106,27 @@ export const SettingsDialog = memo(function SettingsDialog({
   const [keyStatus, setKeyStatus] = useState<GeminiKeyStatus | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState<string>('');
   const [showKey, setShowKey] = useState<boolean>(false);
+  const [modelSettings, setModelSettings] = useState<GeminiModelSettings | null>(null);
+  const [selectedModel, setSelectedModel] = useState<Gemini4Model>(DEFAULT_GEMINI_4_MODEL);
+  const [selectedThinkingLevel, setSelectedThinkingLevel] = useState<GeminiThinkingLevel>(
+    DEFAULT_GEMINI_THINKING_LEVEL,
+  );
   const [busyAction, setBusyAction] = useState<
-    'loading' | 'testing' | 'saving' | 'resetting' | 'consolidating' | 'merging' | null
+    | 'loading'
+    | 'testing'
+    | 'saving'
+    | 'resetting'
+    | 'saving_model'
+    | 'resetting_model'
+    | 'consolidating'
+    | 'merging'
+    | null
   >(null);
   const [geminiFeedback, setGeminiFeedback] = useState<{
+    readonly ok: boolean;
+    readonly message: string;
+  } | null>(null);
+  const [modelFeedback, setModelFeedback] = useState<{
     readonly ok: boolean;
     readonly message: string;
   } | null>(null);
@@ -167,45 +202,93 @@ export const SettingsDialog = memo(function SettingsDialog({
   }, [open]);
 
   useEffect(() => {
-    if (!open || !isOnline) {
+    if (!open) {
+      setBusyAction(null);
+      setGeminiFeedback(null);
+      setModelFeedback(null);
+      setRevolutFeedback(null);
+      setMergeFeedback(null);
+      if (modelSettingsRef.current !== null) {
+        setSelectedModel(modelSettingsRef.current.model);
+        setSelectedThinkingLevel(modelSettingsRef.current.thinking_level);
+      }
+      return;
+    }
+    if (!isOnline) {
+      setBusyAction((prev) => (prev === 'loading' ? null : prev));
       return;
     }
     let cancelled = false;
+    setGeminiFeedback(null);
+    setModelFeedback(null);
     setBusyAction('loading');
-    void onGetGeminiKeyStatus().then((res) => {
-      if (cancelled) {
-        return;
+    void (async () => {
+      try {
+        const [keyRes, modelRes] = await Promise.all([
+          onGetGeminiKeyStatus(),
+          onGetGeminiModelSettings !== undefined
+            ? onGetGeminiModelSettings()
+            : Promise.resolve(null),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        if (keyRes.ok) {
+          setKeyStatus(keyRes.status);
+        } else {
+          setGeminiFeedback({ ok: false, message: keyRes.message });
+        }
+        if (modelRes !== null) {
+          if (modelRes.ok) {
+            modelSettingsRef.current = modelRes.settings;
+            setModelSettings(modelRes.settings);
+            setSelectedModel(modelRes.settings.model);
+            setSelectedThinkingLevel(modelRes.settings.thinking_level);
+          } else {
+            setModelFeedback({ ok: false, message: modelRes.message });
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          const message =
+            err instanceof Error
+              ? err.message
+              : 'Impossible de charger les paramètres serveur.';
+          setGeminiFeedback({ ok: false, message });
+        }
+      } finally {
+        if (!cancelled) {
+          setBusyAction((prev) => (prev === 'loading' ? null : prev));
+        }
       }
-      setBusyAction(null);
-      if (res.ok) {
-        setKeyStatus(res.status);
-      } else {
-        setGeminiFeedback({ ok: false, message: res.message });
-      }
-    });
+    })();
     return () => {
       cancelled = true;
+      setBusyAction((prev) => (prev === 'loading' ? null : prev));
     };
-  }, [open, isOnline, onGetGeminiKeyStatus]);
+  }, [open, isOnline, onGetGeminiKeyStatus, onGetGeminiModelSettings]);
 
   const backdropDismiss = useBackdropDismiss(dialogRef, onClose);
 
   const handleTestKey = async (): Promise<void> => {
     setGeminiFeedback(null);
     setBusyAction('testing');
-    const outcome = await onTestGeminiKey();
-    setBusyAction(null);
-    if (!outcome.ok) {
-      setGeminiFeedback({ ok: false, message: outcome.message });
-      return;
+    try {
+      const outcome = await onTestGeminiKey();
+      if (!outcome.ok) {
+        setGeminiFeedback({ ok: false, message: outcome.message });
+        return;
+      }
+      const detail = outcome.result;
+      setGeminiFeedback({
+        ok: detail.valid,
+        message: detail.valid
+          ? detail.message
+          : `${detail.message}${detail.status_code !== null ? ` (HTTP ${detail.status_code})` : ''}`,
+      });
+    } finally {
+      setBusyAction(null);
     }
-    const detail = outcome.result;
-    setGeminiFeedback({
-      ok: detail.valid,
-      message: detail.valid
-        ? detail.message
-        : `${detail.message}${detail.status_code !== null ? ` (HTTP ${detail.status_code})` : ''}`,
-    });
   };
 
   const handleSubmitKey = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
@@ -220,37 +303,107 @@ export const SettingsDialog = memo(function SettingsDialog({
     }
     setGeminiFeedback(null);
     setBusyAction('saving');
-    const outcome = await onUpdateGeminiKey({ api_key: trimmed });
-    setBusyAction(null);
-    if (!outcome.ok) {
-      setGeminiFeedback({ ok: false, message: outcome.message });
-      return;
+    try {
+      const outcome = await onUpdateGeminiKey({ api_key: trimmed });
+      if (!outcome.ok) {
+        setGeminiFeedback({ ok: false, message: outcome.message });
+        return;
+      }
+      setKeyStatus(outcome.status);
+      setApiKeyInput('');
+      setShowKey(false);
+      setGeminiFeedback({ ok: true, message: outcome.message });
+    } finally {
+      setBusyAction(null);
     }
-    setKeyStatus(outcome.status);
-    setApiKeyInput('');
-    setShowKey(false);
-    setGeminiFeedback({ ok: true, message: outcome.message });
   };
 
   const handleResetKey = async (): Promise<void> => {
     setGeminiFeedback(null);
     setBusyAction('resetting');
-    const outcome = await onResetGeminiKey();
-    setBusyAction(null);
-    if (!outcome.ok) {
-      setGeminiFeedback({ ok: false, message: outcome.message });
+    try {
+      const outcome = await onResetGeminiKey();
+      if (!outcome.ok) {
+        setGeminiFeedback({ ok: false, message: outcome.message });
+        return;
+      }
+      setKeyStatus(outcome.status);
+      setGeminiFeedback({ ok: true, message: outcome.message });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleModelChange = (nextModel: Gemini4Model): void => {
+    setSelectedModel(nextModel);
+    setModelFeedback(null);
+    setSelectedThinkingLevel(
+      (prev) => resolveThinkingLevelForModel(nextModel, prev) ?? DEFAULT_GEMINI_THINKING_LEVEL,
+    );
+  };
+
+  const handleThinkingLevelChange = (nextLevel: GeminiThinkingLevel): void => {
+    setSelectedThinkingLevel(nextLevel);
+    setModelFeedback(null);
+  };
+
+  const handleSaveModelSettings = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (onUpdateGeminiModelSettings === undefined) {
       return;
     }
-    setKeyStatus(outcome.status);
-    setGeminiFeedback({ ok: true, message: outcome.message });
+    setModelFeedback(null);
+    setBusyAction('saving_model');
+    try {
+      const outcome = await onUpdateGeminiModelSettings({
+        model: selectedModel,
+        thinking_level: selectedThinkingLevel,
+      });
+      if (!outcome.ok) {
+        setModelFeedback({ ok: false, message: outcome.message });
+        return;
+      }
+      modelSettingsRef.current = outcome.settings;
+      setModelSettings(outcome.settings);
+      setSelectedModel(outcome.settings.model);
+      setSelectedThinkingLevel(outcome.settings.thinking_level);
+      setModelFeedback({ ok: true, message: outcome.message });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleResetModelSettings = async (): Promise<void> => {
+    if (onResetGeminiModelSettings === undefined) {
+      return;
+    }
+    setModelFeedback(null);
+    setBusyAction('resetting_model');
+    try {
+      const outcome = await onResetGeminiModelSettings();
+      if (!outcome.ok) {
+        setModelFeedback({ ok: false, message: outcome.message });
+        return;
+      }
+      modelSettingsRef.current = outcome.settings;
+      setModelSettings(outcome.settings);
+      setSelectedModel(outcome.settings.model);
+      setSelectedThinkingLevel(outcome.settings.thinking_level);
+      setModelFeedback({ ok: true, message: outcome.message });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleConsolidateRevolut = async (): Promise<void> => {
     setRevolutFeedback(null);
     setBusyAction('consolidating');
-    const outcome = await onConsolidateRevolut();
-    setBusyAction(null);
-    setRevolutFeedback({ ok: outcome.ok, message: outcome.message });
+    try {
+      const outcome = await onConsolidateRevolut();
+      setRevolutFeedback({ ok: outcome.ok, message: outcome.message });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleToggleMergeSource = (sourceId: string): void => {
@@ -274,27 +427,30 @@ export const SettingsDialog = memo(function SettingsDialog({
       setMergePreview(null);
     }
     setBusyAction('merging');
-    const trimmedNickname = mergeTargetNickname.trim();
-    const outcome = await onMergeAccounts({
-      target_account_id: effectiveMergeTarget.id,
-      source_account_ids: activeMergeSourceIds as AccountId[],
-      balance_mode: mergeBalanceMode,
-      ...(trimmedNickname.length > 0 ? { target_nickname: trimmedNickname } : {}),
-      dry_run: dryRun,
-    });
-    setBusyAction(null);
-    if (!outcome.ok) {
-      setMergeFeedback({ ok: false, message: outcome.message });
-      return;
+    try {
+      const trimmedNickname = mergeTargetNickname.trim();
+      const outcome = await onMergeAccounts({
+        target_account_id: effectiveMergeTarget.id,
+        source_account_ids: activeMergeSourceIds as AccountId[],
+        balance_mode: mergeBalanceMode,
+        ...(trimmedNickname.length > 0 ? { target_nickname: trimmedNickname } : {}),
+        dry_run: dryRun,
+      });
+      if (!outcome.ok) {
+        setMergeFeedback({ ok: false, message: outcome.message });
+        return;
+      }
+      if (dryRun) {
+        setMergePreview(outcome.result);
+      } else {
+        setMergePreview(null);
+        setMergeSourceIds([]);
+        setMergeTargetNickname('');
+      }
+      setMergeFeedback({ ok: true, message: outcome.message });
+    } finally {
+      setBusyAction(null);
     }
-    if (dryRun) {
-      setMergePreview(outcome.result);
-    } else {
-      setMergePreview(null);
-      setMergeSourceIds([]);
-      setMergeTargetNickname('');
-    }
-    setMergeFeedback({ ok: true, message: outcome.message });
   };
 
   const isBusy = busyAction !== null;
@@ -326,7 +482,8 @@ export const SettingsDialog = memo(function SettingsDialog({
               Paramètres IA &amp; Comptes
             </h2>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem', marginTop: '4px' }}>
-              Gestion sécurisée de la clé Gemini et regroupement des comptes Revolut en doublon.
+              Clé API Gemini, choix du modèle Gemini 4 et niveau d’effort, et regroupement des
+              comptes en doublon.
             </p>
           </div>
           <button type="button" className="cf-btn" onClick={onClose}>
@@ -362,7 +519,7 @@ export const SettingsDialog = memo(function SettingsDialog({
             }}
           >
             <div>
-              <strong>Source :</strong> {formatSourceLabel(keyStatus)}
+              <strong>Source :</strong> {formatSourceLabel(keyStatus, isOnline)}
             </div>
             {keyStatus?.masked_hint ? (
               <div className="tabular-amount">
@@ -465,6 +622,25 @@ export const SettingsDialog = memo(function SettingsDialog({
             </div>
           </form>
         </section>
+
+        {onUpdateGeminiModelSettings !== undefined ? (
+          <GeminiModelSettingsSection
+            isOnline={isOnline}
+            isBusy={isBusy}
+            isLoading={busyAction === 'loading'}
+            isSaving={busyAction === 'saving_model'}
+            isResetting={busyAction === 'resetting_model'}
+            canReset={onResetGeminiModelSettings !== undefined}
+            modelSettings={modelSettings}
+            selectedModel={selectedModel}
+            selectedThinkingLevel={selectedThinkingLevel}
+            feedback={modelFeedback}
+            onChangeModel={handleModelChange}
+            onChangeThinkingLevel={handleThinkingLevelChange}
+            onSave={(e) => void handleSaveModelSettings(e)}
+            onReset={() => void handleResetModelSettings()}
+          />
+        ) : null}
 
         <section
           aria-label="Consolidation des comptes Revolut"

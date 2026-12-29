@@ -874,6 +874,27 @@ export async function ensureAppSecretsSchema(clients: NeonClients): Promise<void
   });
 }
 
+export const APP_SETTINGS_DDL_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS app_settings (
+  key varchar(64) PRIMARY KEY,
+  value_json jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT chk_app_settings_key_non_empty CHECK (char_length(trim(key)) > 0),
+  CONSTRAINT chk_app_settings_value_object CHECK (jsonb_typeof(value_json) = 'object')
+);`,
+];
+
+/**
+ * Applies the runtime configuration table DDL (`app_settings`) idempotently at API startup.
+ */
+export async function ensureAppSettingsSchema(clients: NeonClients): Promise<void> {
+  await clients.poolDb.transaction(async (tx) => {
+    for (const statement of APP_SETTINGS_DDL_STATEMENTS) {
+      await tx.execute(sql.raw(statement));
+    }
+  });
+}
+
 export const GOVERNANCE_AND_BUDGET_SETTINGS_ENUM_DDL =
   `ALTER TYPE checkpoint_status_enum ADD VALUE IF NOT EXISTS 'awaiting_account_approval';` as const;
 

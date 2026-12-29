@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.5.0`)
+# Mode d'emploi ClairFlux (`v1.6.0`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -253,6 +253,7 @@ Concrètement :
 3. ClairFlux analyse les opérations restantes par lots de 50 avec une **barre de progression en direct** indiquant combien d'opérations ont été classées automatiquement et combien attendent votre avis.
 4. À tout moment, vous pouvez cliquer sur **Annuler** : le lot en cours se termine proprement et tout le travail déjà validé reste sauvegardé (vous pourrez reprendre plus tard sans recommencer de zéro).
 5. **Changer ou tester la clé API Gemini** : en cas d'erreur d'authentification (`clé invalide` / `HTTP 401`), cliquez sur **Paramètres** en haut de l'écran (ou **Clé API Gemini** dans **Synchro**). Vous pouvez y **tester la clé active**, coller une nouvelle clé Google AI Studio (vérifiée et enregistrée chiffrée sur le serveur) ou revenir à la configuration serveur par défaut, sans redémarrer les conteneurs.
+6. **Choisir le modèle Gemini 4 et le niveau d'effort** : dans **Paramètres > Modèle Gemini 4 & niveau d'effort**, vous pouvez choisir le modèle utilisé pour lire vos relevés PDF, rédiger le bilan mensuel IA et prendre le relais en catégorisation (`Gemini Helium` par défaut, `Hydrogen`, `Neon` ou `Carbon`) ainsi que son niveau de réflexion (`medium` par défaut, ou de `minimal` à `xhigh` selon le modèle choisi). Les modifications prennent effet immédiatement sans redémarrer l'application.
 
 ### Lire et traiter la Boîte de révision IA (`Transactions > À réviser (IA)`)
 - **Confiance élevée (`>= 85 %`)** : l'IA classe directement l'opération dans votre grand livre (avec une explication synthétique locale du type `Catégorie probable : Courses (94 %).`, toujours modifiable ensuite).
@@ -297,7 +298,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.5.0`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.6.0`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

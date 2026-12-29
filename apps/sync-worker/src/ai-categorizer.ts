@@ -10,11 +10,16 @@ import {
   BudgetGroupSchema,
   CategorySourceSchema,
   CurrencySchema,
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
   INTERNAL_TRANSFER_SUBCATEGORY_ID,
   RuleMatchModeSchema,
   UNCATEGORIZED_CATEGORY_ID,
   assertNever,
+  buildGeminiFallbackChain,
+  extractGeminiOutputText,
   extractMerchantPatternForRule,
+  resolveThinkingLevelForModel,
   sanitizeBankLabelForAi,
   shouldAutoApplyAiSuggestion,
   type AiBackfillRunStatus,
@@ -24,6 +29,9 @@ import {
   type BudgetGroup,
   type CategorySource,
   type Currency,
+  type Gemini4Model,
+  type GeminiGenerativeModelName,
+  type GeminiThinkingLevel,
   type RuleMatchMode,
 } from '@clairflux/shared';
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
@@ -53,14 +61,11 @@ export const AI_DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/
 export const AI_DECISION_OTHER_REVIEW_KEY = 'other_review' as const;
 export const AI_DECISION_MAX_CATEGORY_OPTIONS = 254;
 
-export const AI_GEMINI_FALLBACK_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
-] as const;
+export const AI_GEMINI_FALLBACK_MODELS: readonly GeminiGenerativeModelName[] =
+  buildGeminiFallbackChain(DEFAULT_GEMINI_4_MODEL);
 
 export type AiGeminiDecisionModelName = typeof AI_GEMINI_DECISION_MODEL;
-export type AiGeminiFallbackModelName = (typeof AI_GEMINI_FALLBACK_MODELS)[number];
+export type AiGeminiFallbackModelName = GeminiGenerativeModelName;
 export type AiGeminiModelName = AiGeminiDecisionModelName | AiGeminiFallbackModelName;
 
 export type AiGeminiErrorCode =
@@ -690,13 +695,14 @@ export function computeRuleSuggestionsFromAiSamples(input: {
 }
 
 // ============================================================================
-// Dedicated HTTP Gemini Categorizer Client & 3-Model Fallback
+// Dedicated HTTP Gemini Categorizer Client & Multi-Model Fallback
 // ============================================================================
 
 export interface GeminiCategorizeModelRequest {
   readonly model: AiGeminiFallbackModelName;
   readonly prompt: string;
   readonly timeoutMs: number;
+  readonly thinkingLevel?: GeminiThinkingLevel | undefined;
 }
 
 export type GeminiCategorizeModelResponse =
@@ -1165,6 +1171,7 @@ const GeminiRestResponseSchema = z.object({
               .array(
                 z.object({
                   text: z.string().optional(),
+                  thought: z.boolean().optional(),
                 }),
               )
               .optional(),
@@ -1241,6 +1248,11 @@ export function createHttpGeminiCategorizerClient(options: {
         };
       }
 
+      const resolvedThinkingLevel =
+        request.thinkingLevel !== undefined
+          ? resolveThinkingLevelForModel(request.model, request.thinkingLevel)
+          : undefined;
+
       let response: Response;
       try {
         response = await fetchImpl(endpoint, {
@@ -1255,6 +1267,9 @@ export function createHttpGeminiCategorizerClient(options: {
               temperature: 0,
               maxOutputTokens: 16384,
               responseMimeType: 'application/json',
+              ...(resolvedThinkingLevel !== undefined
+                ? { thinkingConfig: { thinkingLevel: resolvedThinkingLevel } }
+                : {}),
             },
           }),
           signal: AbortSignal.timeout(effectiveTimeoutMs),
@@ -1317,7 +1332,7 @@ export function createHttpGeminiCategorizerClient(options: {
 
       const envelope = GeminiRestResponseSchema.safeParse(rawBody);
       const rawText = envelope.success
-        ? envelope.data.candidates?.[0]?.content?.parts?.[0]?.text
+        ? extractGeminiOutputText(envelope.data.candidates?.[0]?.content?.parts)
         : undefined;
 
       if (rawText === undefined || rawText.trim().length === 0) {
@@ -1516,16 +1531,23 @@ function logBatchCategorizationMetrics(input: {
   );
 }
 
+export interface GeminiModelExecutionConfig {
+  readonly model: Gemini4Model;
+  readonly thinkingLevel: GeminiThinkingLevel;
+}
+
 /**
  * Categorizes one deduplicated batch via Gemini Decisions API (`gemini-decision-1`) first when
- * supported and within the 254-option catalog limit, automatically falling back to the 3-model
- * generative chain (`gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite`) on any error.
+ * supported and within the 254-option catalog limit, automatically falling back to the generative
+ * chain starting with the configured Gemini 4 model (default `gemini-helium -> gemini-4-hydrogen ->
+ * gemini-3.8-flash -> gemini-3.1-flash-lite`) on any error.
  */
 export async function categorizeBatchWithFallback(input: {
   readonly client: GeminiCategorizerClient;
   readonly catalog: ActiveCategoryCatalog;
   readonly batch: readonly AiCandidateTransaction[];
   readonly timeoutMs?: number | undefined;
+  readonly modelConfig?: GeminiModelExecutionConfig | undefined;
 }): Promise<CategorizeBatchFallbackResult> {
   const startedAtMs = Date.now();
   const timeoutMs = input.timeoutMs ?? DEFAULT_AI_GEMINI_TIMEOUT_MS;
@@ -1626,17 +1648,23 @@ export async function categorizeBatchWithFallback(input: {
     }
   }
 
+  const primaryModel = input.modelConfig?.model ?? DEFAULT_GEMINI_4_MODEL;
+  const thinkingLevel = input.modelConfig?.thinkingLevel ?? DEFAULT_GEMINI_THINKING_LEVEL;
+  const fallbackChain = buildGeminiFallbackChain(primaryModel);
+
   const prompt = buildAiCategorizationPrompt({
     categories: input.catalog.promptCategories,
     items: groups.map((g) => g.item),
   });
 
-  for (const model of AI_GEMINI_FALLBACK_MODELS) {
+  for (const model of fallbackChain) {
     attemptedChain.push(model);
+    const resolvedThinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
     const response = await input.client.categorizeBatch({
       model,
       prompt,
       timeoutMs,
+      ...(resolvedThinkingLevel !== undefined ? { thinkingLevel: resolvedThinkingLevel } : {}),
     });
 
     if (!response.ok) {
@@ -1710,7 +1738,7 @@ export async function categorizeBatchWithFallback(input: {
     .map((a) => `${a.model}: ${a.errorCode} (${a.message})`)
     .join(' | ');
   const chainLabel =
-    attemptedChain.length > 0 ? attemptedChain.join(' -> ') : AI_GEMINI_FALLBACK_MODELS.join(' -> ');
+    attemptedChain.length > 0 ? attemptedChain.join(' -> ') : fallbackChain.join(' -> ');
 
   console.warn(
     `[sync-worker][ai-categorizer] Échec complet du lot : latency_ms=${latencyMs} batch_tx=${input.batch.length} summary=${summary}`,
@@ -1759,6 +1787,9 @@ export interface RunAiCategorizationDependencies {
   readonly geminiTimeoutMs?: number | undefined;
   readonly batchSize?: number | undefined;
   readonly isCancelRequested?: (() => boolean) | undefined;
+  readonly getModelConfig?:
+    | (() => Promise<GeminiModelExecutionConfig> | GeminiModelExecutionConfig)
+    | undefined;
 }
 
 export async function runAiCategorizationBackfill(
@@ -1877,11 +1908,15 @@ export async function runAiCategorizationBackfill(
         cursorTxId = lastTxInBatch.id;
       }
 
+      const modelConfig =
+        deps.getModelConfig !== undefined ? await deps.getModelConfig() : undefined;
+
       const batchOutcome = await categorizeBatchWithFallback({
         client: deps.geminiClient,
         catalog,
         batch,
         timeoutMs: deps.geminiTimeoutMs,
+        modelConfig,
       });
 
       if (!batchOutcome.ok) {

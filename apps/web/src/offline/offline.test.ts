@@ -1281,4 +1281,120 @@ describe('ClairFlux Offline-First Engine & Capacitor Bridge', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(await memoryStore.listOutbox()).toHaveLength(0);
   });
+
+  it('gère getGeminiModelSettings, updateGeminiModelSettings, resetGeminiModelSettings et la garde hors-ligne', async () => {
+    const seed = buildSeedDataset();
+
+    // 1. Offline guard -> 0 network request
+    const offlineFetchSpy = vi.fn<FetchLike>(async () => new Response(null, { status: 200 }));
+    const offlineCtrl = createOfflineController(seed, {
+      store: createMemoryOfflineStore(),
+      fetcher: offlineFetchSpy,
+      initialOnline: false,
+    });
+    const offlineGet = await offlineCtrl.getGeminiModelSettings();
+    const offlinePut = await offlineCtrl.updateGeminiModelSettings({
+      model: 'gemini-4-neon',
+      thinking_level: 'high',
+    });
+    const offlineReset = await offlineCtrl.resetGeminiModelSettings();
+    expect(offlineGet.ok).toBe(false);
+    expect(offlinePut.ok).toBe(false);
+    expect(offlineReset.ok).toBe(false);
+    expect(offlineFetchSpy).not.toHaveBeenCalled();
+
+    // 2. Online roundtrip (GET / PUT / DELETE) + malformed Zod rejection
+    let mode: 'ok' | 'malformed' = 'ok';
+    const calls: Array<{ method: string; path: string; body: string | null }> = [];
+    const onlineFetchSpy = vi.fn<FetchLike>(async (input, init) => {
+      const url = new URL(input, 'https://api.clairflux.local');
+      const method = init?.method ?? 'GET';
+      const bodyStr = typeof init?.body === 'string' ? init.body : null;
+      calls.push({ method, path: url.pathname, body: bodyStr });
+
+      if (mode === 'malformed') {
+        return new Response(
+          JSON.stringify({ model: 'invalid-model', thinking_level: 'medium', source: 'default', updated_at: null }),
+          { status: 200 },
+        );
+      }
+
+      if (url.pathname === '/api/settings/gemini-model' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            model: 'gemini-helium',
+            thinking_level: 'medium',
+            source: 'default',
+            updated_at: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === '/api/settings/gemini-model' && method === 'PUT') {
+        return new Response(
+          JSON.stringify({
+            model: 'gemini-4-neon',
+            thinking_level: 'xhigh',
+            source: 'database',
+            updated_at: '2026-12-29T12:00:00.000Z',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === '/api/settings/gemini-model' && method === 'DELETE') {
+        return new Response(
+          JSON.stringify({
+            model: 'gemini-helium',
+            thinking_level: 'medium',
+            source: 'default',
+            updated_at: null,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const onlineCtrl = createOfflineController(seed, {
+      store: createMemoryOfflineStore(),
+      apiBaseUrl: 'https://api.clairflux.local',
+      fetcher: onlineFetchSpy,
+      initialOnline: true,
+    });
+
+    const getRes = await onlineCtrl.getGeminiModelSettings();
+    expect(getRes.ok).toBe(true);
+    if (getRes.ok) {
+      expect(getRes.settings.model).toBe('gemini-helium');
+      expect(getRes.settings.thinking_level).toBe('medium');
+    }
+
+    const putRes = await onlineCtrl.updateGeminiModelSettings({
+      model: 'gemini-4-neon',
+      thinking_level: 'xhigh',
+    });
+    expect(putRes.ok).toBe(true);
+    if (putRes.ok) {
+      expect(putRes.settings.model).toBe('gemini-4-neon');
+      expect(putRes.settings.source).toBe('database');
+    }
+
+    const delRes = await onlineCtrl.resetGeminiModelSettings();
+    expect(delRes.ok).toBe(true);
+    if (delRes.ok) {
+      expect(delRes.settings.model).toBe('gemini-helium');
+      expect(delRes.settings.source).toBe('default');
+    }
+
+    mode = 'malformed';
+    const badRes = await onlineCtrl.getGeminiModelSettings();
+    expect(badRes.ok).toBe(false);
+
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'GET /api/settings/gemini-model',
+      'PUT /api/settings/gemini-model',
+      'DELETE /api/settings/gemini-model',
+      'GET /api/settings/gemini-model',
+    ]);
+  });
 });

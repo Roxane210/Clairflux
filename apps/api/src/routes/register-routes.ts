@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import {
   DEFAULT_FRENCH_CATEGORY_PACK,
+  DEFAULT_GEMINI_4_MODEL,
+  DEFAULT_GEMINI_THINKING_LEVEL,
   addMonthsToBudgetMonth,
   assertNever,
   computeBudgetPlanForMonth,
@@ -89,6 +91,7 @@ import {
   UpdateBudgetSettingsBodySchema,
   UpdateCategoryBodySchema,
   UpdateGeminiKeyBodySchema,
+  UpdateGeminiModelSettingsBodySchema,
   UpdateRecurringSeriesBodySchema,
   UpdateRuleBodySchema,
   UpsertBalanceAnchorBodySchema,
@@ -1570,6 +1573,66 @@ export function registerDomainRoutes(
 
     const result = await deps.settingsService.testActiveGeminiKey();
     return c.json(result, 200);
+  });
+
+  app.get('/api/settings/gemini-model', async (c) => {
+    if (deps.settingsService?.getGeminiModelSettings === undefined) {
+      return c.json(
+        {
+          model: DEFAULT_GEMINI_4_MODEL,
+          thinking_level: DEFAULT_GEMINI_THINKING_LEVEL,
+          source: 'default' as const,
+          updated_at: null,
+        },
+        200,
+      );
+    }
+    const settings = await deps.settingsService.getGeminiModelSettings();
+    return c.json(settings, 200);
+  });
+
+  app.put('/api/settings/gemini-model', async (c) => {
+    if (deps.settingsService?.updateGeminiModelSettings === undefined) {
+      return errorResponse(
+        c,
+        502,
+        'AI_WORKER_UNAVAILABLE',
+        'Gestionnaire de modèle Gemini indisponible sur cette instance.',
+      );
+    }
+
+    const jsonBody = await parseJsonBody(c);
+    if (!jsonBody.ok) {
+      return jsonBody.response;
+    }
+
+    const parsedBody = UpdateGeminiModelSettingsBodySchema.safeParse(jsonBody.data);
+    if (!parsedBody.success) {
+      return errorResponse(
+        c,
+        400,
+        'BAD_REQUEST',
+        'Configuration modèle Gemini invalide.',
+        { details: formatZodIssues(parsedBody.error) },
+      );
+    }
+
+    const settings = await deps.settingsService.updateGeminiModelSettings(parsedBody.data);
+    return c.json(settings, 200);
+  });
+
+  app.delete('/api/settings/gemini-model', async (c) => {
+    if (deps.settingsService?.resetGeminiModelSettings === undefined) {
+      return errorResponse(
+        c,
+        502,
+        'AI_WORKER_UNAVAILABLE',
+        'Gestionnaire de modèle Gemini indisponible sur cette instance.',
+      );
+    }
+
+    const settings = await deps.settingsService.resetGeminiModelSettings();
+    return c.json(settings, 200);
   });
 
   // ==========================================================================
