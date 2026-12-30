@@ -4,6 +4,15 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.7.1] - 2026-12-30 — Correctif suivi des mises à jour Arcane (tags & labels Docker Compose)
+
+### Déploiement Docker & Arcane (`docker-compose.yml`, `.github/workflows/build-apk.yml`)
+- **Tags d'images locaux explicites & `pull_policy: build`** : ajout de `image: clairflux-<service>:1.7.1` et `pull_policy: build` sur `web`, `api`, `sync-worker` et `apk-builder` pour supprimer les noms synthétiques `arcane.local/budget-*/<service>:latest` (que l'updater Arcane pouvait interpréter à tort comme un registre distant).
+- **Labels OCI & exclusion auto-updater Arcane** : ajout des labels `org.opencontainers.image.title`, `org.opencontainers.image.version`, `org.opencontainers.image.source` et `com.getarcaneapp.arcane.updater: "false"` pour un suivi de version lisible dans Arcane sans fausses alertes de mise à jour distante.
+- **Alignement CI & tag Git `v1.7.1`** : mise à jour du fallback `VITE_APP_VERSION` dans `.github/workflows/build-apk.yml` (`1.5.0-ci` → `1.7.1-ci`) et création du tag Git annoté `v1.7.1` (aucun tag Git n'existait depuis `v1.3.0`).
+
+---
+
 ## [1.7.0] - 2026-12-29 — Synchronisation des relevés CSV (Revolut & BoursoBank)
 
 ### Ingestion Google Drive CSV déterministe (`apps/sync-worker`)
