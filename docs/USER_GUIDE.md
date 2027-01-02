@@ -1,4 +1,4 @@
-# Mode d'emploi ClairFlux (`v1.7.1`)
+# Mode d'emploi ClairFlux (`v1.8.0`)
 
 Bienvenue dans **ClairFlux**, votre application personnelle de suivi de comptes **BoursoBank** et **Revolut** (en **EUR** et en **USD**), utilisable sur ordinateur (navigateur Web) et sur smartphone Android (application APK), même **sans connexion Internet**.
 
@@ -249,7 +249,7 @@ Concrètement :
 > **En ligne uniquement** : le lancement et l'annulation du rattrapage IA nécessitent une connexion Internet active (les boutons sont verrouillés hors-ligne).
 
 1. Ouvrez l'onglet **Synchro Drive** (ou **Synchro**).
-2. Dans l'encart dédié au **rattrapage IA des opérations sans règle**, cliquez sur le bouton de lancement manuel. ClairFlux utilise le modèle de décision `gemini-decision-1` (avec repli automatique si indisponible), aussi bien lors de ce rattrapage manuel qu'à la suite de chaque synchronisation de relevés PDF.
+2. Dans l'encart dédié au **rattrapage IA des opérations sans règle**, cliquez sur le bouton de lancement manuel. ClairFlux utilise le modèle de décision `gemini-decision-2` (avec repli automatique sur `gemini-decision-1` puis Gemini 4 si indisponible), aussi bien lors de ce rattrapage manuel qu'à la suite de chaque synchronisation de relevés PDF.
 3. ClairFlux analyse les opérations restantes par lots de 50 avec une **barre de progression en direct** indiquant combien d'opérations ont été classées automatiquement et combien attendent votre avis.
 4. À tout moment, vous pouvez cliquer sur **Annuler** : le lot en cours se termine proprement et tout le travail déjà validé reste sauvegardé (vous pourrez reprendre plus tard sans recommencer de zéro).
 5. **Changer ou tester la clé API Gemini** : en cas d'erreur d'authentification (`clé invalide` / `HTTP 401`), cliquez sur **Paramètres** en haut de l'écran (ou **Clé API Gemini** dans **Synchro**). Vous pouvez y **tester la clé active**, coller une nouvelle clé Google AI Studio (vérifiée et enregistrée chiffrée sur le serveur) ou revenir à la configuration serveur par défaut, sans redémarrer les conteneurs.
@@ -298,7 +298,7 @@ Par conception, ClairFlux ne lance **jamais** de synchronisation automatique en 
 
 ### Télécharger, vérifier et installer l'application Android (APK)
 1. Sur votre ordinateur ou directement depuis le navigateur de votre Pixel 8 connecté à ClairFlux, ouvrez l'onglet **Synchro Drive** → carte **Application Android (APK)**.
-2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.7.1`) ainsi que son **empreinte SHA-256**.
+2. Vérifiez que le statut indique que l'APK est disponible et notez sa version (`v1.8.0`) ainsi que son **empreinte SHA-256**.
 3. Cliquez sur le bouton de téléchargement pour récupérer `clairflux-release.apk`.
 4. *(Recommandé)* Vérifiez que l'empreinte SHA-256 du fichier téléchargé correspond exactement à celle affichée dans ClairFlux.
 5. Sur votre **Pixel 8** :

@@ -7,6 +7,8 @@ import { z } from 'zod';
 import {
   AI_GEMINI_DECISION_MODEL,
   createHttpGeminiCategorizerClient,
+  resolveDecisionModelChain,
+  type AiGeminiDecisionModelName,
 } from './ai-categorizer.js';
 import type { FetchLike } from './drive-pdf.js';
 
@@ -46,7 +48,7 @@ export type EvaluateTransferPairsWorkerResult =
     };
 
 export interface TransferDecisionsPromptPayload {
-  readonly model: typeof AI_GEMINI_DECISION_MODEL;
+  readonly model: AiGeminiDecisionModelName;
   readonly input: string;
   readonly questions: Record<
     string,
@@ -75,6 +77,7 @@ function sanitizeTransferLabelForAi(rawLabel: string): string {
  */
 export function buildTransferDecisionsPayload(
   pairs: readonly DetectedTransferPair[],
+  model: AiGeminiDecisionModelName = AI_GEMINI_DECISION_MODEL,
 ): TransferDecisionsPromptPayload {
   const keyToPair = new Map<string, DetectedTransferPair>();
   const promptPairs = pairs.map((pair, idx) => {
@@ -131,7 +134,7 @@ export function buildTransferDecisionsPayload(
   }
 
   return {
-    model: AI_GEMINI_DECISION_MODEL,
+    model,
     input: inputText,
     questions,
     keyToPair,
@@ -163,13 +166,15 @@ function buildTransferReasonFr(
 
 /**
  * Evaluates ambiguous inter-account transfer pairs using Gemini Decisions API
- * (`gemini-decision-1`) with header-only `x-goog-api-key` authentication.
+ * (`gemini-decision-2` with automatic fallback to `gemini-decision-1`, or pinned via
+ * `GEMINI_DECISION_MODEL`) with header-only `x-goog-api-key` authentication.
  */
 export async function evaluateTransferPairsWithGeminiDecisions(options: {
   readonly pairs: readonly DetectedTransferPair[];
   readonly apiKey: string | (() => Promise<string> | string);
   readonly fetchImpl?: FetchLike | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly decisionModel?: AiGeminiDecisionModelName | undefined;
 }): Promise<EvaluateTransferPairsWorkerResult> {
   if (options.pairs.length === 0) {
     return { ok: true, decisions: [] };
@@ -188,31 +193,64 @@ export async function evaluateTransferPairsWithGeminiDecisions(options: {
     };
   }
 
-  const promptPayload = buildTransferDecisionsPayload(options.pairs);
-  const response = await client.evaluateDecisionsBatch({
-    model: promptPayload.model,
-    input: promptPayload.input,
-    questions: promptPayload.questions,
-    timeoutMs: options.timeoutMs ?? 20_000,
-  });
+  const decisionModels = resolveDecisionModelChain(options.decisionModel);
+  const promptPayload = buildTransferDecisionsPayload(options.pairs, decisionModels[0]);
 
-  if (!response.ok) {
+  let winningModel: AiGeminiDecisionModelName | null = null;
+  let winningAnswers: Record<
+    string,
+    { readonly choice: string; readonly probabilities: Record<string, number>; readonly confidence: number }
+  > | null = null;
+  let lastErrorMessage = 'Erreur inconnue Gemini Decisions API.';
+
+  for (let i = 0; i < decisionModels.length; i += 1) {
+    const candidateModel = decisionModels[i]!;
+    const response = await client.evaluateDecisionsBatch({
+      model: candidateModel,
+      input: promptPayload.input,
+      questions: promptPayload.questions,
+      timeoutMs: options.timeoutMs ?? 20_000,
+    });
+
+    if (response.ok) {
+      winningModel = candidateModel;
+      winningAnswers = response.answers;
+      break;
+    }
+
+    lastErrorMessage = response.message;
+    if (response.errorCode === 'GEMINI_AUTH_INVALID') {
+      return {
+        ok: false,
+        message: response.message,
+      };
+    }
+
+    const nextModel = decisionModels[i + 1];
+    if (nextModel !== undefined) {
+      console.warn(
+        `[sync-worker][ai-transfer-decisions] Repli depuis ${candidateModel} vers ${nextModel} : code=${response.errorCode} reason=${response.message}`,
+      );
+    }
+  }
+
+  if (winningModel === null || winningAnswers === null) {
     return {
       ok: false,
-      message: response.message,
+      message: lastErrorMessage,
     };
   }
 
   const decisions: TransferPairDecisionItem[] = [];
   for (const [qKey, pair] of promptPayload.keyToPair.entries()) {
-    const answer = response.answers[qKey];
+    const answer = winningAnswers[qKey];
     if (answer === undefined) {
       decisions.push({
         pair_key: pair.pair_key,
         verdict: TRANSFER_DECISION_OPTION_EXTERNAL,
         confidence_bp: 0,
         reason: 'Hésitation : Virement interne (0 %) vs Opération externe (0 %).',
-        model: AI_GEMINI_DECISION_MODEL,
+        model: winningModel,
       });
       continue;
     }
@@ -246,7 +284,7 @@ export async function evaluateTransferPairsWithGeminiDecisions(options: {
       verdict,
       confidence_bp: confidenceBp,
       reason: buildTransferReasonFr(verdict, transferBp, externalBp).slice(0, 240),
-      model: AI_GEMINI_DECISION_MODEL,
+      model: winningModel,
     });
   }
 

@@ -1,6 +1,6 @@
 # Backlog Produit — Prochaines Évolutions ClairFlux
 
-- **Dernière mise à jour** : `2026-12-16`
+- **Dernière mise à jour** : `2027-01-02`
 - **Périmètre** : Évolutions planifiées pour les versions suivant le Lot 1 (`v1.4.0`).
 
 ---
@@ -30,7 +30,7 @@ Dans `Transactions > À réviser (IA)`, lorsque le Product Owner clique sur le b
 
 ## 2. Migration vers Gemini Decision 2 (`gemini-decision-2` & recalibrage des seuils)
 
-- **Statut** : `À planifier` (prochaine évolution IA)
+- **Statut** : `Résolu en v1.8.0` (bascule principale sur `gemini-decision-2` avec repli automatique sur `gemini-decision-1` puis Gemini 4, rollback optionnel via `GEMINI_DECISION_MODEL=gemini-decision-1`, et tests dédiés sur les bornes `[0, 1]`).
 - **Référence officielle** : https://aistudio.google.com/docs/decisions-api#calibration-migration
 
 ### Pourquoi migrer ?

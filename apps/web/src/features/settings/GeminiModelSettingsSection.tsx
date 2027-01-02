@@ -73,7 +73,7 @@ export const GeminiModelSettingsSection = memo(function GeminiModelSettingsSecti
         <h3 style={{ fontSize: '1rem' }}>Modèle Gemini 4 &amp; niveau d’effort</h3>
         <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
           Utilisé pour la lecture des relevés PDF Drive, le bilan mensuel IA et en repli si{' '}
-          <code>gemini-decision-1</code> est indisponible.
+          <code>gemini-decision-2</code> / <code>gemini-decision-1</code> sont indisponibles.
         </p>
       </div>
 

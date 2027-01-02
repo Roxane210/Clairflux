@@ -503,8 +503,8 @@ export const SettingsDialog = memo(function SettingsDialog({
           <div style={{ display: 'grid', gap: '4px' }}>
             <h3 style={{ fontSize: '1rem' }}>Clé API Gemini</h3>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-              Moteur de classement prioritaire : <code>gemini-decision-1</code> (avec repli
-              automatique si indisponible).
+              Moteur de classement prioritaire : <code>gemini-decision-2</code> (repli automatique{' '}
+              <code>gemini-decision-1</code> puis Gemini 4).
             </p>
           </div>
 

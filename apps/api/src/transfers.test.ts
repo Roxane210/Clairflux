@@ -55,7 +55,7 @@ const SAMPLE_PENDING_PAIR: DetectedTransferPair = {
   eur_delta_cents: 800,
   ai_confidence_bp: 7200,
   ai_reason: 'Hésitation : Virement interne (72 %) vs Opération externe (28 %).',
-  ai_model: 'gemini-decision-1',
+  ai_model: 'gemini-decision-2',
 };
 
 function makeDeps(transferReconciliationRepository?: TransferReconciliationRepository): AppDependencies {

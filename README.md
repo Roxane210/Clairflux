@@ -2,12 +2,18 @@
 
 Application personnelle de suivi financier multi-banques et multi-comptes (**BoursoBank** & **Revolut**), conçue selon la gouvernance **EGM (Elephant-and-Goldfish Model)** : spécifications normatives verrouillées avant code, arithmétique comptable exacte en centimes entiers, ingestion PDF manuelle via Google Drive & Gemini, et application Web / APK Android **Offline-First**.
 
-- **Version active** : `v1.7.1` (Correctif suivi de mises à jour Arcane — tags d'images locaux & labels OCI)
+- **Version active** : `v1.8.0` (Bascule `gemini-decision-2` avec repli automatique & rollback `gemini-decision-1`)
 - **Dépôt GitHub officiel** : <https://github.com/Roxane210/Clairflux>
 - **Mode d'emploi utilisateur (Product Owner)** : [./docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
 - **Journal des versions** : [./CHANGELOG.md](./CHANGELOG.md)
 - **Guide de mise en production** : [./PRODUCTION_DEPLOY.md](./PRODUCTION_DEPLOY.md)
 - **Modèle de variables d'environnement** : [./.env.example](./.env.example)
+
+---
+
+## Nouveautés `v1.8.0`
+
+- **Gemini Decision 2 (`gemini-decision-2`) avec repli `gemini-decision-1` (`apps/sync-worker`)** : bascule de la catégorisation IA des opérations sans règle et de la réconciliation des virements inter-comptes sur `gemini-decision-2` (`POST /v1beta/decisions`), avec repli automatique vers `gemini-decision-1` puis la chaîne Gemini 4 en cas d'erreur non-auth, calibration complète `[0, 1]` vérifiée et retour arrière optionnel par variable `GEMINI_DECISION_MODEL=gemini-decision-1`.
 
 ---
 

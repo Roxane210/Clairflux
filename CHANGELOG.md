@@ -4,6 +4,18 @@ Toutes les évolutions notables de **ClairFlux** sont consignées dans ce fichie
 
 ---
 
+## [1.8.0] - 2027-01-02 — Bascule Gemini Decision 2 (`gemini-decision-2`) avec repli `gemini-decision-1`
+
+### Catégorisation IA & Virements inter-comptes (`apps/sync-worker`, `apps/web`, `docker-compose.yml`)
+- **Moteur principal `gemini-decision-2` avec repli automatique `gemini-decision-1`** ([ai-categorizer.ts](file:///d:/Applications/Clairflux/apps/sync-worker/src/ai-categorizer.ts), [ai-transfer-decisions.ts](file:///d:/Applications/Clairflux/apps/sync-worker/src/ai-transfer-decisions.ts)) :
+  - Passage de la catégorisation des opérations sans règle et de l'arbitrage des virements ambigus BoursoBank/Revolut sur **`gemini-decision-2`** (`POST /v1beta/decisions`, en-tête `x-goog-api-key`).
+  - Chaîne de repli résiliente : en cas d'indisponibilité ou d'erreur non liée à la clé API (`429`, `5xx`, timeout, schéma invalide), bascule automatique sur **`gemini-decision-1`** avant de recourir à la chaîne générative **Gemini 4** (`gemini-helium` → …). L'arrêt immédiat sur clé invalide (`HTTP 401`/`403`) est préservé.
+  - **Retour arrière sans redéploiement de code** : variable optionnelle `GEMINI_DECISION_MODEL` dans `sync-worker` (`gemini-decision-2` par défaut ; définir `gemini-decision-1` dans `.env` / Arcane pour forcer le repli immédiat).
+- **Calibration complète `[0, 1]` & tests dédiés** : validation vérifiée sur toute la plage `0.0..1.0` (`0..10000 bp`, y compris `0.0`, `0.004`, `0.997`, `1.0`) pour la catégorisation et les virements inter-comptes.
+- **Interface & documentation** : libellés mis à jour dans **Synchro**, **Paramètres**, [docs/BACKLOG.md](file:///d:/Applications/Clairflux/docs/BACKLOG.md) et [docs/USER_GUIDE.md](file:///d:/Applications/Clairflux/docs/USER_GUIDE.md).
+
+---
+
 ## [1.7.1] - 2026-12-30 — Correctif suivi des mises à jour Arcane (tags & labels Docker Compose)
 
 ### Déploiement Docker & Arcane (`docker-compose.yml`, `.github/workflows/build-apk.yml`)

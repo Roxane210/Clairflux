@@ -10,7 +10,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   AI_DECISIONS_ENDPOINT,
   AI_DECISION_OTHER_REVIEW_KEY,
+  AI_GEMINI_DECISION_FALLBACK_MODEL,
   AI_GEMINI_DECISION_MODEL,
+  AI_GEMINI_DECISION_MODELS,
   AI_GEMINI_FALLBACK_MODELS,
   buildActiveCategoryCatalog,
   buildDecisionCategoryCatalog,
@@ -20,6 +22,7 @@ import {
   deduplicateBatchForAi,
   filterEligibleAiCandidates,
   isTransactionEligibleForAi,
+  resolveDecisionModelChain,
   runAiCategorizationBackfill,
   type AiCandidateTransaction,
   type AiCategorizationStore,
@@ -631,7 +634,7 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
       expect(outcome.modelUsed).toBe('gemini-3.1-flash-lite');
       expect(outcome.estimatedTokens).toBe(312);
       expect(outcome.attempts.map((a) => a.model)).toEqual([
-        AI_GEMINI_DECISION_MODEL,
+        ...AI_GEMINI_DECISION_MODELS,
         ...AI_GEMINI_FALLBACK_MODELS,
       ]);
       expect(outcome.validation.decisions).toHaveLength(1);
@@ -639,7 +642,7 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
       expect(outcome.validation.decisions[0]?.subcategoryId).toBe(SUB_CARBURANT);
     }
 
-    expect(calledUrls).toHaveLength(5);
+    expect(calledUrls).toHaveLength(6);
     for (const url of calledUrls) {
       expect(url).not.toContain('key=');
       expect(url).not.toContain('secret-gemini-api-key-123');
@@ -872,8 +875,8 @@ describe('ai-categorizer — precedence, 8500bp routing, fallback, validation & 
   });
 });
 
-describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optimisé, révision & fallback', () => {
-  it('1. classe un lot nominal via gemini-decision-1 (>= 85 %) avec mapping IDs sécurisés, input partagé et logs sans fuite', async () => {
+describe('gemini-decision-2 (v1beta/decisions) — mapping sécurisé, lot optimisé, calibration [0, 1], révision & fallback', () => {
+  it('1. classe un lot nominal via gemini-decision-2 (>= 85 %) avec mapping IDs sécurisés, input partagé et logs sans fuite', async () => {
     const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     try {
       const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
@@ -976,7 +979,7 @@ describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optim
       }
 
       const infoMessages = infoSpy.mock.calls.map((args) => args.join(' ')).join('\n');
-      expect(infoMessages).toContain('gemini-decision-1');
+      expect(infoMessages).toContain('gemini-decision-2');
       expect(infoMessages).toContain('latency_ms=');
       expect(infoMessages).toContain('auto_categorized=1');
       expect(infoMessages).toContain('pending_review=0');
@@ -1206,6 +1209,7 @@ describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optim
       }
 
       const warnMessages = warnSpy.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(warnMessages).toContain('gemini-decision-2');
       expect(warnMessages).toContain('gemini-decision-1');
       expect(warnMessages).not.toContain('secret-key-no-leak');
       expect(warnMessages).not.toContain('CARREFOUR CITY 75001');
@@ -1299,6 +1303,210 @@ describe('gemini-decision-1 (v1beta/decisions) — mapping sécurisé, lot optim
       expect(warnMessages).toContain('254');
     } finally {
       warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('6. bascule automatiquement de gemini-decision-2 vers gemini-decision-1 en cas d’erreur avant tout repli génératif', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      const decisionCatalog = buildDecisionCategoryCatalog(catalog);
+      const coursesKey = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_COURSES,
+      )!.key;
+
+      const requestedModels: string[] = [];
+      const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+        expect(String(url)).toContain('/v1beta/decisions');
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        requestedModels.push(body.model ?? '');
+        if (body.model === 'gemini-decision-2') {
+          return new Response(
+            JSON.stringify({ error: { message: 'Decision 2 temporarily overloaded' } }),
+            { status: 503 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            answers: {
+              k1: {
+                type: 'choice',
+                choice: coursesKey,
+                confidence: 0.91,
+                probabilities: {
+                  [coursesKey]: 0.91,
+                  [AI_DECISION_OTHER_REVIEW_KEY]: 0.09,
+                },
+              },
+            },
+            usage: { total_tokens: 300 },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const client = createHttpGeminiCategorizerClient({
+        apiKey: 'secret-fallback-key',
+        fetchImpl,
+      });
+
+      const outcome = await categorizeBatchWithFallback({
+        client,
+        catalog,
+        batch: [makeCandidate({ cleanLabel: 'FRANPRIX 75011' })],
+      });
+
+      expect(requestedModels).toEqual(['gemini-decision-2', 'gemini-decision-1']);
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) {
+        expect(outcome.modelUsed).toBe(AI_GEMINI_DECISION_FALLBACK_MODEL);
+        expect(outcome.attempts.map((a) => a.model)).toEqual([
+          'gemini-decision-2',
+          'gemini-decision-1',
+        ]);
+        expect(outcome.validation.decisions[0]?.model).toBe('gemini-decision-1');
+        expect(outcome.validation.decisions[0]?.kind).toBe('auto_apply');
+      }
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('7. accepte les probabilités non bornées [0, 1] de gemini-decision-2 (0.0, 0.004, 0.997, 1.0) et permet le repli explicite via GEMINI_DECISION_MODEL', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const prevEnv = process.env['GEMINI_DECISION_MODEL'];
+    try {
+      const catalog = buildActiveCategoryCatalog(SAMPLE_CATEGORIES);
+      const decisionCatalog = buildDecisionCategoryCatalog(catalog);
+      const coursesKey = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_COURSES,
+      )!.key;
+      const restaurantsKey = [...decisionCatalog.optionByKey.values()].find(
+        (opt) => opt.subcategoryId === SUB_RESTAURANTS,
+      )!.key;
+
+      const fetchImpl = vi.fn<typeof fetch>(async () => {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              k1: {
+                type: 'choice',
+                choice: coursesKey,
+                confidence: 1.0,
+                probabilities: {
+                  [coursesKey]: 1.0,
+                  [restaurantsKey]: 0.0,
+                },
+              },
+              k2: {
+                type: 'choice',
+                choice: coursesKey,
+                confidence: 0.997,
+                probabilities: {
+                  [coursesKey]: 0.997,
+                  [restaurantsKey]: 0.003,
+                },
+              },
+              k3: {
+                type: 'choice',
+                choice: AI_DECISION_OTHER_REVIEW_KEY,
+                confidence: 0.996,
+                probabilities: {
+                  [AI_DECISION_OTHER_REVIEW_KEY]: 0.996,
+                  [coursesKey]: 0.004,
+                  [restaurantsKey]: 0.0,
+                },
+              },
+              k4: {
+                type: 'choice',
+                choice: restaurantsKey,
+                confidence: 0.0,
+                probabilities: {
+                  [restaurantsKey]: 0.0,
+                },
+              },
+            },
+            usage: { total_tokens: 520 },
+          }),
+          { status: 200 },
+        );
+      });
+
+      const client = createHttpGeminiCategorizerClient({
+        apiKey: 'secret-calibration-key',
+        fetchImpl,
+      });
+
+      const batch = [
+        makeCandidate({ cleanLabel: 'CARREFOUR HYPERMARCHE', amountEurCents: -9500 }),
+        makeCandidate({ cleanLabel: 'PICARD SURGELES', amountEurCents: -4200 }),
+        makeCandidate({ cleanLabel: 'DIVERS INCONNU XYZ', amountEurCents: -1999 }),
+        makeCandidate({ cleanLabel: 'LIBELLE ZERO CONFIANCE', amountEurCents: -1200 }),
+      ];
+
+      const outcome = await categorizeBatchWithFallback({ client, catalog, batch });
+      expect(outcome.ok).toBe(true);
+      if (outcome.ok) {
+        expect(outcome.modelUsed).toBe('gemini-decision-2');
+        expect(outcome.validation.decisions[0]?.confidenceBp).toBe(10000);
+        expect(outcome.validation.decisions[0]?.kind).toBe('auto_apply');
+        expect(outcome.validation.decisions[1]?.confidenceBp).toBe(9970);
+        expect(outcome.validation.decisions[1]?.kind).toBe('auto_apply');
+        expect(outcome.validation.decisions[2]?.confidenceBp).toBe(40);
+        expect(outcome.validation.decisions[2]?.kind).toBe('pending_review');
+        expect(outcome.validation.decisions[3]?.confidenceBp).toBe(0);
+        expect(outcome.validation.decisions[3]?.kind).toBe('pending_review');
+      }
+
+      // Explicit rollback via env variable or parameter pins directly to gemini-decision-1
+      process.env['GEMINI_DECISION_MODEL'] = 'gemini-decision-1';
+      expect(resolveDecisionModelChain()).toEqual(['gemini-decision-1']);
+      expect(resolveDecisionModelChain('gemini-decision-2')).toEqual([
+        'gemini-decision-2',
+        'gemini-decision-1',
+      ]);
+
+      const pinnedModels: string[] = [];
+      const pinnedClient = createHttpGeminiCategorizerClient({
+        apiKey: 'secret-pinned-key',
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+          pinnedModels.push(body.model ?? '');
+          return new Response(
+            JSON.stringify({
+              answers: {
+                k1: {
+                  type: 'choice',
+                  choice: coursesKey,
+                  confidence: 0.9,
+                  probabilities: { [coursesKey]: 0.9 },
+                },
+              },
+              usage: { total_tokens: 120 },
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      const pinnedOutcome = await categorizeBatchWithFallback({
+        client: pinnedClient,
+        catalog,
+        batch: [batch[0]!],
+      });
+      expect(pinnedModels).toEqual(['gemini-decision-1']);
+      expect(pinnedOutcome.ok).toBe(true);
+      if (pinnedOutcome.ok) {
+        expect(pinnedOutcome.modelUsed).toBe('gemini-decision-1');
+      }
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env['GEMINI_DECISION_MODEL'];
+      } else {
+        process.env['GEMINI_DECISION_MODEL'] = prevEnv;
+      }
       infoSpy.mockRestore();
     }
   });
@@ -1478,7 +1686,7 @@ describe('HTTP 401/403 fail-fast et fournisseur dynamique apiKey', () => {
           expect(outcome.attempts).toHaveLength(1);
           expect(outcome.attempts[0]?.model).toBe(AI_GEMINI_DECISION_MODEL);
           expect(outcome.attempts[0]?.errorCode).toBe('GEMINI_AUTH_INVALID');
-          expect(outcome.errorMessage).toContain('gemini-decision-1');
+          expect(outcome.errorMessage).toContain('gemini-decision-2');
           expect(outcome.errorMessage).not.toContain('gemini-4-hydrogen');
         }
       }

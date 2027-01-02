@@ -45,7 +45,7 @@ const SAMPLE_PAIR: DetectedTransferPair = {
   eur_delta_cents: 800,
   ai_confidence_bp: 7400,
   ai_reason: 'Hésitation : Virement interne (74 %) vs Opération externe (26 %).',
-  ai_model: 'gemini-decision-1',
+  ai_model: 'gemini-decision-2',
 };
 
 describe('Lot 3D — Réconciliation hybride des virements inter-comptes (Web & Offline)', () => {
@@ -146,7 +146,7 @@ describe('Lot 3D — Réconciliation hybride des virements inter-comptes (Web & 
     expect(unmarkOutcome.ok).toBe(true);
   });
 
-  it('rend TransferReconciliationPanel avec banque, confiance gemini-decision-1, actions 1 clic, section annulable et garde hors-ligne', () => {
+  it('rend TransferReconciliationPanel avec banque, confiance gemini-decision-2, actions 1 clic, section annulable et garde hors-ligne', () => {
     const reconciledTx: Transaction = {
       ...INITIAL_SEED_DATASET.transactions[0]!,
       id: '33333333-3333-4333-8333-333333333099' as Transaction['id'],
@@ -179,7 +179,7 @@ describe('Lot 3D — Réconciliation hybride des virements inter-comptes (Web & 
     expect(onlineHtml).toContain('BoursoBank');
     expect(onlineHtml).toContain('Revolut');
     expect(onlineHtml).toContain('Confiance IA : 74 %');
-    expect(onlineHtml).toContain('gemini-decision-1');
+    expect(onlineHtml).toContain('gemini-decision-2');
     expect(onlineHtml).toContain('Hésitation : Virement interne (74 %) vs Opération externe (26 %).');
     expect(onlineHtml).toContain('Confirmer transfert');
     expect(onlineHtml).toContain('C&#x27;est un vrai revenu / opération');

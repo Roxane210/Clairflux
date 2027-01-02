@@ -773,7 +773,8 @@ export const SyncDrivePanel = memo(function SyncDrivePanel({
               Priorité stricte : Manuel &gt; Transfert interne &gt; Règle &gt; IA Gemini (&gt;= 85 % auto-appliqué)
             </p>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
-              Moteur principal : <code>gemini-decision-1</code> (repli automatique si indisponible)
+              Moteur principal : <code>gemini-decision-2</code> (repli automatique{' '}
+              <code>gemini-decision-1</code> puis Gemini 4)
             </p>
             <p className="tabular-amount" style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
               {eligibleCount} opération(s) sans règle éligibles · {pendingReviewCount} en attente de révision IA

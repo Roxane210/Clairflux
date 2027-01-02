@@ -1,4 +1,4 @@
-# Guide de Mise en Production — ClairFlux (`v1.7.1`)
+# Guide de Mise en Production — ClairFlux (`v1.8.0`)
 
 Ce guide explique pas à pas comment mettre en service **ClairFlux** en production, compiler l'application mobile Android (`clairflux-release.apk`) et l'utiliser au quotidien en mode **Offline-First**.
 
@@ -86,7 +86,7 @@ Il s'adresse au Product Owner / exploitant de l'instance personnelle, avec des c
    - `CLAIRFLUX_WEB_PORT=8080` (ou le port exposé derrière votre reverse proxy HTTPS).
    - `CLAIRFLUX_WEB_ORIGIN=https://clairflux.votre-domaine.fr` (ou `http://localhost:8080` en réseau local/test) — utilisé par la garde CSRF fail-closed de l'API.
    - `VITE_API_BASE_URL=/api` pour le build Web Docker (ou l'URL HTTPS complète `https://clairflux.votre-domaine.fr/api` si l'APK pointe directement vers votre serveur).
-   - `VITE_APP_VERSION=1.7.1` (ou laisser la valeur par défaut de `docker-compose.yml`).
+   - `VITE_APP_VERSION=1.8.0` (ou laisser la valeur par défaut de `docker-compose.yml`).
    - `ALLOW_RAW_PDF_GEMINI_OCR=false` (laisse l'extraction texte + PII redaction active par défaut sans envoi binaire brut).
    - `APK_OUTPUT_PATH=/shared-apk/clairflux-release.apk`.
    - *(Optionnel pour signature Release Android)* : `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (sans ces variables, `scripts/build-apk.sh` produit un APK fonctionnel avec signature de développement/non signée pour usage personnel).

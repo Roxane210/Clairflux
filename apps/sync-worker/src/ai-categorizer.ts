@@ -56,7 +56,12 @@ import type { FetchLike } from './drive-pdf.js';
 // Normative Constants & Types
 // ============================================================================
 
-export const AI_GEMINI_DECISION_MODEL = 'gemini-decision-1' as const;
+export const AI_GEMINI_DECISION_MODEL = 'gemini-decision-2' as const;
+export const AI_GEMINI_DECISION_FALLBACK_MODEL = 'gemini-decision-1' as const;
+export const AI_GEMINI_DECISION_MODELS = [
+  AI_GEMINI_DECISION_MODEL,
+  AI_GEMINI_DECISION_FALLBACK_MODEL,
+] as const;
 export const AI_DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 export const AI_DECISION_OTHER_REVIEW_KEY = 'other_review' as const;
 export const AI_DECISION_MAX_CATEGORY_OPTIONS = 254;
@@ -64,9 +69,25 @@ export const AI_DECISION_MAX_CATEGORY_OPTIONS = 254;
 export const AI_GEMINI_FALLBACK_MODELS: readonly GeminiGenerativeModelName[] =
   buildGeminiFallbackChain(DEFAULT_GEMINI_4_MODEL);
 
-export type AiGeminiDecisionModelName = typeof AI_GEMINI_DECISION_MODEL;
+export type AiGeminiDecisionModelName = (typeof AI_GEMINI_DECISION_MODELS)[number];
 export type AiGeminiFallbackModelName = GeminiGenerativeModelName;
 export type AiGeminiModelName = AiGeminiDecisionModelName | AiGeminiFallbackModelName;
+
+/**
+ * Resolves the ordered Gemini Decisions model chain.
+ * Defaults to `['gemini-decision-2', 'gemini-decision-1']` (automatic fallback on non-auth errors).
+ * Setting `preferredModel` (or env `GEMINI_DECISION_MODEL`) to `'gemini-decision-1'` pins
+ * execution directly to `gemini-decision-1` for instant rollback without code changes.
+ */
+export function resolveDecisionModelChain(
+  preferredModel?: string | undefined,
+): readonly AiGeminiDecisionModelName[] {
+  const raw = (preferredModel ?? process.env['GEMINI_DECISION_MODEL'] ?? '').trim().toLowerCase();
+  if (raw === AI_GEMINI_DECISION_FALLBACK_MODEL) {
+    return [AI_GEMINI_DECISION_FALLBACK_MODEL];
+  }
+  return AI_GEMINI_DECISION_MODELS;
+}
 
 export type AiGeminiErrorCode =
   | 'GEMINI_TIMEOUT'
@@ -884,6 +905,7 @@ export function buildDecisionCategoryCatalog(catalog: ActiveCategoryCatalog): De
 export function buildGeminiDecisionsRequestPayload(input: {
   readonly decisionCatalog: DecisionCatalog;
   readonly items: readonly AiBatchPromptItem[];
+  readonly model?: AiGeminiDecisionModelName | undefined;
 }): {
   readonly model: AiGeminiDecisionModelName;
   readonly input: string;
@@ -932,7 +954,7 @@ export function buildGeminiDecisionsRequestPayload(input: {
   }
 
   return {
-    model: AI_GEMINI_DECISION_MODEL,
+    model: input.model ?? AI_GEMINI_DECISION_MODEL,
     input: sharedInput,
     questions,
   };
@@ -1036,9 +1058,11 @@ export function validateAndResolveDecisionAnswers(input: {
   readonly answers: Readonly<Record<string, GeminiDecisionAnswer>>;
   readonly groups: readonly AiDeduplicatedGroup[];
   readonly decisionCatalog: DecisionCatalog;
+  readonly model?: AiGeminiDecisionModelName | undefined;
 }):
   | { readonly ok: true; readonly validation: BatchValidationResult }
   | { readonly ok: false; readonly message: string } {
+  const decisionModel = input.model ?? AI_GEMINI_DECISION_MODEL;
   const decisions: AiTransactionDecision[] = [];
 
   for (const group of input.groups) {
@@ -1046,7 +1070,7 @@ export function validateAndResolveDecisionAnswers(input: {
     if (answer === undefined) {
       return {
         ok: false,
-        message: `Réponse absente de gemini-decision-1 pour la clé ${group.key}.`,
+        message: `Réponse absente de ${decisionModel} pour la clé ${group.key}.`,
       };
     }
 
@@ -1072,7 +1096,7 @@ export function validateAndResolveDecisionAnswers(input: {
           dualWriteCategoryLabel: 'Non catégorisé',
           confidenceBp,
           reason,
-          model: AI_GEMINI_DECISION_MODEL,
+          model: decisionModel,
         });
       }
       continue;
@@ -1082,7 +1106,7 @@ export function validateAndResolveDecisionAnswers(input: {
     if (resolvedOption === undefined) {
       return {
         ok: false,
-        message: `Clé d'option inconnue retournée par gemini-decision-1 (${answer.choice}).`,
+        message: `Clé d'option inconnue retournée par ${decisionModel} (${answer.choice}).`,
       };
     }
 
@@ -1109,7 +1133,7 @@ export function validateAndResolveDecisionAnswers(input: {
         dualWriteCategoryLabel: dualWriteLabel,
         confidenceBp,
         reason,
-        model: AI_GEMINI_DECISION_MODEL,
+        model: decisionModel,
       });
     }
   }
@@ -1537,10 +1561,11 @@ export interface GeminiModelExecutionConfig {
 }
 
 /**
- * Categorizes one deduplicated batch via Gemini Decisions API (`gemini-decision-1`) first when
+ * Categorizes one deduplicated batch via Gemini Decisions API (`gemini-decision-2` with
+ * automatic fallback to `gemini-decision-1`, or pinned via `GEMINI_DECISION_MODEL`) first when
  * supported and within the 254-option catalog limit, automatically falling back to the generative
  * chain starting with the configured Gemini 4 model (default `gemini-helium -> gemini-4-hydrogen ->
- * gemini-3.8-flash -> gemini-3.1-flash-lite`) on any error.
+ * gemini-3.8-flash -> gemini-3.1-flash-lite`) on any non-auth error.
  */
 export async function categorizeBatchWithFallback(input: {
   readonly client: GeminiCategorizerClient;
@@ -1548,6 +1573,7 @@ export async function categorizeBatchWithFallback(input: {
   readonly batch: readonly AiCandidateTransaction[];
   readonly timeoutMs?: number | undefined;
   readonly modelConfig?: GeminiModelExecutionConfig | undefined;
+  readonly decisionModel?: AiGeminiDecisionModelName | undefined;
 }): Promise<CategorizeBatchFallbackResult> {
   const startedAtMs = Date.now();
   const timeoutMs = input.timeoutMs ?? DEFAULT_AI_GEMINI_TIMEOUT_MS;
@@ -1572,78 +1598,88 @@ export async function categorizeBatchWithFallback(input: {
         `[sync-worker][ai-categorizer] Repli vers chaîne générative : reason=catalog_exceeds_254_options options_count=${decisionCatalog.options.length}`,
       );
     } else {
-      attemptedChain.push(AI_GEMINI_DECISION_MODEL);
-      const decisionsPayload = buildGeminiDecisionsRequestPayload({
+      const decisionModels = resolveDecisionModelChain(input.decisionModel);
+      const baseDecisionsPayload = buildGeminiDecisionsRequestPayload({
         decisionCatalog,
         items: groups.map((g) => g.item),
-      });
-      const decisionResponse = await input.client.evaluateDecisionsBatch({
-        model: decisionsPayload.model,
-        input: decisionsPayload.input,
-        questions: decisionsPayload.questions,
-        timeoutMs,
+        model: decisionModels[0],
       });
 
-      if (!decisionResponse.ok) {
-        attempts.push({
-          model: AI_GEMINI_DECISION_MODEL,
-          errorCode: decisionResponse.errorCode,
-          message: decisionResponse.message,
+      for (let i = 0; i < decisionModels.length; i += 1) {
+        const decisionModel = decisionModels[i]!;
+        const nextModelLabel = decisionModels[i + 1] ?? 'chaîne générative';
+        attemptedChain.push(decisionModel);
+
+        const decisionResponse = await input.client.evaluateDecisionsBatch({
+          model: decisionModel,
+          input: baseDecisionsPayload.input,
+          questions: baseDecisionsPayload.questions,
+          timeoutMs,
         });
-        if (decisionResponse.errorCode === 'GEMINI_AUTH_INVALID') {
-          const latencyMs = Math.max(0, Date.now() - startedAtMs);
-          return {
-            ok: false,
-            authInvalid: true,
-            latencyMs,
-            errorMessage: decisionResponse.message,
-            attempts: [
-              {
-                model: AI_GEMINI_DECISION_MODEL,
-                errorCode: 'GEMINI_AUTH_INVALID',
-                message: decisionResponse.message,
-              },
-            ],
-          };
+
+        if (!decisionResponse.ok) {
+          attempts.push({
+            model: decisionModel,
+            errorCode: decisionResponse.errorCode,
+            message: decisionResponse.message,
+          });
+          if (decisionResponse.errorCode === 'GEMINI_AUTH_INVALID') {
+            const latencyMs = Math.max(0, Date.now() - startedAtMs);
+            const failedAttempts = attempts.map((a) => ({
+              model: a.model,
+              errorCode: a.errorCode ?? ('GEMINI_AUTH_INVALID' as const),
+              message: a.message ?? decisionResponse.message,
+            }));
+            return {
+              ok: false,
+              authInvalid: true,
+              latencyMs,
+              errorMessage: decisionResponse.message,
+              attempts: failedAttempts,
+            };
+          }
+          console.warn(
+            `[sync-worker][ai-categorizer] Repli depuis ${decisionModel} vers ${nextModelLabel} : code=${decisionResponse.errorCode} reason=${decisionResponse.message}`,
+          );
+          continue;
         }
-        console.warn(
-          `[sync-worker][ai-categorizer] Repli depuis ${AI_GEMINI_DECISION_MODEL} vers chaîne générative : code=${decisionResponse.errorCode} reason=${decisionResponse.message}`,
-        );
-      } else {
+
         const resolved = validateAndResolveDecisionAnswers({
           answers: decisionResponse.answers,
           groups,
           decisionCatalog,
+          model: decisionModel,
         });
         if (!resolved.ok) {
           attempts.push({
-            model: AI_GEMINI_DECISION_MODEL,
+            model: decisionModel,
             errorCode: 'GEMINI_SCHEMA_INVALID',
             message: resolved.message,
           });
           console.warn(
-            `[sync-worker][ai-categorizer] Repli depuis ${AI_GEMINI_DECISION_MODEL} vers chaîne générative : code=GEMINI_SCHEMA_INVALID reason=${resolved.message}`,
+            `[sync-worker][ai-categorizer] Repli depuis ${decisionModel} vers ${nextModelLabel} : code=GEMINI_SCHEMA_INVALID reason=${resolved.message}`,
           );
-        } else {
-          const latencyMs = Math.max(0, Date.now() - startedAtMs);
-          attempts.push({ model: AI_GEMINI_DECISION_MODEL });
-          logBatchCategorizationMetrics({
-            engine: AI_GEMINI_DECISION_MODEL,
-            latencyMs,
-            batchTxCount: input.batch.length,
-            groupCount: groups.length,
-            validation: resolved.validation,
-            estimatedTokens: decisionResponse.estimatedTokens,
-          });
-          return {
-            ok: true,
-            modelUsed: AI_GEMINI_DECISION_MODEL,
-            estimatedTokens: decisionResponse.estimatedTokens,
-            latencyMs,
-            validation: resolved.validation,
-            attempts,
-          };
+          continue;
         }
+
+        const latencyMs = Math.max(0, Date.now() - startedAtMs);
+        attempts.push({ model: decisionModel });
+        logBatchCategorizationMetrics({
+          engine: decisionModel,
+          latencyMs,
+          batchTxCount: input.batch.length,
+          groupCount: groups.length,
+          validation: resolved.validation,
+          estimatedTokens: decisionResponse.estimatedTokens,
+        });
+        return {
+          ok: true,
+          modelUsed: decisionModel,
+          estimatedTokens: decisionResponse.estimatedTokens,
+          latencyMs,
+          validation: resolved.validation,
+          attempts,
+        };
       }
     }
   }

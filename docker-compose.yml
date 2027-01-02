@@ -1,16 +1,16 @@
 services:
   web:
-    image: clairflux-web:1.7.1
+    image: clairflux-web:1.8.0
     pull_policy: build
     build:
       context: .
       dockerfile: apps/web/Dockerfile
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
-        VITE_APP_VERSION: ${VITE_APP_VERSION:-1.7.1}
+        VITE_APP_VERSION: ${VITE_APP_VERSION:-1.8.0}
     labels:
       org.opencontainers.image.title: "ClairFlux Web"
-      org.opencontainers.image.version: "1.7.1"
+      org.opencontainers.image.version: "1.8.0"
       org.opencontainers.image.source: "https://github.com/Roxane210/Clairflux"
       com.getarcaneapp.arcane.updater: "false"
     restart: unless-stopped
@@ -38,14 +38,14 @@ services:
       start_period: 10s
 
   api:
-    image: clairflux-api:1.7.1
+    image: clairflux-api:1.8.0
     pull_policy: build
     build:
       context: .
       dockerfile: apps/api/Dockerfile
     labels:
       org.opencontainers.image.title: "ClairFlux API"
-      org.opencontainers.image.version: "1.7.1"
+      org.opencontainers.image.version: "1.8.0"
       org.opencontainers.image.source: "https://github.com/Roxane210/Clairflux"
       com.getarcaneapp.arcane.updater: "false"
     restart: unless-stopped
@@ -67,7 +67,7 @@ services:
       SYNC_WORKER_URL: http://sync-worker:4001
       CLAIRFLUX_WEB_ORIGIN: ${CLAIRFLUX_WEB_ORIGIN:-http://localhost:8080}
       APK_OUTPUT_PATH: /shared-apk/clairflux-release.apk
-      CLAIRFLUX_APP_VERSION: ${VITE_APP_VERSION:-1.7.1}
+      CLAIRFLUX_APP_VERSION: ${VITE_APP_VERSION:-1.8.0}
     volumes:
       - apk-artifacts:/shared-apk:ro
     networks:
@@ -88,14 +88,14 @@ services:
     stop_grace_period: 30s
 
   sync-worker:
-    image: clairflux-sync-worker:1.7.1
+    image: clairflux-sync-worker:1.8.0
     pull_policy: build
     build:
       context: .
       dockerfile: apps/sync-worker/Dockerfile
     labels:
       org.opencontainers.image.title: "ClairFlux Sync Worker"
-      org.opencontainers.image.version: "1.7.1"
+      org.opencontainers.image.version: "1.8.0"
       org.opencontainers.image.source: "https://github.com/Roxane210/Clairflux"
       com.getarcaneapp.arcane.updater: "false"
     restart: unless-stopped
@@ -111,6 +111,7 @@ services:
       PORT: 4001
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
       GEMINI_API_KEY: ${GEMINI_API_KEY:?GEMINI_API_KEY is required}
+      GEMINI_DECISION_MODEL: ${GEMINI_DECISION_MODEL:-gemini-decision-2}
       GOOGLE_DRIVE_ACCESS_TOKEN: ${GOOGLE_DRIVE_ACCESS_TOKEN:-}
       GOOGLE_DRIVE_CREDENTIALS_PATH: ${GOOGLE_DRIVE_CREDENTIALS_PATH:-/run/secrets/google_drive_credentials.json}
       INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:?INTERNAL_WORKER_TOKEN is required}
@@ -137,14 +138,14 @@ services:
 
   apk-builder:
     profiles: ["apk"]
-    image: clairflux-apk-builder:1.7.1
+    image: clairflux-apk-builder:1.8.0
     pull_policy: build
     build:
       context: .
       dockerfile: Dockerfile.apk-builder
     labels:
       org.opencontainers.image.title: "ClairFlux APK Builder"
-      org.opencontainers.image.version: "1.7.1"
+      org.opencontainers.image.version: "1.8.0"
       org.opencontainers.image.source: "https://github.com/Roxane210/Clairflux"
       com.getarcaneapp.arcane.updater: "false"
     restart: "no"
@@ -154,7 +155,7 @@ services:
       - no-new-privileges:true
     environment:
       VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
-      VITE_APP_VERSION: ${VITE_APP_VERSION:-1.7.1}
+      VITE_APP_VERSION: ${VITE_APP_VERSION:-1.8.0}
       APK_OUTPUT_DIR: /shared-apk
     volumes:
       - apk-artifacts:/shared-apk
